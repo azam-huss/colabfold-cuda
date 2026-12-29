@@ -927,7 +927,11 @@ __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ s
   // (a channel that is silent in the sampled rows of pass 1 takes the site's largest range of that plane: coarse codes if it
   // wakes up in a later pass, never a product decoded as zero - chatgpt's review)
   const float dSc = dIsBf16 ? (isfinite(dScale[0]) && dScale[0] > 0.f ? dScale[0] : 1.f) : 1.f;
-  auto dMag = [&](uint32_t u) -> float { return dIsBf16 ? fminf(bf16mag(u) * dSc, 448.f) : e4m3mag(u); };
+  auto dMag = [&](uint32_t u) -> float {
+    if (!dIsBf16) return e4m3mag(u);
+    const float x = bf16mag(u) * dSc;
+    return !(x > 0x1p-10f) ? 0.f : fminf(x, 448.f);
+  };
   float mA = 0.f, mB = 0.f, mD = 0.f;
   for (int i = 0; i < CH; ++i) { mA = fmaxf(mA, e4m3mag(mx[i])); mB = fmaxf(mB, e4m3mag(mx[CH + i])); mD = fmaxf(mD, dMag(mx[2 * CH + i])); }
   // (#751, CZ's review: a plane with no live code at all in the sampled rows takes the full e4m3 range - coarse codes that cannot
@@ -940,7 +944,8 @@ __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ s
   if (b0 == 0.f) b0 = mB;
   if (d0 == 0.f) d0 = mD;
   const float aa = mg * a0, ab = mg * b0, ad = mg * d0;
-  const bool ok = aa > 0.f && ab > 0.f && ad > 0.f;
+  const bool ok = dIsBf16 ? (isfinite(aa) && isfinite(ab) && isfinite(ad) && aa > 0.f && ab > 0.f && ad > 0.f)
+                          : (aa > 0.f && ab > 0.f && ad > 0.f);
   float sa = ok ? 127.f / aa : 1.f, sb = ok ? 127.f / ab : 1.f, rd = 0.f;
   const float g = sa * sb * ad;
   red[c] = ok ? g : 3.0e38f;
@@ -982,22 +987,31 @@ __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ s
   __syncthreads();
   { float m = 3.0e38f; for (int i = 0; i < CH; ++i) m = fminf(m, cst[i]); G = fminf(G, fminf(500.f * 127.f * m, 3.0e38f)); }
   __syncthreads();
-  if (ok) {
+  if (ok && (!dIsBf16 || (isfinite(G) && G > 0.f && G < 3.0e38f))) {
     // (scales stay finite in f16 whatever the margin; rd from the two rounded scales, so scaleA x scaleB x rangeD is the same
     // number in every channel to rd's own rounding: = ad / 127 where the operands gave way, larger where the product does)
     const float r = g >= G ? sqrtf(G / g) : 1.f;
     sa = __half2float(__float2half(fminf(sa * r, 32768.f))); sb = __half2float(__float2half(fminf(sb * r, 32768.f)));
-    rd = __half2float(__float2half(G * (1.f / 127.f) / (sa * sb)));
+    rd = (!dIsBf16 || (sa > 0.f && sb > 0.f)) ? __half2float(__float2half(G * (1.f / 127.f) / (sa * sb))) : 0.f;
+    if (dIsBf16 && (!isfinite(sa) || !(sa > 0.f) || !isfinite(sb) || !(sb > 0.f) || !isfinite(rd) || !(rd > 0.f))) {
+      sa = 0.f; sb = 0.f; rd = 0.f;
+    }
+  } else if (dIsBf16) {
+    sa = 0.f; sb = 0.f; rd = 0.f;
   }
   sA[c] = sa; sB[c] = sb; rD[c] = rd;
   // code_D x rangeD = dScale x alpha x sum(code_A code_B) / (scaleA scaleB): the same number for every live channel up to the f16
   // rounding of the three vectors (2^-10), so their mean
-  red[c] = (ok && sa > 0.f && sb > 0.f && rd > 0.f) ? dScale[0] * alpha / (sa * sb * rd) : 0.f;
+  const bool okStore = dIsBf16 ? (ok && isfinite(sa) && sa > 0.f && isfinite(sb) && sb > 0.f && isfinite(rd) && rd > 0.f)
+                               : (ok && sa > 0.f && sb > 0.f && rd > 0.f);
+  const float cAlpha = okStore ? (dIsBf16 ? dSc : dScale[0]) * alpha / (sa * sb * rd) : 0.f;
+  red[c] = (!dIsBf16 || isfinite(cAlpha)) ? cAlpha : 0.f;
   __syncthreads();
   if (c == 0) {
     double s = 0.; int k = 0;
     for (int i = 0; i < CH; ++i) if (red[i] != 0.f) { s += (double)red[i]; ++k; }
-    alphaLt[0] = k ? (float)(s / k) : 0.f;
+    const float meanA = (dIsBf16 ? (k == CH) : (k > 0)) ? (float)(s / k) : 0.f;
+    alphaLt[0] = (!dIsBf16 || isfinite(meanA)) ? meanA : 0.f;
   }
 }
 // Fallback conversions, in place over the C planes, 16 codes a thread (the plane size is a multiple of 16); zero stays zero.
@@ -1132,25 +1146,51 @@ inline void warm(int np, size_t cs, int C, int m, int slot, int n) {
   st().planOk[slot] = n >= minN() && plan(lt, np, cs, C, m) != nullptr;
 }
 // pass 1, after this site's e4m3 contraction: the three ranges and the scales. a8 / b8 are the BUFFERS (scaleA goes with a8)
+inline bool checkRangesEnv() { static const bool v = getenv("AF3_TC_I8_CHECK") && atoi(getenv("AF3_TC_I8_CHECK")) != 0; return v; }
 inline void flushScales() {
   auto& s = st();
   if (!s.pendN) return;
+  const bool p1 = pass1Mode();
+  const float mg = margin(), q = quantEnv();
+  SiteBits flushed = {};
+  bool needHostCheck = p1 && (checkRangesEnv() || getenv("AF3_TC_I8_MARGIN") != nullptr || getenv("AF3_TC_I8_Q") != nullptr ||
+                              !(mg == 1.25f && q == 0.5f));
   while (s.pendN > 0) {
     int first = -1;
     for (int i = 0; i < S; ++i) if ((s.pend.w[i >> 5] >> (i & 31)) & 1u) { first = i; break; }
     if (first < 0) break;
     const float a = s.pendSlotAlpha[first];
+    if (p1 && !(isfinite(a) && fabsf(a) >= 0x1p-20f && fabsf(a) <= 0x1p20f)) needHostCheck = true;
     SiteBits batch = {};
     for (int i = first; i < S; ++i) {
       if (((s.pend.w[i >> 5] >> (i & 31)) & 1u) && (i == first || s.pendSlotAlpha[i] == a)) {
         batch.w[i >> 5] |= 1u << (i & 31);
+        flushed.w[i >> 5] |= 1u << (i & 31);
         s.pend.w[i >> 5] &= ~(1u << (i & 31));
         --s.pendN;
       }
     }
-    scaleK<<<S, CH, 0, STREAM>>>(s.mx, s.scA, s.scB, s.rD, s.alphaLt, triP8().dScale, a, margin(), quantEnv(), batch, pass1Mode());
+    scaleK<<<S, CH, 0, STREAM>>>(s.mx, s.scA, s.scB, s.rD, s.alphaLt, triP8().dScale, a, mg, q, batch, p1);
   }
   s.pend = {}; s.pendN = 0;
+  if (p1 && needHostCheck) {
+    static LF_TLS std::vector<float> hA(S * CH), hB(S * CH), hD(S * CH), hAl(S);
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaMemcpy(hA.data(), s.scA, (size_t)S * CH * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hB.data(), s.scB, (size_t)S * CH * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hD.data(), s.rD, (size_t)S * CH * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hAl.data(), s.alphaLt, (size_t)S * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int slot = 0; slot < S; ++slot) {
+      if (!((flushed.w[slot >> 5] >> (slot & 31)) & 1u)) continue;
+      bool okSlot = isfinite(hAl[slot]) && hAl[slot] != 0.f;
+      const size_t baseOff = (size_t)slot * CH;
+      for (int c = 0; okSlot && c < CH; ++c) {
+        const float va = hA[baseOff + c], vb = hB[baseOff + c], vd = hD[baseOff + c];
+        okSlot = isfinite(va) && va > 0.f && isfinite(vb) && vb > 0.f && isfinite(vd) && vd > 0.f;
+      }
+      if (!okSlot && s.measured[slot]) { s.measured[slot] = false; if (s.sites > 0) --s.sites; }
+    }
+  }
 }
 inline void measurePass0(int np, size_t cs, int C, int n, const void* a8, const void* b8, const void* dBf16, int slot, float alpha) {
   auto& s = st();

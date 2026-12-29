@@ -138,13 +138,14 @@ inline bool tokB8Takes(int n, int heads) {
 }
 inline bool tok16B8Env() { static const bool v = !(getenv("AF3_TOK16_B8") && !atoi(getenv("AF3_TOK16_B8"))); return v; }
 inline bool tok16B8200Env() { static const bool v = getenv("AF3_TOK16_B8_200") && atoi(getenv("AF3_TOK16_B8_200")) != 0; return v; }
+inline bool tok16B8R4_200Takes(int n, int heads);
 inline bool tok16B8Takes(int n, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads;
   return false;
 #else
   if (!tok16B8Env() || heads != 16 || tokDeviceSms() < 128) return false;
-  if (tok16B8200Env() && n >= 193 && n <= 208) return true;
+  if (n >= 193 && n <= 208) return tok16B8R4_200Takes(n, heads);
   if (n < 385 || n > 1408) return false;
   if (n <= 400) return true;
   const int qt = (n + BQ - 1) / BQ;
@@ -750,6 +751,17 @@ inline bool tokS192ShortOn() {
   static const bool shortOn = !(getenv("AF3_TOK_S192_SHORT") && !atoi(getenv("AF3_TOK_S192_SHORT")));
   static const bool apShort = !(getenv("AF3_TOK_192A_SHORT") && !atoi(getenv("AF3_TOK_192A_SHORT")));
   return tokS192On() && shortOn && apShort && tokPvHaccEnv();
+}
+inline int tokW128Env() { static const int v = getenv("AF3_TOK_W128") ? atoi(getenv("AF3_TOK_W128")) : 3; return v; }
+inline bool tok16B8R4_200Takes(int n, int heads) {
+#ifdef LF_EF2_BUILD
+  (void)n; (void)heads;
+  return false;
+#else
+  return tok16B8Env() && tok16B8200Env() && heads == 16 && n >= 193 && n <= 208 &&
+         hopperKernels() && tokUseR4_200(n, heads, 5, tokDeviceSms()) &&
+         tokR4_128Env() && (tokW128Env() & 2) != 0 && tokS192ShortOn() && lfmath::allowApprox2();
+#endif
 }
 inline bool tokR2Env()      { static const bool v = !(getenv("AF3_TOK_R2") && !atoi(getenv("AF3_TOK_R2"))); return v; }
 inline bool tokR2V256Env()  { static const bool v = !(getenv("AF3_TOK_R2_V256") && !atoi(getenv("AF3_TOK_R2_V256"))); return v; }
@@ -5460,8 +5472,8 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   const dim3 grid((unsigned)heads, (unsigned)rows, 1u);
   const bool useApprox = useTokShortApprox();
   const int apMode = !useApprox ? 0 : ((TOK90_V256 && tokS192ShortOn()) ? 2 : 1);
-  static const int r4_128 = getenv("AF3_TOK_R4_128") ? atoi(getenv("AF3_TOK_R4_128")) : 1;
-  if (TOK90_QK8 && pt.e8 > 0.f && apMode == 2 && r4_128 > 0 && n >= 193 && n <= 208 && heads == 16 && rows == 5 && tokDeviceSms() >= 128) {
+  const bool r4_128 = tokR4_128Env();
+  if (TOK90_QK8 && pt.e8 > 0.f && apMode == 2 && r4_128 && n >= 193 && n <= 208 && heads == 16 && rows == 5 && tokDeviceSms() >= 128) {
     R2TailParams pt80 = pt;
     pt80.s192D = tokS192DVal(pt.e8, true);
     pt80.mq32  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_QK8,
@@ -5506,7 +5518,7 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
     else       { if (useG8) launchR4E8(std::false_type{}, std::true_type{}); else launchR4E8(std::false_type{}, std::false_type{}); }
     return;
   }
-  if (r4_128 > 0 && heads == 16 && rows == 5 && tokDeviceSms() >= 128) {
+  if (r4_128 && heads == 16 && rows == 5 && tokDeviceSms() >= 128) {
     const dim3 grid128((unsigned)heads, 8u, 1u);
     // (launched with 171,008 B although the kernel uses 157,232: that puts this one kernel of the 200-token block loop in the
     //  196 KiB shared-memory step. The projection kernels of the 16-bit and plain 8-bit modes fill the 164 KiB step to within
@@ -5536,7 +5548,7 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
       pdlLaunch(k, grid128, dim3(LayR4_128::THREADS), smem128, pt);
     };
     // (plain softmax path: K / V tiles as one 96-B SW128 box each. AF3_TOK_W128=0: the two-box form)
-    static const int tokW128 = getenv("AF3_TOK_W128") ? atoi(getenv("AF3_TOK_W128")) : 3;   // bit 0: plain path, bit 1: S192 + ONES path
+    const int tokW128 = tokW128Env();   // bit 0: plain path, bit 1: S192 + ONES path
     auto goW = [&](auto e8Tag, auto apTag) {
       constexpr bool E8 = decltype(e8Tag)::value;
       constexpr int AP = decltype(apTag)::value;
@@ -5556,9 +5568,9 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
         //  keys 128..207), so it lives in the level-2 instance only and has its own switch)
         static const bool tokT80 = !(getenv("AF3_TOK_T80") && !atoi(getenv("AF3_TOK_T80")));
         if constexpr (!E8) {
-          const bool useB8_200 = tok16B8Env() && tok16B8200Env() && n >= 193 && n <= 208 &&
+          const bool useB8_200 = tok16B8R4_200Takes(n, heads) &&
               (TOK90_BIAS8 != nullptr) && TOK90_BIAS8_STRIDE >= stride && (TOK90_BIAS8_STRIDE & 63) == 0 &&
-              lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+              !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
           if (useB8_200) {
             const uint64_t s8 = (uint64_t)TOK90_BIAS8_STRIDE;
             pw.mb  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_BIAS8, { s8, (uint64_t)n, (uint64_t)heads },

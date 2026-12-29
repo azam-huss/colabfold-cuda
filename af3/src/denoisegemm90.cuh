@@ -3571,7 +3571,7 @@ inline void launchF16ZeroY192x96(const half* x, const half* wKMajorPerm32, half*
 
 // 1-WG FP16 X @ W^T (BM=64, BN=96, BK=64, ST=8, 128 thr, 164 KiB SMEM) with PERM32 weights + ZeroY direct STG.128 + PRE_W + PDL + HACC.
 // At L=200 (M=1008, N=768): 16 x 8 = 128 CTAs (97% SM fill on 132 SMs vs 96 CTAs = 73% for 64x128; -25% per-CTA work, Claude ncu).
-template <int ST, int KFIX = 0, bool MT_FAST = true, bool HACC = false, int PRE_W = ST>
+template <int ST, int KFIX = 0, bool MT_FAST = true, bool HACC = false, int PRE_W = ST, int Y8_FMT = 0>
 __global__ void __launch_bounds__(128, 1)
 f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -3682,19 +3682,24 @@ f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
   for (int side = 0; side < 2; ++side) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
-      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      if constexpr (HACC) {
-        dgStoreAndCheck<3>(dst, accH, side, row, p.liveM);
+      if constexpr (HACC && Y8_FMT > 0) {
+        half* dst8 = reinterpret_cast<half*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.N + n0 + tig * 8);
+        dgStoreAndCheck<3, Y8_FMT>(dst8, accH, side, row, p.liveM);
       } else {
-        const int o = side ? 2 : 0;
+        half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+        if constexpr (HACC) {
+          dgStoreAndCheck<3>(dst, accH, side, row, p.liveM);
+        } else {
+          const int o = side ? 2 : 0;
 #pragma unroll
-        for (int gg = 0; gg < 3; ++gg) {
-          const int b = gg * 16;
-          const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
-          const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
-          const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
-          const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          for (int gg = 0; gg < 3; ++gg) {
+            const int b = gg * 16;
+            const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+            const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+            const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+            const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          }
         }
       }
     }
@@ -3704,7 +3709,7 @@ f16ZeroY1WgN96K(const __grid_constant__ ZeroYP p) {
 
 // 2-WG FP16 X @ W^T (BM=128, BN=96, BK=64, ST=6, 256 thr, 172 KiB SMEM) with PERM32 + ZeroY STG.128 + PRE_W=3 + PDL + HACC.
 // At L=400 (M=2000, N=768): 16 x 8 = 128 CTAs (97% SM fill in 1 wave), replacing FP32 SMEM-epilogue f16CtK.
-template <int ST, int KFIX = 0, bool HACC = false, int PRE_W = 3>
+template <int ST, int KFIX = 0, bool HACC = false, int PRE_W = 3, int Y8_FMT = 0>
 __global__ void __launch_bounds__(256, 1)
 f16ZeroY2WgN96K(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -3815,19 +3820,24 @@ f16ZeroY2WgN96K(const __grid_constant__ ZeroYP p) {
   for (int side = 0; side < 2; ++side) {
     const int row = side ? r1 : r0;
     if (row < p.M) {
-      half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
-      if constexpr (HACC) {
-        dgStoreAndCheck<3>(dst, accH, side, row, p.liveM);
+      if constexpr (HACC && Y8_FMT > 0) {
+        half* dst8 = reinterpret_cast<half*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.N + n0 + tig * 8);
+        dgStoreAndCheck<3, Y8_FMT>(dst8, accH, side, row, p.liveM);
       } else {
-        const int o = side ? 2 : 0;
+        half* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
+        if constexpr (HACC) {
+          dgStoreAndCheck<3>(dst, accH, side, row, p.liveM);
+        } else {
+          const int o = side ? 2 : 0;
 #pragma unroll
-        for (int gg = 0; gg < 3; ++gg) {
-          const int b = gg * 16;
-          const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
-          const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
-          const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
-          const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
-          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          for (int gg = 0; gg < 3; ++gg) {
+            const int b = gg * 16;
+            const uint32_t w0 = pack_h2(acc[b+o+0],  acc[b+o+1]);
+            const uint32_t w1 = pack_h2(acc[b+o+4],  acc[b+o+5]);
+            const uint32_t w2 = pack_h2(acc[b+o+8],  acc[b+o+9]);
+            const uint32_t w3 = pack_h2(acc[b+o+12], acc[b+o+13]);
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+          }
         }
       }
     }
@@ -5378,7 +5388,7 @@ inline void launchF16TileHyb192_256(const half* x, const half* wKMajorPerm32, ha
 // --n96-prew=8 restores eight.
 inline int N96_PREW = 4;
 
-template <int ST, int KFIX = 0>
+template <int ST, int KFIX = 0, int Y8_FMT = 0>
 inline void launchF16ZeroY1WgN96(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 64, BN = 96, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
@@ -5388,6 +5398,22 @@ inline void launchF16ZeroY1WgN96(const half* x, const half* wKMajorPerm32, half*
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = 1.f; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
   const int nTiles = N / BN, mTiles = (M + BM - 1) / BM;
+  if constexpr (Y8_FMT > 0) {
+    if constexpr (ST == 8) {
+      if (N96_PREW == 4) {
+        static LF_TLS bool attr4Y = false;
+        auto fn = f16ZeroY1WgN96K<ST, KFIX, true, true, 4, Y8_FMT>;
+        if (!attr4Y) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr4Y = true; }
+        pdlLaunchCl2D(fn, dim3((unsigned)mTiles, (unsigned)nTiles), dim3(1, 2, 1), dim3(128), smem, p);
+        return;
+      }
+    }
+    static LF_TLS bool attrHY = false;
+    auto fn = f16ZeroY1WgN96K<ST, KFIX, true, true, ST, Y8_FMT>;
+    if (!attrHY) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrHY = true; }
+    pdlLaunchCl2D(fn, dim3((unsigned)mTiles, (unsigned)nTiles), dim3(1, 2, 1), dim3(128), smem, p);
+    return;
+  }
   if (dgHaccShortN96On(M, N)) {
     if constexpr (ST == 8) {
       if (N96_PREW == 4) {
@@ -5407,7 +5433,7 @@ inline void launchF16ZeroY1WgN96(const half* x, const half* wKMajorPerm32, half*
   pdlLaunchCl2D(f16ZeroY1WgN96K<ST, KFIX, true, false>, dim3((unsigned)mTiles, (unsigned)nTiles), dim3(1, 2, 1), dim3(128), smem, p);
 }
 
-template <int ST, int KFIX = 0>
+template <int ST, int KFIX = 0, int Y8_FMT = 0>
 inline void launchF16ZeroY2WgN96(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
   constexpr int BM = 128, BN = 96, BK = 64;
   constexpr int smem = ST * (BM + BN) * BK * 2 + 128;
@@ -5417,6 +5443,13 @@ inline void launchF16ZeroY2WgN96(const half* x, const half* wKMajorPerm32, half*
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajorPerm32, K, N, (size_t)K * 2, BK, BN);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = 1.f; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
   const int nTiles = N / BN, mTiles = (M + BM - 1) / BM;
+  if constexpr (Y8_FMT > 0) {
+    static LF_TLS bool attrHY = false;
+    auto fn = f16ZeroY2WgN96K<ST, KFIX, true, 3, Y8_FMT>;
+    if (!attrHY) { CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrHY = true; }
+    pdlLaunchCl2D(fn, dim3((unsigned)mTiles, (unsigned)nTiles), dim3(1, 2, 1), dim3(256), smem, p);
+    return;
+  }
   if (dgHaccShortN96On(M, N)) {
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16ZeroY2WgN96K<ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
@@ -8891,11 +8924,24 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
     else                                               launchFp8ZeroYTile<3, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha, liveM);
   }
 }
-// (#1238, AF3_DIFF_Y8=1 e5m2 / 2 e4m3 x0.25, default off): narrow 1-byte y storage for non-FUSE_RES Out/Down (M >= 2500).
+// (#1238, AF3_DIFF_Y8=1 e5m2 / 2 e4m3 x0.25, default off): narrow 1-byte y storage for non-FUSE_RES Out/Down (M >= 2500; AF3_DIFF_Y8_SHORT extends to L=200/400).
 template <int KFIX>
 inline bool runFp8ZyY8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, int liveM, int fmt) {
   if (fmt != 1 && fmt != 2) return false;
-  if (M < 2500 || zy8N96(M) || M <= 1408 || use522Ct8(M)) return false;
+  static const int y8Short = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 0;
+  if (const int n96 = zy8N96(M)) {
+    if (!((n96 == 1 && (y8Short & 1)) || (n96 == 2 && (y8Short & 2)))) return false;
+    const int lm = (liveM > 0 && liveM < M) ? liveM : M;
+    if (!(hacc8ScaleOk(alpha, 0x1p-24f, 65504.f) && tri90::diffHacc8Active(lm))) return false;
+    auto goS = [&](auto fmtTag) -> bool {
+      constexpr int F = decltype(fmtTag)::value;
+      if (n96 == 1) launchFp8ZeroYTile<1, 96, KFIX == 768 ? 7 : 6, KFIX, F>(x8, w8Perm32, out, M, 768, KFIX, alpha, liveM);
+      else          launchFp8ZeroYTile<2, 96, 5, KFIX, F>(x8, w8Perm32, out, M, 768, KFIX, alpha, liveM);
+      return true;
+    };
+    return (fmt == 1) ? goS(std::integral_constant<int, 1>{}) : goS(std::integral_constant<int, 2>{});
+  }
+  if (M < 2500 || M <= 1408 || use522Ct8(M)) return false;
   const int lm = (liveM > 0 && liveM < M) ? liveM : M;
   if (!(hacc8ScaleOk(alpha, 0x1p-24f, 65504.f) && tri90::diffHacc8Active(lm))) return false;
   auto go = [&](auto fmtTag) -> bool {
@@ -8910,6 +8956,23 @@ inline bool runFp8ZyY8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, in
 template <int KFIX>
 inline bool runF16ZyY8(const half* x, const half* wPerm32, half* out, int M, int liveM, int fmt) {
   if (fmt != 1 && fmt != 2) return false;
+  static const int y8Short = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 0;
+  if (y8Short && (M < 2500 || useZy64x96(M) || use522Ct16(M))) {
+    if (!dgHaccShortN96On(M, 768)) return false;
+    auto goS16 = [&](auto fmtTag) -> bool {
+      constexpr int F = decltype(fmtTag)::value;
+      if ((y8Short & 1) && useZy64x96(M)) {
+        launchF16ZeroY1WgN96<8, KFIX, F>(x, wPerm32, out, M, 768, KFIX, liveM);
+        return true;
+      }
+      if ((y8Short & 2) && M > 1408 && use522Ct16(M) && zy2N96On() && ((M + 127) / 128) * 8 <= smCount()) {
+        launchF16ZeroY2WgN96<6, KFIX, F>(x, wPerm32, out, M, 768, KFIX, liveM);
+        return true;
+      }
+      return false;
+    };
+    return (fmt == 1) ? goS16(std::integral_constant<int, 1>{}) : goS16(std::integral_constant<int, 2>{});
+  }
   if (M < 2500 || useZy64x96(M) || M <= 1408 || use522Ct16(M) || !dgHaccOn(M, 768)) return false;
   static const bool hacc192x96 = !(getenv("AF3_DG_HACC_192X96") && !atoi(getenv("AF3_DG_HACC_192X96")));
   auto go = [&](auto fmtTag) -> bool {

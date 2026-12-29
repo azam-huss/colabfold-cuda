@@ -553,7 +553,7 @@ __global__ void triP8UpdateScalesK(const float* __restrict__ dAmax, float* __res
   dScale[i] = s;
   dEpsScaled[i] = 1e-5f * s * s;
 }
-namespace tci8 { inline void beginFold(bool inTrunk, int lastPass, int n); inline void endFold(); inline void flushScales(); }      // (fable #727, below)
+namespace tci8 { inline void beginFold(bool inTrunk, int lastPass, int n, bool forcePass1 = false); inline void endFold(); inline void flushScales(); inline bool pass1Mode(); inline bool pass1Env(); }      // (fable #727, below)
 struct TriP8State {
   static constexpr int MAX_SLOTS = 128;
   float* dAmax = nullptr;
@@ -596,12 +596,13 @@ inline int confTci8Env() { static const int v = getenv("AF3_CONF_TCI8") ? atoi(g
 inline void triP8BeginConf(bool eligible, int n, int lastPass = 0) {
   auto& st = triP8();
   for (int i = 0; i < 16; ++i) st.pass0Ran[i] = false;
-  if (!eligible || triP8Mode() <= 0 || !hopperKernels()) { st.inTrunk = false; tci8::beginFold(false, 0, n); return; }
+  if (!eligible || triP8Mode() <= 0 || !hopperKernels()) { st.inTrunk = false; tci8::beginFold(false, 0, n, false); return; }
   triP8Ensure();
   st.pass = 0;
   st.inTrunk = true;
   CK(cudaMemsetAsync(st.dAmax, 0, 16 * sizeof(float), STREAM));
-  tci8::beginFold(confTci8Env() > 0 && lastPass >= 2, lastPass, n);
+  const bool confP1 = tci8::pass1Env();
+  tci8::beginFold(confTci8Env() > 0 && lastPass >= (confP1 ? 1 : 2), lastPass, n, confP1);
 }
 inline void triP8EndFold() { tci8::endFold(); triP8().inTrunk = false; }
 inline void triP8OnPass(int pass) {
@@ -609,9 +610,10 @@ inline void triP8OnPass(int pass) {
   st.pass = pass;
   const int mode = triP8Mode();
   if (mode <= 0 || !st.inTrunk || !st.dAmax) return;
-  if (pass == 2) tci8::flushScales();     // (before the pass is captured)
+  if (pass == 2 && !tci8::pass1Mode()) tci8::flushScales();     // (before the pass is captured)
   if (pass == 1) {
     triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st.dAmax, st.dScale, st.dEpsScaled, TriP8State::MAX_SLOTS, 64.f);
+    if (tci8::pass1Mode()) tci8::flushScales();
   } else if (pass >= 2 && mode == 1) {
     triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st.dAmax, st.dScale, st.dEpsScaled, TriP8State::MAX_SLOTS, 128.f);
   }
@@ -752,18 +754,21 @@ inline float margin() { static const float v = getenv("AF3_TC_I8_MARGIN") ? (flo
 inline bool sayEnv() { static const bool v = getenv("AF3_TC_I8_SAY") && atoi(getenv("AF3_TC_I8_SAY")); return v; }
 inline int minN() { static const int v = getenv("AF3_TC_I8_MINN") ? atoi(getenv("AF3_TC_I8_MINN")) : 609; return v; }
 inline int convOnly() { static const int v = getenv("AF3_TC_I8_CONV") ? atoi(getenv("AF3_TC_I8_CONV")) : 0; return v; }
+inline bool pass1Env() { static const bool v = getenv("AF3_TC_I8_PASS1") && atoi(getenv("AF3_TC_I8_PASS1")) != 0; return v; }
+inline int pass1MinN() { static const int v = getenv("AF3_TC_I8_PASS1_MINN") ? atoi(getenv("AF3_TC_I8_PASS1_MINN")) : 577; return v; }
 struct SiteBits { uint32_t w[(S + 31) / 32]; };
 struct State {
   float *scA = nullptr, *scB = nullptr, *rD = nullptr;     // [S][CH]
   float* alphaLt = nullptr;                                 // [S], then one zero (the library's beta)
   uint32_t* mx = nullptr;                                   // [S][3][CH]: largest e4m3 magnitude byte of plane A, B, D in pass 1
-  bool fold = false, planOk[S] = {}, measured[S] = {};
+  bool fold = false, pass1 = false, planOk[S] = {}, measured[S] = {};
   bool planesS8[S] = {};                                    // (this pass: the previous site's kernel wrote this site's planes as int8)
   bool kernOk[S] = {};                                      // (pass 1: this site's writer and reader took the forms that have int8 instances)
   SiteBits pend = {}; int pendN = 0; float pendAlpha = 0.f;  // (measured in pass 1, scales not computed yet: flushScales)
   long calls = 0, sites = 0;
 };
 inline State& st() { static LF_TLS State s; return s; }
+inline bool pass1Mode() { return st().pass1; }
 inline void ensure() {
   auto& s = st();
   if (s.scA) return;
@@ -772,25 +777,27 @@ inline void ensure() {
   CK(cudaMemset(s.scA, 0, (size_t)S * CH * 4)); CK(cudaMemset(s.scB, 0, (size_t)S * CH * 4)); CK(cudaMemset(s.rD, 0, (size_t)S * CH * 4));
   CK(cudaMemset(s.alphaLt, 0, (size_t)(S + 1) * 4)); CK(cudaMemset(s.mx, 0, (size_t)S * 3 * CH * 4));
 }
-inline void beginFold(bool inTrunk, int lastPass, int n) {
+inline void beginFold(bool inTrunk, int lastPass, int n, bool forcePass1) {
   auto& s = st();
   for (int i = 0; i < S; ++i) { s.planOk[i] = false; s.measured[i] = false; s.planesS8[i] = false; s.kernOk[i] = false; }
   s.calls = 0; s.sites = 0; s.pend = {}; s.pendN = 0;
+  s.pass1 = forcePass1 || (pass1Env() && n >= pass1MinN());
   // (the frozen site scale: rangeD is in its units. A fold of fewer than three passes has no int8 pass: it keeps today's capture)
-  s.fold = on() > 0 && inTrunk && triP8Mode() == 2 && lastPass >= 2 && n >= minN();     // (below minN nothing is allocated or armed)
+  s.fold = on() > 0 && inTrunk && triP8Mode() == 2 && lastPass >= (s.pass1 ? 1 : 2) && n >= minN();     // (below minN nothing is allocated or armed)
+  if (!s.fold) s.pass1 = false;
   if (s.fold) ensure();
 }
 inline void endFold() {
   static const bool say = getenv("AF3_TC_I8_SAY") && atoi(getenv("AF3_TC_I8_SAY"));
   auto& s = st();
   if (say && s.fold) fprintf(stderr, "tci8: %ld int8 contraction launches from the host (a captured pass counts once), %ld sites measured\n", s.calls, s.sites);
-  s.fold = false;
+  s.fold = false; s.pass1 = false;
 }
 // (af3.cu: pass 1 runs eagerly and measures, the captured pass is pass 2)
 inline bool foldOn() { return st().fold && triP8().inTrunk; }
 // (pass 1 runs eagerly only when pass 0 found a plan for some site: a fold with none keeps today's capture at pass 1)
 inline bool measuring() {
-  if (!foldOn()) return false;
+  if (!foldOn() || pass1Mode()) return false;
   for (int i = 0; i < S; ++i) if (st().planOk[i]) return true;
   return false;
 }
@@ -799,12 +806,12 @@ inline bool measuring() {
 // found the plan, pass 1 measured it, and pass 1's writer and reader went through the forms that hold int8 instances (learn) -
 // so no conversion pass runs outside AF3_TC_I8_CONV=1, and a width whose kernels take another form keeps e4m3.
 inline bool base(int slot) {
-  return slot >= 0 && slot < S && foldOn() && triP8().pass >= 2 && triP8().pass0Ran[slot] && st().planOk[slot] && st().measured[slot] &&
+  return slot >= 0 && slot < S && foldOn() && triP8().pass >= (pass1Mode() ? 1 : 2) && triP8().pass0Ran[slot] && st().planOk[slot] && st().measured[slot] &&
          (convOnly() || st().kernOk[slot]);
 }
 inline bool site(int slot) { return base(slot) && base(slot ^ 1); }
 inline void learn(int slot, bool writerAble, bool readerAble) {
-  if (slot >= 0 && slot < S && foldOn() && triP8().pass == 1) st().kernOk[slot] = writerAble && readerAble;
+  if (slot >= 0 && slot < S && foldOn() && triP8().pass == (pass1Mode() ? 0 : 1)) st().kernOk[slot] = writerAble && readerAble;
 }
 inline void gavePlanes(int slot) { if (slot >= 0 && slot < S) st().planesS8[slot] = true; }
 inline bool takePlanes(int slot) { if (slot < 0 || slot >= S) return false; const bool v = st().planesS8[slot]; st().planesS8[slot] = false; return v; }
@@ -816,6 +823,10 @@ __device__ __forceinline__ float e4m3mag(uint32_t b) {     // (the magnitude of 
   b &= 127u; if (b == 127u) b = 126u;
   const int E = (int)(b >> 3), m = (int)(b & 7u);
   return E ? ldexpf(1.f + (float)m * 0.125f, E - 7) : (float)m * (1.f / 512.f);
+}
+__device__ __forceinline__ float bf16mag(uint32_t u) {
+  u &= 0x7fffu; if (u > 0x7f7fu) u = 0x7f7fu;
+  return __uint_as_float(u << 16);
 }
 __device__ __forceinline__ uint8_t toE4(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -853,11 +864,57 @@ __global__ void measK(const uint8_t* __restrict__ a, const uint8_t* __restrict__
     mx[pl * CH + c] = t;
   }
 }
+// Pass-0 range measurer: planes 0/1 are e4m3 (a8, b8), plane 2 is bf16 product (dBf16).
+__global__ void measK0(const uint8_t* __restrict__ a, const uint8_t* __restrict__ b, const uint16_t* __restrict__ dBf16,
+                       size_t cs, int np, int n, int sub, uint32_t* __restrict__ mx) {
+  const int pl = blockIdx.x / CH, c = blockIdx.x % CH;
+  const int rows = (n + sub - 1) / sub;
+  uint32_t t = 0;
+  if (pl < 2) {
+    constexpr uint64_t H = 0x8080808080808080ull;
+    const uint8_t* x = (pl == 0 ? a : b) + (size_t)c * cs;
+    const int wpr = (n + 7) >> 3;
+    const uint64_t tail = (n & 7) ? ((1ull << ((n & 7) * 8)) - 1ull) : ~0ull;
+    uint64_t m = 0;
+    for (int i = threadIdx.x; i < rows * wpr; i += blockDim.x) {
+      const int r = (i / wpr) * sub, w = i % wpr;
+      uint64_t v = *reinterpret_cast<const uint64_t*>(x + (size_t)r * np + (size_t)w * 8) & ~H;
+      if (w == wpr - 1) v &= tail;
+      const uint64_t ge = (((v | H) - m) & H) >> 7;
+      const uint64_t k = ge * 0xffull;
+      m = (v & k) | (m & ~k);
+    }
+    for (int k = 0; k < 8; ++k) t = max(t, (uint32_t)((m >> (8 * k)) & 0xffull));
+  } else {
+    const uint16_t* x = dBf16 + (size_t)c * cs;
+    const int wpr = (n + 3) >> 2;
+    for (int i = threadIdx.x; i < rows * wpr; i += blockDim.x) {
+      const int r = (i / wpr) * sub, w = i % wpr;
+      const int col0 = w * 4;
+      const uint64_t v = *reinterpret_cast<const uint64_t*>(x + (size_t)r * np + (size_t)col0);
+      for (int k = 0; k < 4; ++k) {
+        if (col0 + k < n) {
+          uint32_t u = (uint32_t)((v >> (16 * k)) & 0x7fffu);
+          if (u > 0x7f7fu) u = 0x7f7fu;
+          t = max(t, u);
+        }
+      }
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) t = max(t, __shfl_xor_sync(0xffffffffu, t, o));
+  __shared__ uint32_t red[32];
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = t;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int k = 1; k < (int)(blockDim.x >> 5); ++k) t = max(t, red[k]);
+    mx[pl * CH + c] = t;
+  }
+}
 // One block, a thread a channel.
 // (block b does slot b; bit b of `sites` clear = nothing measured there, its scales stay)
 __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ sAAll, float* __restrict__ sBAll, float* __restrict__ rDAll,
                        float* __restrict__ alphaAll, const float* __restrict__ dScaleAll, const float alpha, const float mg, const float quant,
-                       const SiteBits sites) {
+                       const SiteBits sites, bool dIsBf16 = false) {
   const int slot = (int)blockIdx.x;
   if (!((sites.w[slot >> 5] >> (slot & 31)) & 1u)) return;
   const uint32_t* mx = mxAll + (size_t)slot * 3 * CH;
@@ -869,14 +926,16 @@ __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ s
   const int c = threadIdx.x;
   // (a channel that is silent in the sampled rows of pass 1 takes the site's largest range of that plane: coarse codes if it
   // wakes up in a later pass, never a product decoded as zero - chatgpt's review)
+  const float dSc = dIsBf16 ? dScale[0] : 1.f;
+  auto dMag = [&](uint32_t u) -> float { return dIsBf16 ? (bf16mag(u) * dSc) : e4m3mag(u); };
   float mA = 0.f, mB = 0.f, mD = 0.f;
-  for (int i = 0; i < CH; ++i) { mA = fmaxf(mA, e4m3mag(mx[i])); mB = fmaxf(mB, e4m3mag(mx[CH + i])); mD = fmaxf(mD, e4m3mag(mx[2 * CH + i])); }
+  for (int i = 0; i < CH; ++i) { mA = fmaxf(mA, e4m3mag(mx[i])); mB = fmaxf(mB, e4m3mag(mx[CH + i])); mD = fmaxf(mD, dMag(mx[2 * CH + i])); }
   // (#751, CZ's review: a plane with no live code at all in the sampled rows takes the full e4m3 range - coarse codes that cannot
   //  clip - instead of scales of zero, which would decode the site's products as zero in every later pass)
   if (mA == 0.f) mA = 448.f;
   if (mB == 0.f) mB = 448.f;
   if (mD == 0.f) mD = 448.f;
-  float a0 = e4m3mag(mx[c]), b0 = e4m3mag(mx[CH + c]), d0 = e4m3mag(mx[2 * CH + c]);
+  float a0 = e4m3mag(mx[c]), b0 = e4m3mag(mx[CH + c]), d0 = dMag(mx[2 * CH + c]);
   if (a0 == 0.f) a0 = mA;
   if (b0 == 0.f) b0 = mB;
   if (d0 == 0.f) d0 = mD;
@@ -1076,8 +1135,17 @@ inline void warm(int np, size_t cs, int C, int m, int slot, int n) {
 inline void flushScales() {
   auto& s = st();
   if (!s.pendN) return;
-  scaleK<<<S, CH, 0, STREAM>>>(s.mx, s.scA, s.scB, s.rD, s.alphaLt, triP8().dScale, s.pendAlpha, margin(), quantEnv(), s.pend);
+  scaleK<<<S, CH, 0, STREAM>>>(s.mx, s.scA, s.scB, s.rD, s.alphaLt, triP8().dScale, s.pendAlpha, margin(), quantEnv(), s.pend, pass1Mode());
   s.pend = {}; s.pendN = 0;
+}
+inline void measurePass0(int np, size_t cs, int C, int n, const void* a8, const void* b8, const void* dBf16, int slot, float alpha) {
+  auto& s = st();
+  if (!foldOn() || !pass1Mode() || slot < 0 || slot >= S || !s.planOk[slot] || triP8().pass != 0) return;
+  uint32_t* mx = s.mx + (size_t)slot * 3 * CH;
+  measK0<<<3 * CH, 1024, 0, STREAM>>>((const uint8_t*)a8, (const uint8_t*)b8, (const uint16_t*)dBf16, cs, np, n, sub(), mx);
+  if (s.pendN && alpha != s.pendAlpha) flushScales();
+  s.pend.w[slot >> 5] |= 1u << (slot & 31); ++s.pendN; s.pendAlpha = alpha;
+  s.measured[slot] = true; ++s.sites;
 }
 inline void measure(int np, size_t cs, int C, int n, const void* a8, const void* b8, const void* d8, int slot, float alpha) {
   auto& s = st();

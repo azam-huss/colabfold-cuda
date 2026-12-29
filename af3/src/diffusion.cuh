@@ -4658,9 +4658,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   bool prevResFused = false;   // (the previous block's ZeroY down projection already added its gated residual into FP16 act)
   int projY8Fmt = 0;           // (#1242, AF3_DIFF_Y8=1 e5m2 default ON for 8a2, 0 default OFF for 16a2; 0 forces both off, 2 e4m3 x0.25)
   static const int diffY8Env = getenv("AF3_DIFF_Y8") ? atoi(getenv("AF3_DIFF_Y8")) : -1;
+  static const int diffY8Short = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 0;
+  const int diffY8MinN = diffY8Short ? 192 : 500;
   const int diffY8Cfg8 = (diffY8Env >= 0) ? diffY8Env : 1;
-  const int diffY8Fmt8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Cfg8 : 0;
-  const int diffY8Fmt16 = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Env : 0;
+  const int diffY8Fmt8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= diffY8MinN ? diffY8Cfg8 : 0;
+  const int diffY8Fmt16 = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= diffY8MinN ? diffY8Env : 0;
   static LF_TLS const unsigned long long* dtOffPtr = nullptr;
   if (!dtOffPtr) { void* p = nullptr; CK(cudaGetSymbolAddress(&p, LF_DT_OFF)); dtOffPtr = (const unsigned long long*)p; }
   static const bool fuseZyRes = !(getenv("AF3_FUSE_ZY_RES") && !atoi(getenv("AF3_FUSE_ZY_RES")));

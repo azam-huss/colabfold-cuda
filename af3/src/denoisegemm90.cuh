@@ -8958,14 +8958,16 @@ inline bool runF16ZyY8(const half* x, const half* wPerm32, half* out, int M, int
   if (fmt != 1 && fmt != 2) return false;
   static const int y8Short = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 0;
   if (y8Short && (M < 2500 || useZy64x96(M) || use522Ct16(M))) {
-    if (!dgHaccShortN96On(M, 768)) return false;
+    if (!dgHaccShortN96Eligible(M, 768)) return false;
     auto goS16 = [&](auto fmtTag) -> bool {
       constexpr int F = decltype(fmtTag)::value;
       if ((y8Short & 1) && useZy64x96(M)) {
+        if (!dgHaccShortN96On(M, 768)) return false;
         launchF16ZeroY1WgN96<8, KFIX, F>(x, wPerm32, out, M, 768, KFIX, liveM);
         return true;
       }
       if ((y8Short & 2) && M > 1408 && use522Ct16(M) && zy2N96On() && ((M + 127) / 128) * 8 <= smCount()) {
+        if (!dgHaccShortN96On(M, 768)) return false;
         launchF16ZeroY2WgN96<6, KFIX, F>(x, wPerm32, out, M, 768, KFIX, liveM);
         return true;
       }

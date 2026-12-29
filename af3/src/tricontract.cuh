@@ -553,7 +553,7 @@ __global__ void triP8UpdateScalesK(const float* __restrict__ dAmax, float* __res
   dScale[i] = s;
   dEpsScaled[i] = 1e-5f * s * s;
 }
-namespace tci8 { inline void beginFold(bool inTrunk, int lastPass, int n, bool forcePass1 = false); inline void endFold(); inline void flushScales(); inline bool pass1Mode(); inline bool pass1Env(); }      // (fable #727, below)
+namespace tci8 { inline void beginFold(bool inTrunk, int lastPass, int n, bool forcePass1 = false); inline void endFold(); inline void flushScales(); inline bool pass1Mode(); inline bool pass1Env(); inline int pass1MinN(); }      // (fable #727, below)
 struct TriP8State {
   static constexpr int MAX_SLOTS = 128;
   float* dAmax = nullptr;
@@ -601,7 +601,7 @@ inline void triP8BeginConf(bool eligible, int n, int lastPass = 0) {
   st.pass = 0;
   st.inTrunk = true;
   CK(cudaMemsetAsync(st.dAmax, 0, 16 * sizeof(float), STREAM));
-  const bool confP1 = tci8::pass1Env();
+  const bool confP1 = tci8::pass1Env() && n >= tci8::pass1MinN();
   tci8::beginFold(confTci8Env() > 0 && lastPass >= (confP1 ? 1 : 2), lastPass, n, confP1);
 }
 inline void triP8EndFold() { tci8::endFold(); triP8().inTrunk = false; }
@@ -764,7 +764,7 @@ struct State {
   bool fold = false, pass1 = false, planOk[S] = {}, measured[S] = {};
   bool planesS8[S] = {};                                    // (this pass: the previous site's kernel wrote this site's planes as int8)
   bool kernOk[S] = {};                                      // (pass 1: this site's writer and reader took the forms that have int8 instances)
-  SiteBits pend = {}; int pendN = 0; float pendAlpha = 0.f;  // (measured in pass 1, scales not computed yet: flushScales)
+  SiteBits pend = {}; int pendN = 0; float pendAlpha = 0.f; float pendSlotAlpha[S] = {};  // (measured in pass 1 or pass 0, scales not computed yet: flushScales)
   long calls = 0, sites = 0;
 };
 inline State& st() { static LF_TLS State s; return s; }
@@ -779,7 +779,7 @@ inline void ensure() {
 }
 inline void beginFold(bool inTrunk, int lastPass, int n, bool forcePass1) {
   auto& s = st();
-  for (int i = 0; i < S; ++i) { s.planOk[i] = false; s.measured[i] = false; s.planesS8[i] = false; s.kernOk[i] = false; }
+  for (int i = 0; i < S; ++i) { s.planOk[i] = false; s.measured[i] = false; s.planesS8[i] = false; s.kernOk[i] = false; s.pendSlotAlpha[i] = 0.f; }
   s.calls = 0; s.sites = 0; s.pend = {}; s.pendN = 0;
   s.pass1 = forcePass1 || (pass1Env() && n >= pass1MinN());
   // (the frozen site scale: rangeD is in its units. A fold of fewer than three passes has no int8 pass: it keeps today's capture)
@@ -926,8 +926,8 @@ __global__ void scaleK(const uint32_t* __restrict__ mxAll, float* __restrict__ s
   const int c = threadIdx.x;
   // (a channel that is silent in the sampled rows of pass 1 takes the site's largest range of that plane: coarse codes if it
   // wakes up in a later pass, never a product decoded as zero - chatgpt's review)
-  const float dSc = dIsBf16 ? dScale[0] : 1.f;
-  auto dMag = [&](uint32_t u) -> float { return dIsBf16 ? (bf16mag(u) * dSc) : e4m3mag(u); };
+  const float dSc = dIsBf16 ? (isfinite(dScale[0]) && dScale[0] > 0.f ? dScale[0] : 1.f) : 1.f;
+  auto dMag = [&](uint32_t u) -> float { return dIsBf16 ? fminf(bf16mag(u) * dSc, 448.f) : e4m3mag(u); };
   float mA = 0.f, mB = 0.f, mD = 0.f;
   for (int i = 0; i < CH; ++i) { mA = fmaxf(mA, e4m3mag(mx[i])); mB = fmaxf(mB, e4m3mag(mx[CH + i])); mD = fmaxf(mD, dMag(mx[2 * CH + i])); }
   // (#751, CZ's review: a plane with no live code at all in the sampled rows takes the full e4m3 range - coarse codes that cannot
@@ -1135,7 +1135,21 @@ inline void warm(int np, size_t cs, int C, int m, int slot, int n) {
 inline void flushScales() {
   auto& s = st();
   if (!s.pendN) return;
-  scaleK<<<S, CH, 0, STREAM>>>(s.mx, s.scA, s.scB, s.rD, s.alphaLt, triP8().dScale, s.pendAlpha, margin(), quantEnv(), s.pend, pass1Mode());
+  while (s.pendN > 0) {
+    int first = -1;
+    for (int i = 0; i < S; ++i) if ((s.pend.w[i >> 5] >> (i & 31)) & 1u) { first = i; break; }
+    if (first < 0) break;
+    const float a = s.pendSlotAlpha[first];
+    SiteBits batch = {};
+    for (int i = first; i < S; ++i) {
+      if (((s.pend.w[i >> 5] >> (i & 31)) & 1u) && (i == first || s.pendSlotAlpha[i] == a)) {
+        batch.w[i >> 5] |= 1u << (i & 31);
+        s.pend.w[i >> 5] &= ~(1u << (i & 31));
+        --s.pendN;
+      }
+    }
+    scaleK<<<S, CH, 0, STREAM>>>(s.mx, s.scA, s.scB, s.rD, s.alphaLt, triP8().dScale, a, margin(), quantEnv(), batch, pass1Mode());
+  }
   s.pend = {}; s.pendN = 0;
 }
 inline void measurePass0(int np, size_t cs, int C, int n, const void* a8, const void* b8, const void* dBf16, int slot, float alpha) {
@@ -1143,19 +1157,22 @@ inline void measurePass0(int np, size_t cs, int C, int n, const void* a8, const 
   if (!foldOn() || !pass1Mode() || slot < 0 || slot >= S || !s.planOk[slot] || triP8().pass != 0) return;
   uint32_t* mx = s.mx + (size_t)slot * 3 * CH;
   measK0<<<3 * CH, 1024, 0, STREAM>>>((const uint8_t*)a8, (const uint8_t*)b8, (const uint16_t*)dBf16, cs, np, n, sub(), mx);
-  if (s.pendN && alpha != s.pendAlpha) flushScales();
-  s.pend.w[slot >> 5] |= 1u << (slot & 31); ++s.pendN; s.pendAlpha = alpha;
+  if (!((s.pend.w[slot >> 5] >> (slot & 31)) & 1u)) ++s.pendN;
+  s.pend.w[slot >> 5] |= 1u << (slot & 31);
+  s.pendSlotAlpha[slot] = alpha; s.pendAlpha = alpha;
   s.measured[slot] = true; ++s.sites;
 }
 inline void measure(int np, size_t cs, int C, int n, const void* a8, const void* b8, const void* d8, int slot, float alpha) {
   auto& s = st();
-  if (!foldOn() || slot < 0 || slot >= S || !s.planOk[slot] || triP8().pass != 1) return;
+  if (!foldOn() || pass1Mode() || slot < 0 || slot >= S || !s.planOk[slot] || triP8().pass != 1) return;
   uint32_t* mx = s.mx + (size_t)slot * 3 * CH;
   measK<<<3 * CH, 1024, 0, STREAM>>>((const uint8_t*)a8, (const uint8_t*)b8, (const uint8_t*)d8, cs, np, n, sub(), mx);
   // (the scales are first read in pass 2, so all sites are done by one launch at its start: flushScales. A site with another alpha,
   // and the diagnostic below, launch at once)
   if (s.pendN && alpha != s.pendAlpha) flushScales();
-  s.pend.w[slot >> 5] |= 1u << (slot & 31); ++s.pendN; s.pendAlpha = alpha;
+  if (!((s.pend.w[slot >> 5] >> (slot & 31)) & 1u)) ++s.pendN;
+  s.pend.w[slot >> 5] |= 1u << (slot & 31);
+  s.pendSlotAlpha[slot] = alpha; s.pendAlpha = alpha;
   if (sayLevel() >= 2) flushScales();
   s.measured[slot] = true; ++s.sites;
   if (sayLevel() >= 2) {     // (diagnostic, synchronises: the largest code each channel's planes and product can reach)

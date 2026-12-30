@@ -119,9 +119,9 @@ __global__ void fourierBatchK(const float* levels, const float* w, const float* 
   out[t] = cosf(6.283185307179586f * (tr * w[k] + b[k]));
 }
 // out[s][i][c] = base[i][c] + v[s][c]
-__global__ void baseplusK(const float* __restrict__ base, const float* __restrict__ v, float* __restrict__ out, int S, int n, int C) {
+__global__ void baseplusK(const float* __restrict__ base, const float* __restrict__ v, float* __restrict__ out, int S, int n, int C, bool vectorized) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((C & 3) == 0 && (((uintptr_t)base | (uintptr_t)v | (uintptr_t)out) & 15) == 0) {
+  if (vectorized) {
     int c4 = C >> 2;
     size_t n4 = (size_t)S * n * c4;
     if (t >= n4) return;
@@ -136,6 +136,11 @@ __global__ void baseplusK(const float* __restrict__ base, const float* __restric
   if (t >= (size_t)S * n * C) return;
   int c = (int)(t % C); size_t si = t / C; int s = (int)(si / n), i = (int)(si % n);
   out[t] = base[(size_t)i * C + c] + v[(size_t)s * C + c];
+}
+inline void launchBasePlus(const float* base, const float* v, float* out, int S, int n, int C) {
+  bool vectorized = (C & 3) == 0 && (((uintptr_t)base | (uintptr_t)v | (uintptr_t)out) & 15) == 0;
+  size_t count = (size_t)S * n * (vectorized ? C / 4 : C);
+  baseplusK<<<blocks(count), 256, 0, STREAM>>>(base, v, out, S, n, C, vectorized);
 }
 inline void setNoise(float noiseLevel) {
   static LF_TLS float* pinned = nullptr;
@@ -446,7 +451,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
   float* proj = scratch<float>("dc.noiseproj", Cs);
   linear<float, float>(en, proj, 1, (int)nc, Cs, P + ".noiseEmbeddingInitialProjection");
   float* single = scratch<float>("dc.single", (size_t)n * Cs);
-  baseplusK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, single, 1, n, Cs);
+  launchBasePlus(DCACHE.singleBase, proj, single, 1, n, Cs);
   for (int k = 0; k < 2; ++k) plainTransition(single, n, Cs, 2, P + ".singleTransitions." + std::to_string(k));
   singleFinalNorm(single, n);
   return { single, DCACHE.pair };
@@ -835,6 +840,8 @@ struct TomaBiasPack24 {
   const half* src[24];
   half* dst[24];
 };
+// Select mean/shifted-mean pooling at launch time so default bmode=1 keeps its original arithmetic.
+template <int BMODE>
 __global__ void __launch_bounds__(256)
 tomaPoolBias24K(TomaBiasPack24 bp, const int* __restrict__ m0, const int* __restrict__ m1,
                 int n, int srcStride, int nm, int dstStride, int bmode) {
@@ -852,6 +859,13 @@ tomaPoolBias24K(TomaBiasPack24 bp, const int* __restrict__ m0, const int* __rest
       const float b0 = __half2float(row[j0]);
       if (j1 < 0) return b0;
       if (j1 > j0 + 1) {      // (AF3_TOMA_GROUP > 2: tokens j0 .. j1, all of them)
+        if constexpr (BMODE == 0 || BMODE == 2) {
+          float sum = b0;
+          for (int q = j0 + 1; q <= j1; ++q) sum += __half2float(row[q]);
+          const float k = (float)(j1 - j0 + 1);
+          const float avg = sum / k;
+          return (BMODE == 2) ? (avg + log2f(k)) : avg;
+        }
         float a = b0;
         for (int q = j0 + 1; q <= j1; ++q) {
           const float v = __half2float(row[q]), hi = fmaxf(a, v), lo = fminf(a, v);
@@ -4658,11 +4672,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   bool prevResFused = false;   // (the previous block's ZeroY down projection already added its gated residual into FP16 act)
   int projY8Fmt = 0;           // (#1242, AF3_DIFF_Y8=1 e5m2 default ON for 8a2, 0 default OFF for 16a2; 0 forces both off, 2 e4m3 x0.25)
   static const int diffY8Env = getenv("AF3_DIFF_Y8") ? atoi(getenv("AF3_DIFF_Y8")) : -1;
-  static const int diffY8Short = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 0;
-  const int diffY8MinN = diffY8Short ? 192 : 500;
+  static const int diffY8Short8  = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 0;
+  static const int diffY8Short16 = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 2;
+  const int diffY8MinN8  = diffY8Short8  ? 192 : 500;
+  const int diffY8MinN16 = diffY8Short16 ? 192 : 500;
   const int diffY8Cfg8 = (diffY8Env >= 0) ? diffY8Env : 1;
-  const int diffY8Fmt8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= diffY8MinN ? diffY8Cfg8 : 0;
-  const int diffY8Fmt16 = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= diffY8MinN ? diffY8Env : 0;
+  const int diffY8Base8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= diffY8MinN8 ? diffY8Cfg8 : 0;
+  const int diffY8Base16 = (diffY8Env == 1 || diffY8Env == 2)
+                            ? (lfmath::allowApprox2() && n >= diffY8MinN16 ? diffY8Env : 0)
+                            : ((diffY8Env < 0 && diffY8Short16 && lfmath::allowApprox2() && n >= 192 && n < 500) ? 1 : 0);
   static LF_TLS const unsigned long long* dtOffPtr = nullptr;
   if (!dtOffPtr) { void* p = nullptr; CK(cudaGetSymbolAddress(&p, LF_DT_OFF)); dtOffPtr = (const unsigned long long*)p; }
   static const bool fuseZyRes = !(getenv("AF3_FUSE_ZY_RES") && !atoi(getenv("AF3_FUSE_ZY_RES")));
@@ -4686,6 +4704,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   DT_ACT16_WANT = actBf16Shape; DT_ACT16_F16_WANT = actF16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
   struct DtBlkReset { ~DtBlkReset() { lfmath::DT_BLK = -1; } } dtBlkReset;
   for (int b = 0; b < tc.nblocks; ++b) {
+    // (#1291 / #1238 bonds) The one-byte y has 2 mantissa bits; in the late steps the first token blocks make the bonds (#1234), and there it
+    // widened C-N 2x (8a2) / 3.5x (16a2). Late = below 8.2 A (16a2) or from the Q / K window on (8a2). AF3_DIFF_Y8_LBLK: in late steps only
+    // blocks from this one on store y in one byte (default 24 = none: C-N +0..1 pct; 10: +14 / +23 pct, 8a2 / 16a2; 0 = all as before)
+    static const int y8LateBlk = getenv("AF3_DIFF_Y8_LBLK") ? atoi(getenv("AF3_DIFF_Y8_LBLK")) : 24;
+    const bool y8Fine = (lfmath::DTRIM_LATE || lfmath::DIFF_QKVG8_WIN || lfmath::DIFF_LATE_1A) && b < y8LateBlk;
+    const int diffY8Fmt8 = y8Fine ? 0 : diffY8Base8, diffY8Fmt16 = y8Fine ? 0 : diffY8Base16;
     lfmath::DT_BLK = b;   // (#1234)
     if (!tok && tc.nblocks == 24 && qkWinWarmSkip(b)) continue;
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
@@ -7528,8 +7552,16 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
     const int nb = std::min(24, tc.nblocks - b0);
     TomaBiasPack24 bp{};
     for (int k = 0; k < nb; ++k) { bp.src[k] = tc.biasHalf[b0 + k]; bp.dst[k] = tp.biasHalf[b0 + k]; }
-    tomaPoolBias24K<<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
-        bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+    // Keep template BMODE matched with runtime bmode (pairs branch on bmode, groups > 2 on BMODE).
+    if (bmode == 0)
+      tomaPoolBias24K<0><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+    else if (bmode == 2)
+      tomaPoolBias24K<2><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+    else
+      tomaPoolBias24K<1><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
   }
 
   // Optional packed 8-bit bias plane for merged token count nm (reuses tok90 SW64 path at nm >= 385)
@@ -7571,7 +7603,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   size_t rows = (size_t)S * n;
   f.preSingle = scratch<float>("pre.single", rows * Cs);
   f.preSnProj = scratch<float>("pre.snProj", rows * perToken);
-  baseplusK<<<blocks(rows * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
+  launchBasePlus(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
   const auto [af3OwnPre, af3OrOb0Pre] = preDialectAllow();
   const bool ob0ApproxOk = af3OrOb0Pre && preOb0ApproxActive();
   static const int prePt16Env = getenv("AF3_PRE_PT16") ? atoi(getenv("AF3_PRE_PT16")) : 1; // 0=f32, 1=f16-input/f32-acc on AF3+OB0 --approx

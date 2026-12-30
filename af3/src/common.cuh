@@ -322,12 +322,12 @@ inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") 
 // 8-bit at level 2 also goes to 2,048 (with more headroom above 1,400: fl195Max8 below).
 // 1,401..1,408 (Fable's map: +41% 8a2 trunk at 1,408 against 1,400) have 1,400's 22 tiles and padded span: both bounds start
 // at 1,408 at every level. AF3_FL_FAST_MAX8=1400 AF3_FL_FAST_MAX16=1400: exactly C158 (the clamps are 1,400); MAX8 above 1,408 scans
-// 16-bit at level >= 1 (allowApprox) goes to 2,048; 8-bit goes to 2,048 at level 2 (allowApprox2).
+// 16-bit and 8-bit at level >= 1 (allowApprox) go to 2,048 (with qt 25/29 4x4 above 1,408 for 8-bit).
 inline int flFastMax(bool k8) {
   static const int e8 = getenv("AF3_FL_FAST_MAX8") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX8"))) : -1;
   static const int e16 = getenv("AF3_FL_FAST_MAX16") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX16"))) : -1;
   const int e = k8 ? e8 : e16;
-  return e > 0 ? e : ((k8 ? lfmath::allowApprox2() : lfmath::allowApprox()) ? 2048 : 1408);
+  return e > 0 ? e : (lfmath::allowApprox() ? 2048 : 1408);
 }
 // The 8-bit bound of #195 and the V^T-only tiles (one number for both: flash90 pvHaccPlan, v8tWindow): at level 2 the
 // fast bound (2,048), with the PV8 steps above 1,400 refreshing at c + 4.5, not c + 5.5 (flash90 p.pv8Th, half O and l), and
@@ -715,8 +715,7 @@ inline bool flS8_4x4_600() { static const bool v = !(getenv("AF3_FL_S8_4X4_600")
 //   AF3_S8_LO4 (401)      from here to 768 tokens the form is the 4x4 one on V^T (769: the 4x2 form there)
 //   AF3_S8_Q4  (0x22C000) tile counts qt = ceil(n / 64) >= 13 that take the 4x4 V^T form besides the old rule: 14, 15, 17, 21
 //                         (at 14 the bytes are those of the 4x2 V^T form it replaces, and the kernel is 12% shorter)
-// Level 2 only (--approx=2, the arms these were measured in: asked at every dispatch, the level is a job's): plain and
-// --approx=1 jobs keep the old dispatch and bytes at every length. 577..640 keeps its own switches (AF3_FL_600_4X2,
+// Level >= 1 (--approx=1 / --approx=2; plain keeps the old dispatch and bytes at every length). 577..640 keeps its own switches (AF3_FL_600_4X2,
 // AF3_FL_S8_4X4_600, AF3_FL_MED8). The old dispatch is AF3_S8_LO=769 AF3_S8_Q4=0. The seven benchmark lengths (qt 4, 7, 10,
 // 13, 16, 19, 22) are outside every new term: their dispatch and bytes are unchanged.
 inline int s8StreamLo() { static const int v = std::max(401, getenv("AF3_S8_LO") ? atoi(getenv("AF3_S8_LO")) : 401); return v; }
@@ -727,17 +726,17 @@ inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (un
 // 2-pass trunk ms, ABAB: 401 79.6 -> 70.8 (-11%), 403 80.0 -> 70.9, 418 86.3 -> 75.4 (-13%), 430 86.3 -> 77.9, 447 91.9 -> 80.2
 // (-13%); 400 / 420 / 448 the same bytes. Not below 401: at 385..400 the tail is 1..16 columns, the edge forms run and the swap
 // is level (386 / 390: +0.5..+1.0%))
-// (#819, claude) The stream forms below the 385..400 window as well: from AF3_STREAM_LOW (273) to 384 tokens (16-bit at
-// level >= 1, 8-bit at level 2; =0: the resident / mixed forms, as before). 8-bit: the 4x4 V^T form from 321; at five query tiles (257..320) the 4x2
+// (#819, claude) The stream forms below the 385..400 window as well: from AF3_STREAM_LOW (273) to 384 tokens (16-bit and
+// 8-bit at level >= 1; =0: the resident / mixed forms, as before). 8-bit: the 4x4 V^T form from 321; at five query tiles (257..320) the 4x2
 // form, because the 4x4 deal of qt % 4 == 1 is three triples + quads, and three triples need nine tiles. Not in 8-bit where the last
 // tile holds 1..16 columns: the short-tail forms of flash90K are faster there (GH200: 257 / 266 +2.4 / +3.8 % trunk with the
 // stream form, 321 / 329 / 336 +1.4 / +3.0 / +3.0 %); 16-bit wins there from 321 on (-11 %).
 inline int streamLowMin() { static const int v = getenv("AF3_STREAM_LOW") ? atoi(getenv("AF3_STREAM_LOW")) : 273; return v; }
 inline bool streamLow(int n) { return streamLowMin() > 0 && n >= std::max(257, streamLowMin()) && n <= 384 && lfmath::allowApprox(); }
-inline bool streamLow8(int n) { return lfmath::allowApprox2() && streamLow(n) && ((n - 1) & 63) >= 16; }
-inline bool s8NewRange(int n) { return streamLow8(n) || (lfmath::allowApprox2() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0)); }
+inline bool streamLow8(int n) { return lfmath::allowApprox() && streamLow(n) && ((n - 1) & 63) >= 16; }
+inline bool s8NewRange(int n) { return streamLow8(n) || (lfmath::allowApprox() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0)); }
 inline bool s8New4(int n) { return s8NewRange(n) && (streamLow8(n) ? n >= 321 : n >= s8Lo4()); }
-inline bool s8Q4(int n) { return lfmath::allowApprox2() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
+inline bool s8Q4(int n) { return lfmath::allowApprox() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
 inline bool v8tWindow(int n, int pv8) {
   if (n > fl195Max8()) return false;   // (ChatGPT 02:28: above fl195Max8 flash runs without #195, so armV8T cannot take V^T-only tiles)
   const int qt = (n + 63) / 64;

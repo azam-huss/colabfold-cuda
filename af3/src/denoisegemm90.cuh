@@ -8956,7 +8956,7 @@ inline bool runFp8ZyY8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, in
 template <int KFIX>
 inline bool runF16ZyY8(const half* x, const half* wPerm32, half* out, int M, int liveM, int fmt) {
   if (fmt != 1 && fmt != 2) return false;
-  static const int y8Short = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 0;
+  static const int y8Short = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 2;
   if (y8Short && (M < 2500 || useZy64x96(M) || use522Ct16(M))) {
     if (!dgHaccShortN96Eligible(M, 768)) return false;
     auto goS16 = [&](auto fmtTag) -> bool {

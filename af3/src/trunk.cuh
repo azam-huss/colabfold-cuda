@@ -4907,6 +4907,17 @@ inline LF_TLS int ST_SLOT = 0;   // (AF3_ST_LAG: this block's logits parity - se
 // by singleAttnFusedK's staged tiles; a minor rounding (11-bit mantissa) of logits that are summed into f32 scores. Where the
 // fused BPF attention and lnh90K / LNH make them: a Hopper card, a half track, 128 channels, 16 heads of 24, no extra bias,
 // the sequential block, unsharded, to the fused kernel's 1,408 tokens. One answer for every phase of a block)
+// (fable, with ChatGPT's room analysis, 12-30: side check above 1,408 tokens) The f16-logit single track stopped at 1,408 because the
+// two-group form with the bias prefetch (QG 2 + BPF: 96 x round64(n) + 92,160 bytes of shared memory) no longer fits an SM there,
+// and the group count was chosen on the footprint WITHOUT the prefetch, so 1,409+ found no f16-logit form and exited. The one-group
+// form (QG 1 + BPF: 96 x round64(n) + 46,080 bytes) fits through 1,920 tokens: at level 2 the bound is 1,920, the group count
+// is chosen with the footprint that will run, and the fork of the track follows the same bound. GH200 16a2 warm trunk, C366,
+// dials of the same effect: 1,409 -1.7 pct, 1,471 -1.7, 1,472 -2.5, 1,601 -1.5, 1,793 -1.5; rc 0 at every length.
+// AF3_ST_FUSED_MAX=1408: the old bound. Levels 0 / 1: unchanged (1,408).
+inline int stFusedMaxHop() {
+  static const int env = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : -1;
+  return env >= 0 ? env : (lfmath::allowApprox2() ? 1920 : 1408);
+}
 inline bool stPlHalf(int n, int C, int heads, int d, const float* extraBias, int shardLo, bool parallel, bool halfT) {
   // (default: with --approx=2 (lfmath::allowApprox2) on Hopper - GH200 q255 8a2 400 / 1000 / 1400 -0.6 / -2.0 / -3.1 ms trunk a 3-pass
   // R2; H100 SXM (Gemini) 6/6 cells, 12/12 ABBA pairs: 8a2 400 / 1000 / 1400 -0.35 / -4.80 / -2.68, 16a2 -0.20 / -2.27 / -3.93 ms;
@@ -4917,7 +4928,7 @@ inline bool stPlHalf(int n, int C, int heads, int d, const float* extraBias, int
   static const bool bpfOff = getenv("AF3_ST_BPF") && !atoi(getenv("AF3_ST_BPF"));
   static const bool wf1Off = getenv("AF3_ST_WF1") && !atoi(getenv("AF3_ST_WF1"));
   static const bool persOff = getenv("AF3_ST_PERS") && !atoi(getenv("AF3_ST_PERS"));     // (PH has the persistent QG 2 and the QG 1 forms only - ChatGPT)
-  static const int fmax = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : 1408;
+  const int fmax = stFusedMaxHop();
   static const bool lnh90On = !(getenv("AF3_LNH90") && !atoi(getenv("AF3_LNH90")));
   return on && halfT && hopperKernels() && fusedOn && !bpfOff && !wf1Off && !persOff && lnh90On && C == 128 && heads == 16 && d == 24 && !extraBias &&
          shardLo < 0 && !parallel && n <= fmax && n >= h90Min();
@@ -5107,7 +5118,8 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     // 1400, 88 -> 68 at 1000; each query's keys split and merged as before - same bytes). Shorter, forked: as it was (fewer
     // blocks would halve a short grid).
     static const bool stHop = hopperKernels();
-    static const int stFusedMax = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : stHop ? 1408 : 1024;
+    static const int stFusedMaxOld = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : stHop ? 1408 : 1024;
+    const int stFusedMax = plh && stHop ? stFusedMaxHop() : stFusedMaxOld;      // (fable: above 1,408 only the f16-logit form)
     static const int stQGEnv = getenv("AF3_ST_QG") ? std::max(1, std::min(2, atoi(getenv("AF3_ST_QG")))) : 0;
     // (claude q247, GH200 #1, C153 R10 ABBA x3, bytes equal: QG 2 at 600 - trunk 8a2 903.5 -> 901.1, 16a2 1226.1 -> 1222.2; 400 level
     // both ways - so from 513 tokens, not 721 (ChatGPT's one-K/V-fill-a-block reading))
@@ -5116,7 +5128,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     static const int stBpfEnvI = getenv("AF3_ST_BPF") ? atoi(getenv("AF3_ST_BPF")) : -1;
     static const bool stPersEnv = !(getenv("AF3_ST_PERS") && !atoi(getenv("AF3_ST_PERS")));
     auto stSmem = [&](int qg, bool bpf) { return (size_t)2 * NP * d * sizeof(half) + (size_t)qg * NW * 16 * (2 + d + (bpf ? 64 : 0)) * sizeof(float); };
-    const int stQG = stQGWant == 2 && fitsSmem(stSmem(2, false)) ? 2 : 1;
+    const int stQG = stQGWant == 2 && fitsSmem(stSmem(2, false)) && (!plh || fitsSmem(stSmem(2, true))) ? 2 : 1;   // (fable: the f16-logit form needs BPF)
     // (claude, GH200 ncu 16b, a call: 200 10.5 -> 8.8 us (QG 1: WF1 + BPF), 600 37.0 -> 33.5 (WF1 + BPF; BPF without the
     // cp.async fill had lost there, 35.7 -> 37.3), 800 50.3 -> 43.4, 1400 108 -> ~85 (QG 2: PERS + BPF). Folds, same binary
     // ABBAAB, bytes equal: 600 8b -0.27% / 16b -0.25%, 800 8b -0.20%, 1400 8b -0.21%, 200 and 800-1000 16b level.
@@ -5265,7 +5277,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   // DRAM-bound pair updates: GH200 16-bit, 1400 -45 ms trunk, 1000 -30; it had not before, 1000 +3. AF3_ST_BIG=0|1 forces)
   static const int stBigEnv = getenv("AF3_ST_BIG") ? atoi(getenv("AF3_ST_BIG")) : -1;
   const bool stSmall = (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN;
-  const bool big = !stSmall && std::is_same_v<T, half> && (stBigEnv >= 0 ? stBigEnv != 0 : hopperKernels() && n <= 1408);
+  const bool big = !stSmall && std::is_same_v<T, half> && (stBigEnv >= 0 ? stBigEnv != 0 : hopperKernels() && n <= stFusedMaxHop());
   struct PrivateTrack {      // (every fork: the logits and the second stream's scratch private - ST_PL_PRIVATE; restored after)
     bool plWas, scrWas;
     PrivateTrack() : plWas(ST_PL_PRIVATE), scrWas(SCRATCH_PRIVATE) { ST_PL_PRIVATE = true; }
@@ -5369,7 +5381,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
       const bool stCaptureOnly = hopperKernels() && (stEagerEnv >= 0 ? stEagerEnv == 0 : !ST_EAGER_LOOP);
       static const int stBigEnv = getenv("AF3_ST_BIG") ? atoi(getenv("AF3_ST_BIG")) : -1;
       const bool stSmall = (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN;
-      const bool big = !stSmall && (stBigEnv >= 0 ? stBigEnv != 0 : hopperKernels() && n <= 1408);
+      const bool big = !stSmall && (stBigEnv >= 0 ? stBigEnv != 0 : hopperKernels() && n <= stFusedMaxHop());
       if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES && (stSmall || big) &&
           lnhTinWanted(C, extraBias, B)) {
         armLnh = [&](gout90::FuseTin8& ft) {

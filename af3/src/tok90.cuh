@@ -12817,6 +12817,8 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
 // (claude, #1351) Key-tile skipping in the token attention widens bonds 3-5x when it runs in the fine-noise steps. AF3_TOK_SP_LATE: 0 (default)
 // = high-noise steps only (the same "late" as the f16 y of AF3_DIFF_Y8_LBLK: from the Q / K window on, or below 8.2 A), 1 = every step.
 // Default AF3_TOK_SP=1 in approx=2 sparse mode (AF3_FL_SP_MODE != 0), 0 in dense (AF3_FL_SP_MODE=0) or lower approx levels.
+// AF3_TOK_SP_DIAG: default 1 = the query tile's own key tile and its two neighbours are always kept (claude, 12-30: without it 8x5v lost .04
+// DockQ on every seed and 8v52 .04; with it 23 kit jobs are level with full attention). -1 = by mass only, as C364..C368.
 inline int tokSpEnvVal() {
   static const int explicitVal = getenv("AF3_TOK_SP") ? atoi(getenv("AF3_TOK_SP")) : -1;
   if (explicitVal >= 0) return explicitVal;
@@ -12938,7 +12940,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const int tokSpEnv7v = tokSpEnvVal();
       static const int tokSpMinN7v = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
       static const float tokSpTau7v = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
-      static const int tokSpDiag7v = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
+      static const int tokSpDiag7v = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : 1;
       static const int tokSpMinK7v = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go7v = [&](auto e8Tag, auto lwTag, auto qk8Tag, auto e5Tag) {
         if constexpr (decltype(qk8Tag)::value && (decltype(lwTag)::value >= 100)) {
@@ -13022,7 +13024,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const int tokSpEnv62 = tokSpEnvVal();
       static const int tokSpMinN62 = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
       static const float tokSpTau62 = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
-      static const int tokSpDiag62 = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
+      static const int tokSpDiag62 = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : 1;
       static const int tokSpMinK62 = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go62v = [&](auto lwTag, auto e5Tag) {
         if constexpr (decltype(lwTag)::value >= 100) {
@@ -13115,7 +13117,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const int tokSpEnv = tokSpEnvVal();
       static const int tokSpMinN = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
       static const float tokSpTau = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
-      static const int tokSpDiag = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
+      static const int tokSpDiag = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : 1;
       static const int tokSpMinK = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go5s3 = [&](auto e8Tag, auto lwTag, auto w4Tag, auto qk8Tag, auto e5Tag) {
         constexpr bool Q8 = decltype(qk8Tag)::value;

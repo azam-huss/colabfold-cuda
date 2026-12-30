@@ -396,6 +396,10 @@ inline bool blk32kOn(int n) {
   const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
   return v > 0 && ok && ((n & 3) == 0 || blk32kPadOn(n)) && (n >= minN || blk32kP6Win(n) || fl4x3B32On(n)) && n <= flFastMax(false);
 }
+// (fable, side check above 1,408 tokens 12-30: the packed 16-bit Q stopped at 1,408 by its own bound while Blk32K itself runs to
+// flFastMax (2,048). Same buffer size as the unpacked form (256 n^2 bytes), byte-identical output on the measured cases; GH200 16a2
+// sparse warm trunk 1,472 -.78 pct, 1,536 -.73, 1,664 -.73. AF3_Q16_PACKED_MAX=1408: the old bound)
+inline int q16PackedMaxEnv() { static const int v = getenv("AF3_Q16_PACKED_MAX") ? atoi(getenv("AF3_Q16_PACKED_MAX")) : 2048; return v; }
 // 16-bit head-major packed Q (SW64) for streamRows16_4x4K (port of NEON a5331177):
 // SXM 700W OB0 R10 ABBA at 1,400 (--approx=2 --no-fp8, 0/6 .cif diffs): -21.20 ms total (-22.85 ms trunk).
 // Preflight checks streamRows16_4x4K consumer eligibility (like biasT16Takes) so runtime overrides cannot
@@ -416,7 +420,7 @@ inline bool q16PackedOn(int n) {
   const bool rhP6 = !raw && (blk32kP6Win(n) || fl4x3B32On(n));
   return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD &&
          ((lo > 0 && n >= lo && n >= 1089 && qt1 != 16) || rhP6) &&
-         n <= 1408 && n <= flFastMax(false) && ((n & 7) == 0 || blk32kPadEnv() >= 2) && ((qt1 % 4) != 1 || fl4x3B32On(n));   // (fable TEST: pad value 2)
+         n <= q16PackedMaxEnv() && n <= flFastMax(false) && ((n & 7) == 0 || blk32kPadEnv() >= 2) && ((qt1 % 4) != 1 || fl4x3B32On(n));   // (fable TEST: pad value 2)
 }
 // (#1122 BIO-RAT Q8E4, 16-bit --approx=2 --no-fp8: store pre-scaled Q in E4M3, decoded to FP16 before every product;
 //  AF3_Q8_E4M3=0 disables. Set by toutGin90K/goutgGin90K when HACC writes E4M3 Q, consumed and cleared by flash90::runR.

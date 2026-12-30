@@ -28,6 +28,15 @@
 #ifndef LF_MXFP8_GRID_1PBIG_SM12
 #define LF_MXFP8_GRID_1PBIG_SM12 1  // 1: 1-CTA/SM BN=128 single-pass zero-scratch C in {320, 384, 512} gridIn (+ fused bias <=8h)
 #endif
+#ifndef LF_MXFP8_GRID_1PBIG_EXT_SM12
+#define LF_MXFP8_GRID_1PBIG_EXT_SM12 0  // 1: extend 1PBIG to C=448 (BM=128 16w / BM=160 20w) and heads 9..16 (Mol-1 10h/14h; default OFF pending Linux ABBA)
+#endif
+#ifndef LF_MXFP8_GRID_1PBIG_H12_MIN_N
+#define LF_MXFP8_GRID_1PBIG_H12_MIN_N 400  // BM=192 wave-tail guard for C in {320, 384} when heads > 8 (avoids 3.1-wave L=336 regression; wins 10/10 at L>=400)
+#endif
+#ifndef LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N
+#define LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N 600  // BM=128 -> BM=160 crossover for C=448
+#endif
 #if LF_MXFP8_GRID_SM12
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -60,7 +69,18 @@ inline constexpr size_t smem1PWide(int C) { return C == 320 ? SMEM_1P320 : SMEM_
 constexpr size_t SMEM_1PBIG_320 = 512u + (size_t)3 * (128u * 64u) + (size_t)5 * (192u * 64u) + 6u * 8u;
 constexpr size_t SMEM_1PBIG_384 = 512u + (size_t)3 * (128u * 64u) + (size_t)6 * (192u * 64u) + 6u * 8u;
 constexpr size_t SMEM_1PBIG_512 = 512u + (size_t)3 * (128u * 64u) + (size_t)8 * (128u * 64u) + 6u * 8u;
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+static_assert(LF_MXFP8_GRID_1PBIG_H12_MIN_N >= 0, "LF_MXFP8_GRID_1PBIG_H12_MIN_N must be non-negative");
+static_assert(LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N >= 0, "LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N must be non-negative");
+// C=448: BM=128 (4x4=16w, ST=3) -> 82,480 B SMEM; BM=160 (5x4=20w, ST=3) -> 96,816 B SMEM (both 0 B spills, <= 101,376 B)
+constexpr size_t SMEM_1PBIG_448_128 = 512u + (size_t)3 * (128u * 64u) + (size_t)7 * (128u * 64u) + 6u * 8u;
+constexpr size_t SMEM_1PBIG_448_160 = 512u + (size_t)3 * (128u * 64u) + (size_t)7 * (160u * 64u) + 6u * 8u;
+inline constexpr size_t smem1PBig448(bool big160) { return big160 ? SMEM_1PBIG_448_160 : SMEM_1PBIG_448_128; }
+#endif
 inline constexpr size_t smem1PBig(int C) {
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+  if (C == 448) return SMEM_1PBIG_448_128;
+#endif
   return C == 320 ? SMEM_1PBIG_320 : (C == 384 ? SMEM_1PBIG_384 : SMEM_1PBIG_512);
 }
 #endif

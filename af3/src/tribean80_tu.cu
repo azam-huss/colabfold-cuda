@@ -333,29 +333,38 @@ __device__ __forceinline__ int bean_encode_e2m1_rne(float x) {
   return sgn | mag;
 }
 __device__ __forceinline__ float bean_unpack_f4_lo(int b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
+    (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM101_ALL) || \
+     defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
   unsigned int h2 = 0u;
   unsigned short byte_val = (unsigned short)(b & 0xFF);
-  asm("cvt.rn.f16x2.e2m1x2 %0, %1;" : "=r"(h2) : "h"(byte_val));
+  asm("{ .reg .b8 lo, hi; mov.b16 {lo, hi}, %1; cvt.rn.f16x2.e2m1x2 %0, lo; }"
+      : "=r"(h2) : "h"(byte_val));
   return bean_f16_to_f32((unsigned short)(h2 & 0xFFFFu));
 #else
   return bean_decode_e2m1(b & 0xF);
 #endif
 }
 __device__ __forceinline__ float bean_unpack_f4_hi(int b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
+    (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM101_ALL) || \
+     defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
   unsigned int h2 = 0u;
   unsigned short byte_val = (unsigned short)(b & 0xFF);
-  asm("cvt.rn.f16x2.e2m1x2 %0, %1;" : "=r"(h2) : "h"(byte_val));
+  asm("{ .reg .b8 lo, hi; mov.b16 {lo, hi}, %1; cvt.rn.f16x2.e2m1x2 %0, lo; }"
+      : "=r"(h2) : "h"(byte_val));
   return bean_f16_to_f32((unsigned short)((h2 >> 16) & 0xFFFFu));
 #else
   return bean_decode_e2m1((b >> 4) & 0xF);
 #endif
 }
 __device__ __forceinline__ int bean_pack_f4e2m1x2(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
+    (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM101_ALL) || \
+     defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
   unsigned short packed = 0u;
-  asm("cvt.rn.satfinite.e2m1x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(hi), "f"(lo));
+  asm("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; mov.b16 %0, {b, 0}; }"
+      : "=h"(packed) : "f"(hi), "f"(lo));
   return (int)(packed & 0xFFu);
 #else
   return (bean_encode_e2m1_rne(lo) & 0xF) | ((bean_encode_e2m1_rne(hi) & 0xF) << 4);

@@ -4,6 +4,10 @@
 #include <curand.h>
 #include "ops.cuh"
 using namespace grad;
+__global__ void bfToF32BenchK(const bf* in, float* out, size_t n) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = __bfloat162float(in[i]);
+}
 int main(int argc, char** argv) {
   bool noDb = false, bfIn = false, gridFwd = false, tc = false;   // (--tc: the grid forward on tcgen05 where the binary has sm_100a code)
   const char* only = nullptr;   // --shape=<name>: that shape alone   // --bf16-in: q, k, v bf16 in a packed [rows, 4 HD] (what the modules hand it)   // --no-db: the bias without its gradient (the atomics' share of the backward)
@@ -29,6 +33,7 @@ int main(int argc, char** argv) {
       float tf = 1e9, tb = 1e9;
       for (int r = 0; r < 5; ++r) {
         ARENA.reset();
+        bool usedGrid = false;
         cudaEventRecord(e[0], STREAM);
         if (bfIn && f) {
           static bf* pk = nullptr; static bf* dpk = nullptr; static size_t cap = 0;
@@ -39,9 +44,16 @@ int main(int argc, char** argv) {
             toBf(r4, pk, n * 4); GK(cudaStreamSynchronize(STREAM)); GK(cudaFree(r4));
           }
           const int P = 4 * HD;
-          if (!gridFwd || !flash::gridForwardBf(a, pk, P, pk + HD, P, pk + 2 * HD, P, dpk, HD, lse, nullptr, 0, nullptr, 0, tc))
+          usedGrid = gridFwd && flash::gridForwardBf(a, pk, P, pk + HD, P, pk + 2 * HD, P, dpk, HD, lse, nullptr, 0, nullptr, 0, tc);
+          if (!usedGrid)
             sdpaForwardBf(a, pk, P, pk + HD, P, pk + 2 * HD, P, o, HD, lse);
           cudaEventRecord(e[1], STREAM);
+          if (usedGrid) {
+            cudaEventSynchronize(e[1]);
+            float fms = 0.f; cudaEventElapsedTime(&fms, e[0], e[1]); tf = std::min(tf, fms);
+            bfToF32BenchK<<<blocks(n), 256, 0, STREAM>>>(dpk, o, n);
+            cudaEventRecord(e[1], STREAM);
+          }
           sdpaBackwardBf(a, pk, P, pk + HD, P, pk + 2 * HD, P, dO, HD, dq, HD, dpk + HD, P, dpk + 2 * HD, P, o, HD, lse);
         } else {
         sdpaForward(a, q, HD, k, HD, v, HD, o, HD, lse);
@@ -51,7 +63,7 @@ int main(int argc, char** argv) {
         cudaEventRecord(e[2], STREAM);
         GK(cudaStreamSynchronize(STREAM));
         float x, y; cudaEventElapsedTime(&x, e[0], e[1]); cudaEventElapsedTime(&y, e[1], e[2]);
-        tf = std::min(tf, x); tb = std::min(tb, y);
+        if (!usedGrid) tf = std::min(tf, x); tb = std::min(tb, y);
       }
       printf("%s B %d H %d Q=K %d D %d%s %s: forward %.2f ms, backward %.2f ms\n", c.name, c.B, c.H, c.Q, c.D,
              c.bias ? " +bias" : "", f ? "flash" : "bmm  ", tf, tb);

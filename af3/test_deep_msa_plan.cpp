@@ -224,6 +224,32 @@ int main() {
     assert(r12.opmPeakBytes <= r12No.opmPeakBytes);
   }
 
+#if LF_OPM_FUSED_WIDE_SM12
+  // Wide MXFP8 packs all rows, independently of the space used by the chunked fallback.
+  for (int cc : {120, 121}) {
+    auto w = makeFixture(35846ULL, 32e9);
+    w.cc = cc;
+    w.ccMajor = 12;
+    w.n = 2048;
+    w.C = 320;
+    w.rawRows = 4096;
+    w.seeds.clear();
+    w.opm12Mx8 = true;
+    const double mib = 1024.0 * 1024.0;
+    // Operand pair 1024 MiB, norm 16 MiB, packed L/R 512 MiB and factors 16 MiB.
+    assert(near(computeDeepMsaPlan(w).opmPeakBytes, (1024 + 16 + 512 + 16) * mib));
+    w.opm12Mx8 = false;
+    assert(near(computeDeepMsaPlan(w).opmPeakBytes, (1024 + 16 + 128) * mib));
+    // If packing uses less than the fallback, still budget the latter in case a probe fails.
+    w.rawRows = 1152;
+    w.n = 512;
+    const auto fallback = computeDeepMsaPlan(w);
+    w.opm12Mx8 = true;
+    assert(near(computeDeepMsaPlan(w).opmPeakBytes, fallback.opmPeakBytes));
+  }
+  assert(wideOpmScratch(2049, 4097).bytes() == (129u * 512u + 513u * 128u) * (4224u + 33u * 4u));
+#endif
+
   // 9. Real-world card regimes.
   {
     // Live 24 GB L4 Mol-1 1234t x 16,384 (pair=448, Cm=192, O=32, pairMixer=true, sm_89)

@@ -456,9 +456,9 @@ static const float* oracleTensor(const std::string& key, size_t padded, size_t r
   return M.f(key);
 }
 // a denoiser output against the oracle's over the REAL atoms: a padding atom's coordinates are undefined on both sides
-static double checkRealAtoms(const char* label, const float* d, const std::string& oracle) {
-  const size_t n = (size_t)M.meta("meta/real_atoms") * 3;
-  const float* ref = oracleTensor(oracle, (size_t)M.meta("meta/atoms") * 3, n);
+static double checkRealAtoms(const char* label, const float* d, const std::string& oracle, int realAtoms, int N) {
+  const size_t n = (size_t)realAtoms * 3;
+  const float* ref = oracleTensor(oracle, (size_t)N * 3, n);
   std::vector<float> h = download(d, n);
   double r = relRms(h.data(), ref, n);
   printf("  %-30s relRMS %.3e\n", label, r);
@@ -471,13 +471,24 @@ static int foldInput(const Opts& given) {
   SAMPLER_COND.forget();       // (a fold's conditioning is its own: sampler.cuh)
   GEMM_HALF = false;
   auto t0 = std::chrono::steady_clock::now();
-  const int T = (int)M.meta("meta/tokens"), N = (int)M.meta("meta/atoms"), S = (int)M.meta("meta/msa_rows");
+  const int T = metaIntSafe("meta/tokens", "BioEmu2");
+  const int N = metaIntSafe("meta/atoms", "BioEmu2");
+  const int S = metaIntSafe("meta/msa_rows", "BioEmu2");
+  const int nValidRows = metaIntSafe("meta/n_valid_rows", "BioEmu2");
+  const int realAtoms = metaIntSafe("meta/real_atoms", "BioEmu2");
+  const int mode = metaIntSafe("meta/mode", "BioEmu2");
   if (T <= 0 || N <= 0 || S <= 0)
     lfFailJob("BioEmu2: invalid dimensions T=" + std::to_string(T) + " N=" + std::to_string(N) + " S=" + std::to_string(S));
-  D_ = {T, N, S, (int)M.meta("meta/n_valid_rows")};
+  if (realAtoms <= 0 || realAtoms > N)
+    lfFailJob("BioEmu2: invalid meta/real_atoms=" + std::to_string(realAtoms) + " for N=" + std::to_string(N));
+  if (mode != 0 && mode != 1)
+    lfFailJob("BioEmu2: invalid meta/mode=" + std::to_string(mode));
+  validateJobInputs(T, N);
+  validateMsaInputs(T, S, nValidRows);
+  D_ = {T, N, S, nValidRows};
   const bool check = !o.oracle.empty();
-  const bool equilibrium = M.meta("meta/mode") == 1;
-  const int chain = (int)M.meta("meta/propagation_steps", 0);
+  const bool equilibrium = mode == 1;
+  const int chain = M.has("meta/propagation_steps") ? metaIntSafe("meta/propagation_steps", "BioEmu2") : 0;
   if (chain < 0)
     lfFailJob("BioEmu2: invalid meta/propagation_steps=" + std::to_string(chain));
   if (o.samples > 0 && o.sampler != "edm") {
@@ -489,7 +500,7 @@ static int foldInput(const Opts& given) {
   }
   if (o.samples > 0 && chain > 0 && (!M.has("x0") || M.len("x0") != (size_t)N * 3))
     lfFailJob("BioEmu2: missing or wrong-length x0 for propagation");
-  printf("BioEmu2: %d tokens, %d atoms (%d padded), %d MSA rows, %s%s\n", T, (int)M.meta("meta/real_atoms"), N, S,
+  printf("BioEmu2: %d tokens, %d atoms (%d padded), %d MSA rows, %s%s\n", T, realAtoms, N, S,
          equilibrium || chain ? "equilibrium" : "structure",
          chain ? (", propagating " + std::to_string(chain) + " step(s)").c_str() : "");
   buildTokenStarts(T, N);
@@ -590,7 +601,7 @@ static int foldInput(const Opts& given) {
         float* x = upload(oracleTensor(key + ".x", xyz), xyz);
         denoise(dn, x, (float)M.meta(key + ".sigma"), den);
         char label[96]; snprintf(label, sizeof label, "denoise%d sigma %g (%s)", k, M.meta(key + ".sigma"), tag);
-        double r = checkRealAtoms(label, den, key + ".out");
+        double r = checkRealAtoms(label, den, key + ".out", realAtoms, N);
         worst[label] = r;
         CK(cudaFree(x));
       }
@@ -617,7 +628,7 @@ static int foldInput(const Opts& given) {
       const double took = ms(t0);
       denoise(drv, x, (float)sg, den);
       std::vector<float> plain = download(den, (size_t)N * 3);
-      const size_t real = (size_t)M.meta("meta/real_atoms") * 3;
+      const size_t real = (size_t)realAtoms * 3;
       const double cs = 256.0 / (sg * sg + 256.0);
       std::vector<double> mine(real), want(real);
       const float* gh = oracleTensor(key + ".gx", xyz, real);
@@ -648,7 +659,7 @@ static int foldInput(const Opts& given) {
       setDynamics(dr, (float)M.meta("o/denoise_dyn.dt"), cc);
       float* x = upload(oracleTensor("o/denoise_dyn.x", xyz), xyz);
       denoise(dr, x, (float)M.meta("o/denoise_dyn.sigma"), den);
-      double r = checkRealAtoms("denoise, propagation (reference trunk)", den, "o/denoise_dyn.out");
+      double r = checkRealAtoms("denoise, propagation (reference trunk)", den, "o/denoise_dyn.out", realAtoms, N);
       worst["denoise_dyn"] = r;
       CK(cudaFree(x)); CK(cudaFree(cc));
     }

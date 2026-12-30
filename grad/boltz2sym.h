@@ -55,6 +55,7 @@ constexpr double LDDT_CUTOFF = 15.0;
 constexpr double LDDT_CUTOFF_SQ = LDDT_CUTOFF * LDDT_CUTOFF;
 constexpr double FINE_CELL_SIZE = 7.505;
 constexpr double COARSE_CELL_SIZE = 15.01;
+constexpr double CUT_PAD_SQ = (LDDT_CUTOFF + 0.01) * (LDDT_CUTOFF + 0.01);
 constexpr size_t STAGE1_FINE_MIN_ATOMS = 1500;
 constexpr double COORD_GRID_LIMIT = 1e9;
 constexpr int64_t MAX_DENSE_CELLS = 262144;
@@ -673,6 +674,7 @@ inline void prepareTileBands(PairTile& tile) {
   if (lvl >= 2) { prepareTileBandsAvx512(tile); return; }
   if (lvl == 1) { prepareTileBandsAvx2(tile); return; }
 #endif
+  // The partial scorer copies both bands even when the full scalar path uses dt.
   tile.prepareBandsScalar(0);
 }
 
@@ -685,14 +687,30 @@ inline void scoreTileFull(const PairTile& tile, const double* xp1X, const double
 #endif
   const size_t n = tile.n;
   acc.c += n;
-  for (size_t k = 0; k < n; ++k) {
-    const uint32_t a = tile.i1[k], b = tile.i2[k];
-    const double dp2 = distSq3(xp1X[a], xp1Y[a], xp1Z[a], xp2X[b], xp2Y[b], xp2Z[b]);
-    if (dp2 > tile.hi2[k] || dp2 < tile.lo2[k]) continue;
-    const double dp = fastSqrt(dp2);
-    const double d = std::fabs(tile.dt[k] - dp);
-    acc.q += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+  uint64_t q = 0;
+  for (size_t k = 0; k < n; ) {
+    const uint32_t a = tile.i1[k];
+    const double ax = xp1X[a], ay = xp1Y[a], az = xp1Z[a];
+    size_t end = k + 1;
+    while (end < n && tile.i1[end] == a) ++end;
+    for (; k + 4 <= end; k += 4) {
+      const uint32_t b0 = tile.i2[k], b1 = tile.i2[k + 1], b2 = tile.i2[k + 2], b3 = tile.i2[k + 3];
+      const double d0 = std::fabs(tile.dt[k]     - fastSqrt(distSq3(ax, ay, az, xp2X[b0], xp2Y[b0], xp2Z[b0])));
+      const double d1 = std::fabs(tile.dt[k + 1] - fastSqrt(distSq3(ax, ay, az, xp2X[b1], xp2Y[b1], xp2Z[b1])));
+      const double d2 = std::fabs(tile.dt[k + 2] - fastSqrt(distSq3(ax, ay, az, xp2X[b2], xp2Y[b2], xp2Z[b2])));
+      const double d3 = std::fabs(tile.dt[k + 3] - fastSqrt(distSq3(ax, ay, az, xp2X[b3], xp2Y[b3], xp2Z[b3])));
+      q += (uint64_t)((d0 < 0.5) + (d0 < 1.0) + (d0 < 2.0) + (d0 < 4.0));
+      q += (uint64_t)((d1 < 0.5) + (d1 < 1.0) + (d1 < 2.0) + (d1 < 4.0));
+      q += (uint64_t)((d2 < 0.5) + (d2 < 1.0) + (d2 < 2.0) + (d2 < 4.0));
+      q += (uint64_t)((d3 < 0.5) + (d3 < 1.0) + (d3 < 2.0) + (d3 < 4.0));
+    }
+    for (; k < end; ++k) {
+      const uint32_t b = tile.i2[k];
+      const double d = std::fabs(tile.dt[k] - fastSqrt(distSq3(ax, ay, az, xp2X[b], xp2Y[b], xp2Z[b])));
+      q += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+    }
   }
+  acc.q += q;
 }
 
 inline void scoreTilePartial(const PairTile& tile, const uint8_t* pres1, const uint8_t* pres2,
@@ -718,14 +736,25 @@ inline void scorePointVsExt(double pqx, double pqy, double pqz, const double* rx
   if (lvl >= 2) { scorePointVsExtAvx512(pqx, pqy, pqz, rx, ry, rz, dt, hi2, lo2, b, e, acc); return; }
   if (lvl == 1) { scorePointVsExtAvx2(pqx, pqy, pqz, rx, ry, rz, dt, hi2, lo2, b, e, acc); return; }
 #endif
+  (void)hi2; (void)lo2;
   acc.c += (e - b);
-  for (size_t k = b; k < e; ++k) {
-    const double dp2 = distSq3(rx[k], ry[k], rz[k], pqx, pqy, pqz);
-    if (dp2 > hi2[k] || dp2 < lo2[k]) continue;
-    const double dp = fastSqrt(dp2);
-    const double d = std::fabs(dt[k] - dp);
-    acc.q += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+  uint64_t q = 0;
+  size_t k = b;
+  for (; k + 4 <= e; k += 4) {
+    const double d0 = std::fabs(dt[k]     - fastSqrt(distSq3(rx[k],     ry[k],     rz[k],     pqx, pqy, pqz)));
+    const double d1 = std::fabs(dt[k + 1] - fastSqrt(distSq3(rx[k + 1], ry[k + 1], rz[k + 1], pqx, pqy, pqz)));
+    const double d2 = std::fabs(dt[k + 2] - fastSqrt(distSq3(rx[k + 2], ry[k + 2], rz[k + 2], pqx, pqy, pqz)));
+    const double d3 = std::fabs(dt[k + 3] - fastSqrt(distSq3(rx[k + 3], ry[k + 3], rz[k + 3], pqx, pqy, pqz)));
+    q += (uint64_t)((d0 < 0.5) + (d0 < 1.0) + (d0 < 2.0) + (d0 < 4.0));
+    q += (uint64_t)((d1 < 0.5) + (d1 < 1.0) + (d1 < 2.0) + (d1 < 4.0));
+    q += (uint64_t)((d2 < 0.5) + (d2 < 1.0) + (d2 < 2.0) + (d2 < 4.0));
+    q += (uint64_t)((d3 < 0.5) + (d3 < 1.0) + (d3 < 2.0) + (d3 < 4.0));
   }
+  for (; k < e; ++k) {
+    const double d = std::fabs(dt[k] - fastSqrt(distSq3(rx[k], ry[k], rz[k], pqx, pqy, pqz)));
+    q += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+  }
+  acc.q += q;
 }
 
 template <class EmitFn>
@@ -1121,9 +1150,17 @@ struct SpatialGrid {
       const int64_t y0 = std::max<int64_t>(0, cy0 - r), y1 = std::min<int64_t>(ny - 1, cy0 + r);
       const int64_t z0 = std::max<int64_t>(0, cz0 - r), z1 = std::min<int64_t>(nz - 1, cz0 + r);
       if (x0 > x1 || y0 > y1 || z0 > z1) return;
+      const double h = cellSize;
       for (int64_t ix = x0; ix <= x1; ++ix) {
+        const double xLo = minX + (double)ix * h, xHi = xLo + h;
+        const double dx = (x < xLo) ? (xLo - x) : ((x > xHi) ? (x - xHi) : 0.0);
+        const double dx2 = dx * dx;
+        if (dx2 > CUT_PAD_SQ) continue;
         const int64_t xBase = ix * ny;
         for (int64_t iy = y0; iy <= y1; ++iy) {
+          const double yLo = minY + (double)iy * h, yHi = yLo + h;
+          const double dy = (y < yLo) ? (yLo - y) : ((y > yHi) ? (y - yHi) : 0.0);
+          if (dx2 + dy * dy > CUT_PAD_SQ) continue;
           const int64_t xyBase = (xBase + iy) * nz;
           const uint32_t b = cellOffset[(size_t)(xyBase + z0)];
           const uint32_t e = cellOffset[(size_t)(xyBase + z1 + 1)];
@@ -2189,9 +2226,12 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
         const double qx = origX[s * 3 + 0], qy = origX[s * 3 + 1], qz = origX[s * 3 + 2];
 
         auto recordExt = [&](uint32_t r, double dt) {
-          const double hi = dt + 4.0001, lo = dt - 4.0001;
           extXpX.push_back(xpCompX[r]); extXpY.push_back(xpCompY[r]); extXpZ.push_back(xpCompZ[r]);
-          extDt.push_back(dt); extHi2.push_back(hi * hi); extLo2.push_back((lo > 0.0) ? (lo * lo) : 0.0);
+          extDt.push_back(dt);
+#if defined(B2_HAVE_X86_SIMD_TARGET)
+          const double hi = dt + 4.0001, lo = dt - 4.0001;
+          extHi2.push_back(hi * hi); extLo2.push_back((lo > 0.0) ? (lo * lo) : 0.0);
+#endif
         };
 
         if (std::fabs(qx) < detail::COORD_GRID_LIMIT && std::fabs(qy) < detail::COORD_GRID_LIMIT &&

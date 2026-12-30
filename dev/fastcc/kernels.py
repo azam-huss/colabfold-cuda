@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kernels.py <cf-a> <cf-b>: every kernel's machine code in one program against the other's (sections of the embedded cubins)."""
+"""kernels.py [--by-cubin] <cf-a> <cf-b>: every kernel's machine code in one program against the other's (sections of the embedded cubins)."""
 import collections, hashlib, os, re, struct, subprocess, sys, tempfile
 
 EMPTY_SHA256 = hashlib.sha256(b'').hexdigest()
@@ -25,7 +25,7 @@ def parse_cubin(b):
     return out
 
 
-def kernels(exe):
+def kernels(exe, images=None):
     c = collections.Counter()
     files = 0
     with tempfile.TemporaryDirectory() as d:
@@ -40,18 +40,25 @@ def kernels(exe):
             target = re.search(r'\.(sm_[0-9]+[a-z]?)\.cubin$', f)
             if not target:
                 raise SystemExit(f'cannot identify CUDA target in {f}')
-            for name, digest in parse_cubin(b):
+            sections = parse_cubin(b)
+            if images is not None and sections:
+                images[target[1], tuple(sorted(sections))] += 1
+            for name, digest in sections:
                 c[name, target[1], digest] += 1
     return c, files
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    by_cubin = argv[:1] == ['--by-cubin']
+    if by_cubin:
+        argv = argv[1:]
     if len(argv) != 2:
-        sys.stderr.write('usage: kernels.py <cf-a> <cf-b>\n')
+        sys.stderr.write('usage: kernels.py [--by-cubin] <cf-a> <cf-b>\n')
         return 2
-    a, fa = kernels(argv[0])
-    b, fb = kernels(argv[1])
+    images_a, images_b = collections.Counter(), collections.Counter()
+    a, fa = kernels(argv[0], images_a if by_cubin else None)
+    b, fb = kernels(argv[1], images_b if by_cubin else None)
     x, y = a - b, b - a
     print(f'kernels: cubins {fa} / {fb}, sections {sum(a.values())} / {sum(b.values())}, only in the first {sum(x.values())}, only in the second {sum(y.values())}')
     for name, sm in sorted({(n, sm) for n, sm, _ in x + y})[:12]:
@@ -61,7 +68,9 @@ def main(argv=None):
     if fa == 0 or fb == 0 or not has_text_a or not has_text_b:
         print('  error: no nonempty .text.* kernel sections compared', file=sys.stderr)
         return 1
-    return 1 if x or y else 0
+    if by_cubin:
+        print(f'cubins with compared sections: only in the first {sum((images_a - images_b).values())}, only in the second {sum((images_b - images_a).values())}')
+    return 1 if x or y or images_a != images_b else 0
 
 
 if __name__ == '__main__':

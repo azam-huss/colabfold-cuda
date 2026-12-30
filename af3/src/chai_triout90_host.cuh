@@ -34,7 +34,10 @@ inline bool sharedWeightsOk(const std::string& Tn1, const std::string& Tn2) {
   const auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   if (capturingNow()) return false;
-  const bool ok = verifySharedDeviceWeights(gi1, gi2, bi1, bi2, go1, go2, bo1, bo2, wg1, wg2, wo1, wo2, STREAM);
+  // The eager probe can borrow a scratch word until its D2H copy completes.
+  auto* diff = scratch<uint32_t>("chai.dt90.diff." + std::to_string(dev), 1, false);
+  if (!diff) return false;
+  const bool ok = verifySharedDeviceWeights(gi1, gi2, bi1, bi2, go1, go2, bo1, bo2, wg1, wg2, wo1, wo2, diff, STREAM);
   cache[key] = ok;
   return ok;
 }

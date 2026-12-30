@@ -50,9 +50,26 @@ inline void clearCache(bool trimPoolAfter = false) {
 }
 inline void decline() { clearCache(/*trimPoolAfter=*/true); state().declined = true; }
 
+// Empty for a model that does not participate. A cache clear within the
+// same model keeps its selection, a model switch drops any previous refusal.
+inline LF_TLS std::string selectedName;
+inline void setModel(const std::string& name) {
+  if (name == selectedName) return;
+  if (!selectedName.empty()) {
+    clearCache();
+    selectedName.clear();
+  }
+  const int bit = name == "protenix2" ? 1 : name == "opendde" ? 2 : 4;
+  if (!name.empty() && (LF_TRANS_WIDE_ADA_MODELS & bit)) selectedName = name;
+}
+inline bool enabled() {
+  return !selectedName.empty() && ccOf() == 89 && lfmath::allowApprox() && fp8Tensor();
+}
+
 // Probe readiness & pre-pack ALL eligible wide non-confidence pairTransition (W1 + W2) weights once at load
 // (and again after any FORGET_HOOKS clear). Must be called outside CUDA graph capture.
 inline void prepareModel() {
+  if (!enabled()) return;
   State& s = state();
   if (!s.hooked) {
     FORGET_HOOKS.push_back([] { clearCache(); });
@@ -60,7 +77,6 @@ inline void prepareModel() {
   }
   if (s.prepared || s.declined) return;
   if (capturingNow()) return;
-  if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return;
   if (s.readySt < 0) {
     s.readySt = ready() ? 1 : 0;
     if (s.readySt && !s.ovf) {
@@ -181,6 +197,7 @@ inline bool eligible(bool pair16, int cc, bool fp8Ok, bool approx,
 inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre) {
   // Pure deterministic load/job constants: NEVER consults capturingNow() or roomFor(), NEVER lazily packs weights.
   const size_t minRows = (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS;
+  if (selectedName.empty()) return false;
   if (!eligible(PAIR16, ccOf(), fp8Tensor(), lfmath::allowApprox(),
                 fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD, pre, C, I, rows, minRows, x, dst,
                 fitsSmem(smemFor(C))))

@@ -28,6 +28,11 @@
 #ifndef LF_TRANSDOWN_H16_C384_SM12
 #define LF_TRANSDOWN_H16_C384_SM12 0
 #endif
+// Opt-in 2x-rate f16-accum up-projection (transUpGemm80K<C, half, true> via tgMainH16) inside
+// launchTransUpDownH16Chunk when LF_TG_H16_SM12 is enabled (0 restores exact f32-accum up-projection).
+#ifndef LF_TRANSUP_H16_SM12
+#define LF_TRANSUP_H16_SM12 0
+#endif
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 QKV/gate input projection for wide gridAttention
 // with inline register Inf/NaN guard (0 extra DRAM reads, --approx only; --define=LF_GRIDIN_H16_SM12=0 restores base).
 #ifndef LF_GRIDIN_H16_SM12
@@ -769,6 +774,10 @@ inline bool h16KernReady() {
 }
 
 #if LF_TRANSDOWN_H16_SM12
+#if !LF_PAIR_FP16
+inline constexpr bool TRANS_UP_H16 = (LF_TRANSUP_H16_SM12 && LF_TG_H16_SM12);
+#endif
+
 template <int C>
 inline bool launchTransUpDownH16Chunk(const float* xRow, float* dstRow, const float* sc, const float* of,
                                       const half* Wg, const half* Wd, half* xLn, P16* gated, size_t r, int I,
@@ -784,7 +793,7 @@ inline bool launchTransUpDownH16Chunk(const float* xRow, float* dstRow, const fl
   const int nTup = I >> 6;
   const size_t rowTiles = (r + 127) / 128;
   const dim3 gridUp = (rowTiles <= 65535) ? dim3((unsigned)nTup, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * (size_t)nTup), 1u);
-  transUpGemm80K<C, half><<<gridUp, 128, smem, STREAM>>>(xLn, Wg, gatedH, r, I, ovf);
+  transUpGemm80K<C, half, TRANS_UP_H16><<<gridUp, 128, smem, STREAM>>>(xLn, Wg, gatedH, r, I, ovf);
   const int nTdn = (C + 127) >> 7;
   const dim3 gridDn = (rowTiles <= 65535) ? dim3((unsigned)nTdn, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * (size_t)nTdn), 1u);
   transDownGemm80K<<<gridDn, 128, smem, STREAM>>>(gatedH, Wd, reinterpret_cast<__nv_bfloat16*>(dstRow), r, I, C, ovf);

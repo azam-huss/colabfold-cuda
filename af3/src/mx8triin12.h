@@ -36,6 +36,9 @@
 #ifndef LF_MXFP8_TRIIN_1P448_BIG_MIN_N
 #define LF_MXFP8_TRIIN_1P448_BIG_MIN_N 600
 #endif
+#ifndef LF_MXFP8_TRIIN_1PDEEP_SM12
+#define LF_MXFP8_TRIIN_1PDEEP_SM12 0  // 0-ULP deep-ring C=512 BM=128 BN=128 4x4 ST=4 MINB=1 (98,880 B)
+#endif
 // An explicit common floor still controls all wide kernels (0 always uses one pass).
 // The 384-channel kernel can be tuned separately.
 #ifndef LF_MXFP8_TRIIN_1PWIDE_384_MIN_N
@@ -75,6 +78,9 @@ constexpr size_t SMEM_1P320 = 512u + (size_t)2 * (128u * 64u) + (size_t)5 * (96u
 #if LF_MXFP8_TRIIN_1PBIG_SM12
 constexpr size_t SMEM_1P384 = 512u + (size_t)3 * (128u * 64u) + (size_t)6 * (192u * 64u) + 6u * 8u;
 constexpr size_t SMEM_1P512 = 512u + (size_t)3 * (128u * 64u) + (size_t)8 * (128u * 64u) + 6u * 8u;
+#if LF_MXFP8_TRIIN_1PDEEP_SM12
+constexpr size_t SMEM_1P512D = 512u + (size_t)4 * (128u * 64u) + (size_t)8 * (128u * 64u) + 8u * 8u;  // 98,880 B <= 101,376 B
+#endif
 #else
 constexpr size_t SMEM_1P384 = 512u + (size_t)3 * (64u * 64u)  + (size_t)6 * (96u * 64u) + 6u * 8u;
 constexpr size_t SMEM_1P512 = 512u + (size_t)2 * (128u * 64u) + (size_t)8 * (64u * 64u) + 4u * 8u;
@@ -94,6 +100,7 @@ constexpr size_t CHUNK_X8_BYTES = 16ull << 20;                  // 16 MB L2-hot 
 // The caller checks C in {256,320,384,448,512} before indexing this mask.
 // Keep the short-input two-pass setup independent of the one-pass kernel.
 constexpr int widthBit(int C, bool shortWide = false) { return 1 << (C / 64 + (shortWide ? 5 : 0)); }
+constexpr int WIDTH_BIT_512_DEEP = 1 << 15;
 int readyMask();
 
 // Encodes a 2D SWIZZLE_64B TMA descriptor for packed weight tensor w8 [ntot*128, C].
@@ -114,6 +121,6 @@ bool launch(bool pairBf16, bool tr, int C,
             const CUtensorMap* tmW, const uint16_t* sfW,
             uint8_t* x8, uint16_t* sfX, int rChunk,
             __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
-            int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream);
+            int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream, bool useDeep = false);
 }  // namespace mx8ti12
 #endif

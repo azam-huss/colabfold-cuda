@@ -12,7 +12,7 @@ whatever else the card takes in FP8). Bundles, each a flag: --weights= (~/.cache
 blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
 Written on the DGX Spark (2026-11-13); see dev/rfd4p-fp8-handoff.md.
 """
-import argparse, glob, os, re, shutil, subprocess, sys, time
+import argparse, os, shutil, subprocess, sys, time
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -32,33 +32,76 @@ def cas(path):
 
 
 def rmsd(a, b):
-    if len(a) == 0 or a.shape != b.shape:
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    if a.ndim != 2 or a.shape != b.shape or a.shape[0] == 0 or a.shape[1] == 0:
         raise ValueError(f"cannot compute RMSD on mismatched or empty arrays ({a.shape} vs {b.shape})")
     if not (np.isfinite(a).all() and np.isfinite(b).all()):
         raise ValueError("non-finite coordinates")
     a = a - a.mean(0); b = b - b.mean(0)
-    u, s, vt = np.linalg.svd(a.T @ b)
+    with np.errstate(over="ignore", invalid="ignore"):
+        cov = a.T @ b
+    if not np.isfinite(cov).all():
+        raise ValueError("non-finite RMSD")
+    u, s, vt = np.linalg.svd(cov)
     d = np.sign(np.linalg.det(u @ vt))
     s[-1] *= d
-    return float(np.sqrt(max(0.0, ((a * a).sum() + (b * b).sum() - 2 * s.sum()) / len(a))))
+    with np.errstate(over="ignore", invalid="ignore"):
+        msd = float(((a * a).sum() + (b * b).sum() - 2 * s.sum()) / len(a))
+    if not np.isfinite(msd):
+        raise ValueError("non-finite RMSD")
+    return float(np.sqrt(max(0.0, msd)))
 
 
-def refold_designs(server_cmd, root, jobs, designs, cwd=REPO):
+def parse_spec(raw):
+    spec = []
+    seen = set()
+    for item in raw.split(","):
+        parts = item.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"invalid spec entry {item!r}: expected L:N")
+        try:
+            L, N = int(parts[0]), int(parts[1])
+        except ValueError:
+            raise ValueError(f"invalid spec entry {item!r}: L and N must be integers") from None
+        if L <= 0 or N <= 0:
+            raise ValueError(f"invalid spec entry {item!r}: L and N must be > 0")
+        if L in seen:
+            raise ValueError(f"duplicate length {L} in spec {raw!r}")
+        seen.add(L)
+        spec.append((L, N))
+    return spec
+
+
+def _clean_stale_designs(out_dir, arm, L):
+    prefix = f"{arm}-{L}"
+    for entry in os.listdir(out_dir):
+        if entry == f"{prefix}.pdb" or (entry.startswith(f"{prefix}_") and entry.endswith(".pdb")):
+            os.remove(os.path.join(out_dir, entry))
+
+
+def refold_designs(server_cmd, root, jobs, designs, cwd=REPO, startup_timeout=300):
     """Run all refold jobs on one resident cf-ef2 server, checking each .done exit code and always shutting down."""
     root = os.path.abspath(root)
     jobs = os.path.abspath(jobs)
     log_path = os.path.join(root, "server.log")
     with open(log_path, "w") as log:
         proc = subprocess.Popen(server_cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+        started = False
         try:
+            deadline = time.monotonic() + startup_timeout
             while True:
                 with open(log_path) as lf:
                     if "serving" in lf.read():
+                        started = True
                         break
                 if proc.poll() is not None:
                     with open(log_path) as lf:
                         raise RuntimeError(lf.read()[-800:])
-                time.sleep(0.1)
+                if time.monotonic() >= deadline:
+                    with open(log_path) as lf:
+                        raise RuntimeError(f"ef2 server did not start within {startup_timeout}s: {lf.read()[-800:]}")
+                time.sleep(0.05)
             rows = []
             for i, (arm, L, f) in enumerate(designs):
                 job = os.path.join(jobs, f"{i:04d}"); out = os.path.join(root, f"r{i}.pdb")
@@ -67,7 +110,8 @@ def refold_designs(server_cmd, root, jobs, designs, cwd=REPO):
                 os.rename(job + ".tmp", job + ".job")
                 while not os.path.exists(job + ".done"):
                     if proc.poll() is not None:
-                        raise RuntimeError("ef2 server died: " + open(log_path).read()[-800:])
+                        with open(log_path) as lf:
+                            raise RuntimeError("ef2 server died: " + lf.read()[-800:])
                     time.sleep(0.02)
                 with open(job + ".done") as df:
                     raw = df.read().strip()
@@ -86,16 +130,24 @@ def refold_designs(server_cmd, root, jobs, designs, cwd=REPO):
             return rows
         finally:
             if proc.poll() is None:
-                quit_tmp = os.path.join(jobs, "~quit.tmp")
-                quit_job = os.path.join(jobs, "~quit.job")
-                try:
-                    with open(quit_tmp, "w") as fh:
-                        fh.write("quit\n")
-                    os.rename(quit_tmp, quit_job)
-                    proc.wait(60)
-                except (OSError, subprocess.TimeoutExpired):
-                    proc.kill()
-                    proc.wait()
+                if started:
+                    quit_tmp = os.path.join(jobs, "~quit.tmp")
+                    quit_job = os.path.join(jobs, "~quit.job")
+                    try:
+                        with open(quit_tmp, "w") as fh:
+                            fh.write("quit\n")
+                        os.rename(quit_tmp, quit_job)
+                        proc.wait(60)
+                    except (OSError, subprocess.TimeoutExpired):
+                        proc.kill()
+                        proc.wait()
+                else:
+                    proc.terminate()
+                    try:
+                        proc.wait(5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
 
 
 def main():
@@ -110,7 +162,10 @@ def main():
     parser.add_argument("--ef2-tower", default=os.path.join(CACHE, "af3am-esmc"), help="the refolder's ESM-C blob")
     args = parser.parse_args()
     out_dir = os.path.abspath(os.path.expanduser(args.out))
-    spec = [tuple(int(v) for v in x.split(":")) for x in args.spec.split(",")]
+    try:
+        spec = parse_spec(args.spec)
+    except ValueError as e:
+        parser.error(str(e))
     seed = [f"--seed={args.seed}"] if args.seed is not None else []
     trunk = os.path.abspath(os.path.expanduser(args.ef2_trunk))
     tower = os.path.abspath(os.path.expanduser(args.ef2_tower))
@@ -118,12 +173,14 @@ def main():
 
     os.makedirs(out_dir, exist_ok=True)
     designs = []      # (arm, L, path)
-    arm_flag = args.arm_flag     # (the flag the off arm adds)
-    for arm, extra in (("off", [arm_flag]), ("on", [])):
+    arm_flag = args.arm_flag.strip()     # (the flag the off arm adds)
+    off_extra = [arm_flag] if arm_flag else []
+    for arm, extra in (("off", off_extra), ("on", [])):
         for L, N in spec:
             job = os.path.join(out_dir, f"job-{L}.json")
             with open(job, "w") as fh:
                 fh.write('{"contig":"a1:%d-%dP","nsteps":60,"recycleSchedule":"medium"}' % (L, L))
+            _clean_stale_designs(out_dir, arm, L)
             base = os.path.join(out_dir, f"{arm}-{L}.pdb")
             t = time.time()
             p = subprocess.run([os.path.join(REPO, "cf-rfd4p"), f"--job={job}", "--weights=" + int8,

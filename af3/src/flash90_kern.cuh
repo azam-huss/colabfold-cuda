@@ -144,6 +144,18 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #ifndef LF_FL_SP_SKIP_B
 #define LF_FL_SP_SKIP_B 2
 #endif
+// Hopper C=128 (4-head, D=32) stack coverage bitmask for block-sparse pair attention
+// (default 1 = Pairformer blocks >= LF_FL_SP_SKIP_B only, 100% bit-exact stock):
+//   bit 1 (1): trunk.pairformerBlocks.<k> (k >= LF_FL_SP_SKIP_B)
+//   bit 2 (2): trunk.msaBlocks.<k> (k >= LF_FL_SP_MSA_SKIP_B; WARP C349 / gelnesr #1399)
+//   bit 4 (4): trunk.template.blocks.<k>[~c128] (lifted C=128 template pair stack; gelnesr #1399)
+//   bit 8 (8): trunk.pairformerBlocks.<0..LF_FL_SP_SKIP_B-1> (leading Pairformer blocks; gelnesr #1399)
+#ifndef LF_FL_SP_WHERE
+#define LF_FL_SP_WHERE 1
+#endif
+#ifndef LF_FL_SP_MSA_SKIP_B
+#define LF_FL_SP_MSA_SKIP_B 0
+#endif
 #ifndef LF_FL_SP_ROW_TILE_PCT
 #define LF_FL_SP_ROW_TILE_PCT 20
 #endif
@@ -152,15 +164,32 @@ inline LF_TLS bool SPARSE_PASS = false;
 inline LF_TLS bool SEER_READY = false;
 #endif
 
-inline bool pairformerSparseEligible(const char* pre) {
+inline bool pairformerSparseEligible(const char* pre, bool allowWhere = false) {
   if (!pre) return false;
-  constexpr char kPref[] = "trunk.pairformerBlocks.";
-  for (int i = 0; i < 23; ++i) if (pre[i] != kPref[i]) return false;
-  const char* p = pre + 23;
-  if (*p < '0' || *p > '9') return false;
-  int idx = 0;
-  while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); ++p; }
-  return (*p == '\0' || *p == '.') && idx >= LF_FL_SP_SKIP_B;
+  auto startsWith = [](const char* s, const char* pref, int len) -> bool {
+    for (int i = 0; i < len; ++i) if (s[i] != pref[i]) return false;
+    return true;
+  };
+  auto parseIdx = [](const char* p, int minIdx, bool allowTilde) -> bool {
+    if (*p < '0' || *p > '9') return false;
+    int idx = 0;
+    while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); ++p; }
+    if (allowTilde && p[0] == '~' && p[1] == 'c' && p[2] == '1' && p[3] == '2' && p[4] == '8') p += 5;
+    return (*p == '\0' || *p == '.') && idx >= minIdx;
+  };
+  if (startsWith(pre, "trunk.pairformerBlocks.", 23)) {
+    if (!allowWhere) return parseIdx(pre + 23, LF_FL_SP_SKIP_B, false);
+    const bool valid = parseIdx(pre + 23, 0, false);
+    const bool late  = parseIdx(pre + 23, LF_FL_SP_SKIP_B, false);
+    return valid && ((LF_FL_SP_WHERE & (late ? 1 : 8)) != 0);
+  }
+  if (allowWhere && (LF_FL_SP_WHERE & 2) != 0 && startsWith(pre, "trunk.msaBlocks.", 16)) {
+    return parseIdx(pre + 16, LF_FL_SP_MSA_SKIP_B, false);
+  }
+  if (allowWhere && (LF_FL_SP_WHERE & 4) != 0 && startsWith(pre, "trunk.template.blocks.", 22)) {
+    return parseIdx(pre + 22, 0, true);
+  }
+  return false;
 }
 
 struct Params {

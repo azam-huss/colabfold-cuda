@@ -146,7 +146,12 @@ def refusal_cases():
     ]
 
 
-def multi_arm():
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def multi_arm(startup_timeout=300):
     """cf-af2 --multi as python/localfold/worker.py's "All 5" starts it (a lane a model: "-", its weights, --warm, its own
     --serve), with two lanes: model 1 folds 6mrr and model 3 5caj-seq-model3 at the same time, each held to its cold
     fold (the folds arm's PDB); then a --multi whose second lane cannot start must END (a lane that died used to
@@ -172,46 +177,65 @@ def multi_arm():
             return [f"{name}: featurising failed: {(p.stdout + p.stderr).strip()[-300:]}"]
         os.makedirs(os.path.join(root, f"jobs-{k}"))
         command += (["::"] if k else []) + ["-", f"--weights={w}", "--warm=64,8,8,0", f"--serve={os.path.join(root, f'jobs-{k}')}"]
-    log = open(os.path.join(root, "server.log"), "w")
-    proc = subprocess.Popen(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
-    try:
-        while open(log.name).read().count(": serving ") < len(lanes):
-            if proc.poll() is not None:
-                return [f"cf-af2 --multi exited: {open(log.name).read()[-400:]}"]
-            time.sleep(0.05)
-        for k, (model, name) in enumerate(lanes):      # (both handed before either is awaited: the lanes fold together)
-            _, fold = split(cases[name][1], "af2")
-            job = os.path.join(root, f"jobs-{k}", "000")
-            with open(job + ".tmp", "w") as f:
-                f.write("\n".join([os.path.join(root, name), f"--out={os.path.join(root, name + '.pdb')}",
-                                   *[x for x in fold if not x.startswith("--model=")]]) + "\n")
-            os.rename(job + ".tmp", job + ".job")
-        for k, (model, name) in enumerate(lanes):
-            job = os.path.join(root, f"jobs-{k}", "000")
-            while not os.path.exists(job + ".done"):
+    log_path = os.path.join(root, "server.log")
+    with open(log_path, "w") as log:
+        proc = subprocess.Popen(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + startup_timeout
+            while _read_text(log_path).count(": serving ") < len(lanes):
                 if proc.poll() is not None:
-                    return problems + [f"cf-af2 --multi died folding {name}: {open(log.name).read()[-400:]}"]
-                time.sleep(0.01)
-            code, out = int(open(job + ".done").read()), os.path.join(root, name + ".pdb")
-            got = compare(os.path.join(TMP, name + ".pdb"), out) if not code and os.path.exists(out) else f"exit {code}"
-            ok = not isinstance(got, str) and got[0] <= TOL_RMS and got[1] <= TOL_MAX
-            print(f"  multi {model:24s} {name:24s} " + (f"against its cold fold: rms {got[0]:.4f} A  max {got[1]:.3f} A  "
-                  + ("ok" if ok else "MOVED") if not isinstance(got, str) else got), flush=True)
-            if not ok:
-                problems.append(f"--multi {model} {name}: {got if isinstance(got, str) else f'rms {got[0]:.3f} A from its cold fold'}")
-    finally:
-        if proc.poll() is None:
-            for k in range(len(lanes)):
-                q = os.path.join(root, f"jobs-{k}", "~quit")
-                with open(q + ".tmp", "w") as f:
-                    f.write("quit\n")
-                os.rename(q + ".tmp", q + ".job")
-            try:
-                proc.wait(60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        log.close()
+                    return [f"cf-af2 --multi exited: {_read_text(log_path)[-400:]}"]
+                if time.monotonic() >= deadline:
+                    return [f"cf-af2 --multi did not start within {startup_timeout}s: {_read_text(log_path)[-400:]}"]
+                time.sleep(0.05)
+            for k, (model, name) in enumerate(lanes):      # (both handed before either is awaited: the lanes fold together)
+                _, fold = split(cases[name][1], "af2")
+                job = os.path.join(root, f"jobs-{k}", "000")
+                with open(job + ".tmp", "w") as f:
+                    f.write("\n".join([os.path.join(root, name), f"--out={os.path.join(root, name + '.pdb')}",
+                                       *[x for x in fold if not x.startswith("--model=")]]) + "\n")
+                os.rename(job + ".tmp", job + ".job")
+            for k, (model, name) in enumerate(lanes):
+                job = os.path.join(root, f"jobs-{k}", "000")
+                while not os.path.exists(job + ".done"):
+                    if proc.poll() is not None:
+                        return problems + [f"cf-af2 --multi died folding {name}: {_read_text(log_path)[-400:]}"]
+                    time.sleep(0.01)
+                raw_code = _read_text(job + ".done")
+                try:
+                    code = int(raw_code)
+                except ValueError:
+                    msg = f"invalid exit status {raw_code!r}"
+                    print(f"  multi {model:24s} {name:24s} {msg}", flush=True)
+                    problems.append(f"--multi {model} {name}: {msg}")
+                    continue
+                out = os.path.join(root, name + ".pdb")
+                if code:
+                    got = f"exit {code}"
+                elif not os.path.exists(out):
+                    got = f"missing output {out}"
+                else:
+                    try:
+                        got = compare(os.path.join(TMP, name + ".pdb"), out)
+                    except (OSError, ValueError) as e:
+                        got = str(e)
+                ok = not isinstance(got, str) and got[0] <= TOL_RMS and got[1] <= TOL_MAX
+                print(f"  multi {model:24s} {name:24s} " + (f"against its cold fold: rms {got[0]:.4f} A  max {got[1]:.3f} A  "
+                      + ("ok" if ok else "MOVED") if not isinstance(got, str) else got), flush=True)
+                if not ok:
+                    problems.append(f"--multi {model} {name}: {got if isinstance(got, str) else f'rms {got[0]:.3f} A from its cold fold'}")
+        finally:
+            if proc.poll() is None:
+                for k in range(len(lanes)):
+                    q = os.path.join(root, f"jobs-{k}", "~quit")
+                    with open(q + ".tmp", "w") as f:
+                        f.write("quit\n")
+                    os.rename(q + ".tmp", q + ".job")
+                try:
+                    proc.wait(60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
     # a lane that cannot start (its foldMain returns 1: an unknown flag) ends the whole process, nonzero
     os.makedirs(os.path.join(root, "dead-0")); os.makedirs(os.path.join(root, "dead-1"))
     try:
@@ -327,11 +351,15 @@ def main():
         for name in only:
             if name not in valid:
                 sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
-    base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
+    base = {}
+    if os.path.exists(BASELINE):
+        with open(BASELINE, encoding="utf-8") as f:
+            base = json.load(f)
     if METAL and os.path.exists(A100):
-        a100 = json.load(open(A100))
+        with open(A100, encoding="utf-8") as f:
+            a100 = json.load(f)
         print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
-    failed = 0
+    failed, recorded = 0, 0
     if not only or "folds" in only or any(c[0] in only for c in folds):
         for name, inputs, ref in folds:
             if only and "folds" not in only and name not in only:
@@ -352,6 +380,7 @@ def main():
                 failed += not ok
             if write and "error" not in got:
                 base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm")}
+                recorded += 1
             ms = f"{got['ms']:7.1f} ms" if got.get("ms") is not None else "      - ms"
             body = "" if "error" in got else \
                 f"RMSD {got['rmsd']:.3f} A  pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {ms}  "
@@ -393,11 +422,16 @@ def main():
             print(f"{'multi':24s} FAILED: {p}", flush=True)
         print(f"{'multi':24s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
         failed += len(problems)
-    if write and not failed:
+    if write and not failed and recorded:
         tmp = BASELINE + ".part"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
-        os.replace(tmp, BASELINE)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+            os.replace(tmp, BASELINE)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
         print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")

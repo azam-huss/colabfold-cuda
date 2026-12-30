@@ -73,8 +73,7 @@ __device__ __forceinline__ void w6Ldsm4(uint32_t* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_ADA384 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208
-#define W6_SM89 1
+#if ADA384_DEV_ARCH
 __device__ __forceinline__ void w6Mma8h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -95,7 +94,6 @@ __device__ __forceinline__ void w6UnpackBias8Pair(uint32_t packed4, uint32_t& hE
   hOdd  = __byte_perm(0u, packed4, 0x7060u);
 }
 #else
-#define W6_SM89 0
 __device__ __forceinline__ void w6Mma8h(uint32_t*, const uint32_t*, uint32_t, uint32_t) {}
 __device__ __forceinline__ unsigned short w6F2ToE4m3(float, float) { return 0; }
 __device__ __forceinline__ uint32_t w6PackE4m3x4ScoresBias135(uint32_t, uint32_t, __half2) { return 0; }
@@ -117,7 +115,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, MINB)
 flash8AllHmBias8K(const F8* __restrict__ Q8, const F8* __restrict__ K8, const F8* __restrict__ Vt8,
                   const F8* __restrict__ G8, const F8* __restrict__ bias8, int NP_Q,
                   F8* __restrict__ out8, int n, int NK, int heads, size_t rows, unsigned* ovf) {
-#if W6_SM89
+#if ADA384_DEV_ARCH
   constexpr int D = 32, BK = 64, BQ = 16 * MT * WARPS, NR = RR * IR;
   constexpr int NT = WARPS * RR * 32, NTR = WARPS * 32;
   constexpr int KSTR = BK * D, VSTR = D * BK, KV = KSTR + VSTR, BSTR8 = BQ * BK, STAGE = NR * KV + BSTR8;
@@ -1011,8 +1009,7 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_ADA384 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208
-#define SM89_DEV 1
+#if ADA384_DEV_ARCH
 __device__ __forceinline__ void mma8h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -1021,7 +1018,6 @@ __device__ __forceinline__ uint32_t e4m3x2h(uint32_t h) {
   unsigned short d; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(d) : "r"(h)); return d;
 }
 #else
-#define SM89_DEV 0
 __device__ __forceinline__ void mma8h(uint32_t*, const uint32_t*, uint32_t, uint32_t) {}
 __device__ __forceinline__ uint32_t e4m3x2h(uint32_t) { return 0; }
 #endif
@@ -1082,7 +1078,7 @@ __global__ void packTriIn8K(const half* __restrict__ Wp, const half* __restrict_
   out[idx] = F8(v * s);
 }
 
-#if SM89_DEV
+#if ADA384_DEV_ARCH
 __device__ __forceinline__ void mma8f(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -1094,7 +1090,7 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k,
                       const unsigned char* __restrict__ A, int lda, long long sA,
                       const unsigned char* __restrict__ B, int ldb, long long sB,
                       unsigned char* __restrict__ Cm, int ldc, long long sC, float* __restrict__ scale, unsigned* ovf) {
-#if SM89_DEV
+#if ADA384_DEV_ARCH
   extern __shared__ __align__(16) unsigned char smem[];
   const int tilesR = (n + 127) >> 7;
   const int tilesC = (m + 127) >> 7;
@@ -1276,6 +1272,18 @@ __global__ void packBiasW8PerHeadK(const half* __restrict__ W, F8* __restrict__ 
   }
 }
 
+constexpr int WARPS = 4, MT = 2, RR = 4, BQ = 16 * MT * WARPS;
+constexpr size_t ATTN_BYTES = 4 * (RR * 4096 + BQ * 64), PRODUCT_BYTES = 32768;
+#if LF_ADA384_SM12
+bool attnReady(const KernelChecks& check) {
+  return check.probe(ada384ProbeK) &&
+         check.kernel(flash8AllHmBias8K<WARPS, MT, RR, 1, 4, 1, true, false>, WARPS * RR * 32, ATTN_BYTES) &&
+         check.kernel(fp8GemmTN_128_2S_H16K<true>, 128, PRODUCT_BYTES) &&
+         check.kernel(fp8GemmTN_128_2S_H16K<false>, 128, PRODUCT_BYTES) &&
+         check.kernel(absMaxHalfK, 256) && check.kernel(packWeight8_128x64K, 256) &&
+         check.kernel(packTriIn8K, 256) && check.kernel(packBiasW8PerHeadK, 128);
+}
+#else
 // (a kernel whose shared memory was refused must not be launched)
 template <class K>
 static void smem(K k, bool& done, size_t bytes) {
@@ -1285,25 +1293,29 @@ static void smem(K k, bool& done, size_t bytes) {
   }
   done = true;
 }
+#endif
 
 void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s) {
-  constexpr int WARPS = 4, MT = 2, RR = 4, BQ = 16 * MT * WARPS;
-  constexpr size_t bytes = 4 * (RR * 4096 + BQ * 64);
+  constexpr size_t bytes = ATTN_BYTES;
   static_assert(bytes >= (size_t)WARPS * RR * 16 * MT * 48);
+#if !LF_ADA384_SM12
   static thread_local bool done = false;
   smem(flash8AllHmBias8K<WARPS, MT, RR, 1, 4, 1, true, false>, done, bytes);
+#endif
   flash8AllHmBias8K<WARPS, MT, RR, 1, 4, 1, true, false><<<dim3((n + BQ - 1) / BQ, (n + RR - 1) / RR, HEADS), WARPS * RR * 32, bytes, s>>>(
     a.Q, a.K, a.V, a.G, a.bias, a.NQ, out, n, a.NK, HEADS, (size_t)n, ovf);
 }
 void product(const F8* A, const F8* B, F8* out, float* scale, int np, unsigned* ovf, cudaStream_t s) {
   const unsigned t = (unsigned)((np + 127) >> 7);
   const size_t cs = (size_t)np * np;
-  constexpr size_t bytes = 32768;
+  constexpr size_t bytes = PRODUCT_BYTES;
   auto u = [](const F8* p) { return reinterpret_cast<const unsigned char*>(p); };
   auto go = [&](auto full) {
     constexpr bool FULL = decltype(full)::value;
+#if !LF_ADA384_SM12
     static thread_local bool done = false;
     smem(fp8GemmTN_128_2S_H16K<FULL>, done, bytes);
+#endif
     fp8GemmTN_128_2S_H16K<FULL><<<dim3(t * t, C), 128, bytes, s>>>(np, np, np, u(A), np, (long long)cs, u(B), np, (long long)cs,
                                                                   reinterpret_cast<unsigned char*>(out), np, (long long)cs, scale, ovf);
   };

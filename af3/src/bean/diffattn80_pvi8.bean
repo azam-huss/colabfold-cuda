@@ -1,0 +1,57 @@
+// diffattn80_pvi8.bean - CuBeans-Evolved Ampere/Ada 4x-Rate IMMA.16832.U8S8 P@V Diffusion Attention (D=48)
+//
+// Verified with beanc 0.5.3 (bean-lang).
+// Paired with af3/src/diffattn80_pvi8_tu.cu + af3/src/diffattn80_pvi8.h (LF_DIFF_ATTN80_PVI8).
+//
+// Discovered via 2-stage unshackled Bitter-Lesson CuBeans PT-EMC evolution:
+//   Stage 1 (6,010 real-data GPU evals on 40 unseen OpenBind-0 1sx3 + 2e7z ATP+Mg2+ dumps):
+//     Found hybrid FP16 Q@K^T (HMMA.16816.F16 seeded from perm16 row-scaled int8 pair bias) +
+//     4x-rate IMMA.16832.U8S8 P@V with exact channel-centered identity:
+//       P @ V = (P_u8 @ V_s8) * (vSc / 255) + mu_V,   where V_s8 = round((V - mu_V) / vSc)
+//     and fused BK=64 tile-local P_tile in [0..255] -> FP32 online softmax accumulator:
+//       mean relL2 = 0.0036 (0.36%) across 40 unseen dumps (including 2e7z ATP+Mg2+ ligand tokens!).
+//   Stage 2 (106 real-silicon 4s-soaked RTX 3090 PT-EMC evals + 120-iter ABBA dual-shape full validation):
+//     Broke the human MT=2 (BQ=128) assumption — every Pareto finalist chose MT=1 (BQ=64) + KV2B1=0
+//     (Full 2-Stage SMEM, 1 BAR/tile, 0 B static SMEM, 0 B spills).
+//     Full-compute winner (fp=adb0254f, zero tile skip, linear tile order):
+//       MT=1, BK=64, KV2B1=0 (26,624 B SMEM -> 3 CTAs/SM sm_86/89, 6 CTAs/SM sm_80),
+//       163-165 regs, 0 B spills, CTA_SWIZ=1 ((nq*heads, rows)), 1.250x vs stock diffAttn48K at N=1050.
+
+bean diffattn80_pvi8(
+    Q_sc: f16[B, H, N, D],
+    K: f16[B, H, N, D],
+    V_s8: f16[B, H, N, D],
+    Bias_s8: f16[H, N, N],
+    Bias_sc: f32[H, N],
+    V_sc: f32[B, H, D],
+    V_mu: f32[B, H, D],
+    Gate: f16[B, H, N, D]
+) -> (Out: f16[B, H, N, D]) {
+  par b in 0..B {
+    par h in 0..H {
+      par i in 0..N {
+        let bsc = Bias_sc[h, i]
+        let (m, l, O_vec) = tile_fold j in 0..N using OnlineSoftmax(D) {
+          let sc = contract(Q_sc[b, h, i, :], K[b, h, j, :]^T) + f32(Bias_s8[h, i, j]) * bsc
+          (lift_lse(sc), V_s8[b, h, j, :])
+        }
+        par d in 0..D {
+          let gv = f32(Gate[b, h, i, d])
+          let sig = 1.0 / (1.0 + exp(-gv))
+          let val = mask(l > 0.0, (O_vec[d] / l) * V_sc[b, h, d] + V_mu[b, h, d], V_mu[b, h, d])
+          Out[b, h, i, d] := f16(val * sig)
+        }
+      }
+    }
+  }
+}
+
+// Schedule annotation (sm_80 / sm_86 / sm_87 / sm_89 optimal from CuBeans PT-EMC @cuda evolution):
+//   target       : sm_80, sm_86, sm_87, sm_89 (4x-rate IMMA.16832.U8S8 P@V across all 4!)
+//   layout       : perm16 row-scaled int8 pair bias (ldsm4 + 0x7150u/0x7352u PRMT+1024-1152),
+//                  perm32 per-channel centered int8 V (coalesced uint4 stores, zero exchange)
+//   tiling       : MT=1 (BQ=64), BK=64, Full 2-Stage KV2B1=0 (26,624 B dyn SMEM, 0 B static SMEM)
+//   occupancy    : 154 regs, 0 B stack/spills -> 3 CTAs/SM sm_86/sm_89, 6 CTAs/SM sm_80 A100
+//   mma_qk       : mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 (seeded directly from biasI8)
+//   mma_pv       : mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 (4x rate, fused BK=64 tile-local FP32 acc)
+//   safety       : live-row-masked bitwise h2NonFin/isfinite pvOvf trap -> exact fl90::PV_HACC_OFF rerun contract

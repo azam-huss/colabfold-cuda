@@ -186,7 +186,7 @@ class Af3GateRunTests(unittest.TestCase):
                     return None
                 def terminate(self):
                     pass
-                def wait(self):
+                def wait(self, timeout=None):
                     return 0
 
             def fake_popen(cmd, stdout=None, stderr=None):
@@ -215,7 +215,7 @@ class Af3GateRunTests(unittest.TestCase):
                     return None
                 def terminate(self):
                     self.terminated = True
-                def wait(self):
+                def wait(self, timeout=None):
                     return 0
 
             proc = HangingProc()
@@ -228,6 +228,151 @@ class Af3GateRunTests(unittest.TestCase):
             self.assertIn("timed out", err)
             self.assertTrue(proc.terminated)
             run_mock.assert_not_called()
+
+    def test_write_only_non_fold_arm_does_not_write_empty_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "gate-baseline.h100.json"
+            self.gate.BASELINE = str(missing)
+            self.gate.TMP = tmp
+            with mock.patch.object(self.gate, "cases", return_value=[]), \
+                 mock.patch.object(self.gate, "run_defaults_rows", return_value=None), \
+                 mock.patch.object(sys, "argv", ["gate.py", "--write", "--only=defaults"]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.gate.main()
+            self.assertFalse(missing.exists())
+
+            existing = Path(tmp) / "gate-baseline.existing.json"
+            original = '{"af3-6mrr": {"plddt": 87.77, "ptm": "0.7653", "rmsd": 0.616}}\n'
+            existing.write_text(original, encoding="utf-8")
+            self.gate.BASELINE = str(existing)
+            with mock.patch.object(self.gate, "cases", return_value=[]), \
+                 mock.patch.object(self.gate, "run_defaults_rows", return_value=None), \
+                 mock.patch.object(sys, "argv", ["gate.py", "--write", "--only=defaults"]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.gate.main()
+            self.assertEqual(existing.read_text(encoding="utf-8"), original)
+
+    def test_served_seeds_cleans_stale_serve_dir_rejects_empty_pdb_and_kills_hung_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+            stale_dir = Path(tmp) / "served-seeds"
+            stale_dir.mkdir()
+            stale_file = stale_dir / "stale.job"
+            stale_file.write_text("stale\n", encoding="utf-8")
+
+            class StuckProc:
+                def __init__(self):
+                    self.terminated = False
+                    self.killed = False
+                    self.waits = []
+                def poll(self):
+                    return None
+                def terminate(self):
+                    self.terminated = True
+                def kill(self):
+                    self.killed = True
+                def wait(self, timeout=None):
+                    self.waits.append(timeout)
+                    if timeout is not None:
+                        raise subprocess.TimeoutExpired(["cf-af3"], timeout)
+                    return -9
+
+            proc = StuckProc()
+
+            def fake_popen(cmd, stdout=None, stderr=None):
+                self.assertFalse(stale_file.exists())
+                assert stdout is not None
+                stdout.write("serving\n")
+                stdout.flush()
+                return proc
+
+            def fake_run_empty(cmd, **kwargs):
+                out = next(a.split("=", 1)[1] for a in cmd if a.startswith("--out="))
+                Path(out).write_text("END\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch.object(self.gate.subprocess, "Popen", side_effect=fake_popen), \
+                 mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run_empty):
+                err = self.gate.served_seeds()
+            self.assertIsInstance(err, str)
+            self.assertIn("no ATOM", err)
+            self.assertTrue(proc.terminated)
+            self.assertTrue(proc.killed)
+            self.assertEqual(proc.waits, [60, None])
+
+    def test_command_seeds_valid_missing_empty_identical_and_hung_server(self):
+        atom1 = "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C\n"
+        atom7 = "ATOM      1  CA  ALA A   1       1.000   0.000   0.000  1.00 90.00           C\n"
+
+        def run_case(mode, hang_teardown=False):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.gate.TMP = tmp
+
+                class Proc:
+                    def __init__(self):
+                        self.killed = False
+                        self.waits = []
+                    def poll(self):
+                        return None
+                    def terminate(self):
+                        pass
+                    def kill(self):
+                        self.killed = True
+                    def wait(self, timeout=None):
+                        self.waits.append(timeout)
+                        if hang_teardown and timeout is not None:
+                            raise subprocess.TimeoutExpired(["cf-af3"], timeout)
+                        return -9 if hang_teardown else 0
+
+                proc = Proc()
+
+                def fake_popen(cmd, stdout=None, stderr=None):
+                    assert stdout is not None
+                    stdout.write("serving\n")
+                    stdout.flush()
+                    return proc
+
+                def fake_run(cmd, **kwargs):
+                    batch = next((a.split("=", 1)[1] for a in cmd if a.startswith("--batch=")), None)
+                    if batch:
+                        root = Path(batch).parent
+                        (root / "batch1.pdb").write_text(atom1 if mode != "empty" else "END\n", encoding="utf-8")
+                        (root / "batch7.pdb").write_text(atom7 if mode != "empty" else "END\n", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    out = next(a.split("=", 1)[1] for a in cmd if a.startswith("--out="))
+                    if mode == "missing" and out.endswith("served1.pdb"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if mode == "empty":
+                        Path(out).write_text("END\n", encoding="utf-8")
+                    elif mode == "identical":
+                        Path(out).write_text(atom1, encoding="utf-8")
+                    elif out.endswith("cold7.pdb"):
+                        Path(out).write_text(atom7, encoding="utf-8")
+                    else:
+                        Path(out).write_text(atom1, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with mock.patch.object(self.gate.subprocess, "Popen", side_effect=fake_popen), \
+                     mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
+                    err = self.gate.command_seeds()
+                return err, proc
+
+        err_ok, proc_ok = run_case("valid", hang_teardown=True)
+        self.assertIsNone(err_ok)
+        self.assertTrue(proc_ok.killed)
+        self.assertEqual(proc_ok.waits, [60, None])
+
+        err_missing, _ = run_case("missing")
+        self.assertIsInstance(err_missing, str)
+        self.assertIn("did not write", err_missing)
+
+        err_empty, _ = run_case("empty")
+        self.assertIsInstance(err_empty, str)
+        self.assertIn("no ATOM", err_empty)
+
+        err_same, _ = run_case("identical")
+        self.assertIsInstance(err_same, str)
+        self.assertIn("same structure", err_same)
 
 
 if __name__ == "__main__":

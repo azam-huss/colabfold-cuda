@@ -81,24 +81,33 @@ class Module:
             c = buf[pos:pos + 1]
             if c == b'd' and buf.startswith(b'define ', pos):
                 end = buf.find(b'\n}\n', pos)
-                if end < 0: raise Refuse('a function definition without its end')
+                if end >= 0: end += 3
+                elif buf.endswith(b'\n}', pos): end = n
+                else: raise Refuse('a function definition without its end')
                 m = GREF.search(buf, pos, e + 1)
                 if not m: raise Refuse('a function definition without a name')
-                items.append(('F', m.group(1), pos, end + 3)); pos = end + 3; continue
+                items.append(('F', m.group(1), pos, end)); pos = end; continue
             if c == b'\n' or c == b';': pass                                    # blank lines, comments
-            elif c == b'%' and b' = type ' in buf[pos:e + 1]: items.append(('T', buf[pos + 1:buf.index(b' = ', pos)], pos, e + 1))
+            elif c == b'%':
+                eq = buf.find(b' = type ', pos, e + 1)
+                if eq <= pos + 1: raise Refuse('a type definition the reader does not know: ' + buf[pos:min(e + 1, pos + 60)].decode('latin-1'))
+                items.append(('T', buf[pos + 1:eq], pos, e + 1))
             elif c == b'@':
                 eq = buf.find(b' = ', pos, e + 1)
-                if eq < 0: raise Refuse('a global the reader does not know: ' + buf[pos:pos + 60].decode('latin-1'))
+                if eq <= pos + 1: raise Refuse('a global the reader does not know: ' + buf[pos:min(e + 1, pos + 60)].decode('latin-1'))
                 items.append(('G', buf[pos + 1:eq], pos, e + 1))
             elif c == b'd' and buf.startswith(b'declare ', pos):
                 m = GREF.search(buf, pos, e + 1)
                 if not m: raise Refuse('a declaration without a name')
                 items.append(('D', m.group(1), pos, e + 1))
-            elif c == b'a' and buf.startswith(b'attributes #', pos): items.append(('A', buf[pos + 12:buf.index(b' = ', pos)], pos, e + 1))
+            elif c == b'a' and buf.startswith(b'attributes #', pos):
+                eq = buf.find(b' = ', pos + 12, e + 1)
+                if eq < 0 or not buf[pos + 12:eq].isdigit():
+                    raise Refuse('an attribute group the reader does not know: ' + buf[pos:min(e + 1, pos + 60)].decode('latin-1'))
+                items.append(('A', buf[pos + 12:eq], pos, e + 1))
             elif c == b'!':
                 eq = buf.find(b' = ', pos, e + 1)
-                if eq < 0: raise Refuse('a metadata line the reader does not know')
+                if eq <= pos + 1: raise Refuse('a metadata line the reader does not know')
                 nm = buf[pos + 1:eq]; items.append(('M' if nm.isdigit() else 'N', nm, pos, e + 1))
             elif buf.startswith(b'target ', pos) or buf.startswith(b'source_filename ', pos): items.append(('H', b'', pos, e + 1))
             else: raise Refuse('a top-level line of the IR that is not read here: ' + buf[pos:pos + 60].decode('latin-1'))
@@ -120,7 +129,9 @@ class Module:
                 if x[1] == b'nvvm.annotations': self._annot = i
                 else: self._hn.append(i); self._hnmd.extend(self.refs(i)[3])
 
-    def text(self, i): x = self.items[i]; return self.buf[x[2]:x[3]]
+    def text(self, i):
+        x = self.items[i]; t = self.buf[x[2]:x[3]]
+        return t if t.endswith(b'\n') else t + b'\n'
 
     def _used(self):
         """@llvm.used: its elements; the roots; the variables the host can reach."""
@@ -389,9 +400,11 @@ def ptx_parse(b):
             first = l.split(b'=')[0].split(b'[')[0]; names = re.findall(rb'[A-Za-z_$][\w$.]*', first)
             toks.append(('decl', names[-1] if names else b'?', tx(i, j + 1)))
         i = j + 1
-    tail = b'' if end_nl else None
     if not end_nl:          # (the file did not end with a newline: the last token got one too many)
-        k, nm, t = toks[-1]; toks[-1] = (k, nm, t[:-1])
+        if toks:
+            k, nm, t = toks[-1]; toks[-1] = (k, nm, t[:-1])
+        else:
+            head = head[:-1]
     return head, toks
 
 def ptx_norm(t):
@@ -470,7 +483,7 @@ def assemble(parts, where=None):
             mp = {v: cs + j for j, v in enumerate(c)}; cs += len(c)
             t = P_CALLSEQ.sub(lambda m: b'// callseq %d' % mp[m.group(1)], t)
         out.append(t)
-    out.append(b'\n')
+    if defs: out.append(b'\n')
     return b''.join(out), len(defs), len(mod), shared
 
 # ---------------------------------------------------------------- the store, the compiles

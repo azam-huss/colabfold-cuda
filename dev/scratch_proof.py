@@ -23,6 +23,7 @@ Run where the path under proof runs: the FP8 path only on sm_89 and newer (an L4
 
 Leaves cf-<port> as the shipped build when it built one (it builds 'ship' last).
 """
+import argparse
 import os
 import shutil
 import subprocess
@@ -32,30 +33,103 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
+_PORTS = ("af2", "af3", "ef2")
+PORT = "af2"
+TMP = os.path.abspath(f"/tmp/{PORT}-scratch-proof")
+SKIP = set()
+MODES = ["0", "1", "2", "ship"]
+ONLY = None
+BUILD = True
+REPEAT = False
+gate = None
+_gate_port = None
+split = None
+stop_server = None
+weights = None
+_configured = False
 
-def arg(name, default):
-    got = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith(f"--{name}=")]
-    return got[-1] if got else default
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Shared-scratch proof for AF2, AF3 and ESMFold2.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--port", default="af2", choices=("af2", "af3", "ef2"),
+                        help="port to prove (default: af2)")
+    parser.add_argument("--tmp", default=None,
+                        help="working directory (default: /tmp/<port>-scratch-proof)")
+    parser.add_argument("--skip-models", default="",
+                        help="comma-separated model names to skip")
+    parser.add_argument("--modes", default="0,1,2,ship",
+                        help="comma-separated distinct modes from 0,1,2,ship")
+    parser.add_argument("--only", default=None,
+                        help="comma-separated fold case names to run")
+    parser.add_argument("--no-build", action="store_true",
+                        help="reuse existing binaries in --tmp")
+    parser.add_argument("--repeat", action="store_true",
+                        help="repeat the control mode to check determinism")
+    return parser
 
 
-PORT = arg("port", "af2")
-if PORT not in ("af2", "af3", "ef2"):
-    sys.exit(f"--port={PORT}: af2, af3 or ef2")
-sys.path.insert(0, REPO)
-sys.path.insert(0, os.path.join(REPO, PORT))
-import gate  # noqa: E402  (the port's gate's fold cases)
-from served import split, stop_server, weights  # noqa: E402
+def _load_port(port):
+    global gate, _gate_port, split, stop_server, weights
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    port_dir = os.path.join(REPO, port)
+    if gate is None or _gate_port != port:
+        port_dirs = {os.path.abspath(os.path.join(REPO, p)) for p in _PORTS}
+        sys.path[:] = [p for p in sys.path if os.path.abspath(p) not in port_dirs]
+        sys.path.insert(0, port_dir)
+        existing = sys.modules.get("gate")
+        existing_file = getattr(existing, "__file__", None)
+        wrong_file = existing_file is not None and os.path.abspath(os.path.dirname(existing_file)) != os.path.abspath(port_dir)
+        if wrong_file or (_gate_port is not None and _gate_port != port and existing is gate):
+            sys.modules.pop("gate", None)
+        saved_argv = sys.argv
+        try:
+            sys.argv = [os.path.join(port_dir, "gate.py"), f"--tmp={TMP}"]
+            import gate as _gate
+        finally:
+            sys.argv = saved_argv
+        gate = _gate
+        _gate_port = port
+    if hasattr(gate, "TMP"):
+        gate.TMP = TMP
+    if split is None or stop_server is None or weights is None:
+        from served import split as _split, stop_server as _stop_server, weights as _weights
+        split, stop_server, weights = _split, _stop_server, _weights
 
-TMP = arg("tmp", f"/tmp/{PORT}-scratch-proof")
-if not TMP:
-    sys.exit("--tmp= needs a directory")
-TMP = os.path.abspath(TMP)
-SKIP = set(filter(None, arg("skip-models", "").split(",")))
-MODES = arg("modes", "0,1,2,ship").split(",")
-ONLY = arg("only", None)
-ONLY = set(ONLY.split(",")) if ONLY is not None else None
-BUILD = "--no-build" not in sys.argv
-REPEAT = "--repeat" in sys.argv     # the control twice: is a fold even deterministic here?
+
+def configure(argv):
+    global PORT, TMP, SKIP, MODES, ONLY, BUILD, REPEAT, _configured
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.tmp is not None:
+        if not args.tmp:
+            parser.error("--tmp= needs a directory")
+        tmp = os.path.abspath(args.tmp)
+    else:
+        tmp = os.path.abspath(f"/tmp/{args.port}-scratch-proof")
+    if args.skip_models != "":
+        skip_parts = [x.strip() for x in args.skip_models.split(",")]
+        if any(not x for x in skip_parts):
+            parser.error("--skip-models contains an empty model name")
+        skip = set(skip_parts)
+    else:
+        skip = set()
+    PORT = args.port
+    TMP = tmp
+    SKIP = skip
+    MODES = args.modes.split(",")
+    ONLY = set(args.only.split(",")) if args.only is not None else None
+    BUILD = not args.no_build
+    REPEAT = args.repeat
+    _load_port(PORT)
+    _configured = True
+
+
+if __name__ != "__main__" and sys.argv and os.path.basename(sys.argv[0]) == "scratch_proof.py":
+    configure(sys.argv[1:])
 
 
 def binary(mode):
@@ -74,6 +148,9 @@ def build(mode):
 
 def fold_cases():
     """[(name, model, the cold fold's flags after the binary)] - the port's gate's fold cases."""
+    if gate is None:
+        _load_port(PORT)
+    assert gate is not None
     if PORT == "af3":
         return [(c[0], c[1], [f"--model={c[1]}", *c[2], *c[3]]) for c in gate.cases()]
     if PORT == "ef2":
@@ -85,6 +162,9 @@ def fold_cases():
 def server_for(model):
     """(the server's flags after its binary, the featuriser's argv before the case's own flags with "{dir}" for its
     input directory, the flags a served job drops) - the gate's served arm's."""
+    if weights is None:
+        _load_port(PORT)
+    assert weights is not None
     dirs = weights(model)
     if PORT == "af3":
         return (["-", f"--weights={dirs[0]}", f"--family={model}",
@@ -127,6 +207,9 @@ def _read_text(path):
 
 def served_run(mode, run, model, order, tag, startup_timeout=300):
     """One resident server (the gate's served arm's flags) folding `order` [(name, inputs)] back to back: their PDBs."""
+    if split is None or stop_server is None:
+        _load_port(PORT)
+    assert split is not None and stop_server is not None
     root = os.path.join(TMP, run, f"served-{tag}")
     shutil.rmtree(root, ignore_errors=True)
     jobs = os.path.join(root, "jobs")
@@ -178,7 +261,10 @@ def served_run(mode, run, model, order, tag, startup_timeout=300):
     return outs, None
 
 
-def main():
+def main(argv=None):
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if argv is not None or raw or not _configured:
+        configure(raw)
     if any(m not in ("0", "1", "2", "ship") for m in MODES) or len(set(MODES)) != len(MODES):
         sys.exit("use distinct --modes from 0,1,2,ship (use --repeat to repeat the control)")
     if len(MODES) < 2 and not REPEAT:
@@ -187,6 +273,9 @@ def main():
     unknown = (ONLY or set()) - {n for n, _, _ in available}
     if unknown:
         sys.exit("unknown --only case(s): " + ", ".join(sorted(unknown)))
+    unknown_models = SKIP - {m for _, m, _ in available}
+    if unknown_models:
+        sys.exit("unknown --skip-models model(s): " + ", ".join(sorted(unknown_models)))
     picked = [(n, m, i) for n, m, i in available if (not ONLY or n in ONLY) and m not in SKIP]
     if not picked:
         sys.exit("no fold cases selected")
@@ -199,6 +288,7 @@ def main():
     for name, model, inputs in picked:
         # Match af2/gate.py: the resident server rejects the standalone's --defaults.
         if PORT == "af2" and "--defaults" in inputs:
+            assert gate is not None
             inputs = [f for f in inputs if f != "--defaults"] + gate.DEFAULTS[model]
         by_model.setdefault(model, []).append((name, inputs))
     orders = [(f"gate-{model}", model, cs + cs[:1]) for model, cs in by_model.items()]

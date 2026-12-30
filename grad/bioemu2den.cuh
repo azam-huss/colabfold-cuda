@@ -1192,7 +1192,7 @@ inline void allPairBiases(Graph& g, Node* src, const std::string& sub, int layer
     gParams[l] = &W.get(SM + sub + "norm_z/weight", l);
     pParams[l] = &W.get(SM + sub + "proj_z/weight", l);
   }
-  t.backs.push_back([=]() mutable {
+  t.append([=]() mutable {
     Scratch sc;
     real* dxhat = ARENA.zeros(rows * C);
     for (auto& b : blks) {

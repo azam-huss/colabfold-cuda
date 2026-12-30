@@ -85,8 +85,17 @@ for s in slots:
 full = atom_array(slots)
 cfg = perm_configs["chain_permutation"]["configs"]
 
+cases = sorted(
+    (c for c in os.listdir(D) if c.startswith("case") and c[4:].isascii() and c[4:].isdigit()
+     and os.path.isdir(os.path.join(D, c))),
+    key=lambda c: int(c[4:]),
+)
+if not cases:
+    print(f"no case directories found in {D}", file=sys.stderr)
+    sys.exit(1)
+
 worst, failures = 0.0, 0
-for case in sorted((c for c in os.listdir(D) if c.startswith("case")), key=lambda c: int(c[4:])):
+for case in cases:
     C = f"{D}/{case}"
     keep = rd(f"{C}/keep.bin").astype(int)
     ours_txt = dict(l.rstrip("\n").split(" ", 1) if " " in l else (l.strip(), "") for l in open(f"{C}/ours.txt"))

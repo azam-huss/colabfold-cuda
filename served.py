@@ -56,7 +56,7 @@ def split(flags, port):
     flags and --model."""
     name = lambda f: f[2:].split("=", 1)[0] if f.startswith("--") else ""
     inputs = [f for f in flags if name(f) in INPUT_FLAGS | FEATURISER_TOO[port]]
-    if port != "af2" and os.path.exists(CCD):      # (af2's reads no dictionary)
+    if port != "af2" and os.path.exists(CCD) and not any(name(f) == "ccd" for f in inputs):      # (af2's reads no dictionary)
         inputs.append(f"--ccd={CCD}")
     fold = [f for f in flags if name(f) not in INPUT_FLAGS and name(f) != "model"]
     return inputs, fold

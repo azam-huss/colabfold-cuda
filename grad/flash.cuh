@@ -1381,6 +1381,312 @@ __global__ void __launch_bounds__(THREADS, 3) bwdBf(Sdpa a, BiasTile bt, HSrc qs
     }
   }
 }
+
+#ifndef LF_GRAD_BWD_DIET
+#define LF_GRAD_BWD_DIET 0
+#endif
+#if LF_GRAD_BWD_DIET
+inline int gradBwdDietMode() {
+  return LF_GRAD_BWD_DIET;
+}
+__device__ __forceinline__ void cpWait0Diet() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
+#else
+  __trap();
+#endif
+}
+__device__ __forceinline__ int tSwzDiet(int r, int c) { return r * 64 + (((c >> 3) ^ (r & 7)) << 3) + (c & 7); }
+
+template <int D, bool ALIAS_SB>
+inline constexpr size_t bwdBf1SSmem() {
+  constexpr int QT = 64, DP = padD<D>();
+  return 2 * (BC * DP + 2 * QT * DP + QT * BC + (ALIAS_SB ? 0 : BC * QT)) + 4 * (4 * QT);
+}
+
+// 1-stage QT=64 XOR-swizzled bias-tile backward (LF_GRAD_BWD_DIET=1: separate Sb, 0 B spill, 3 CTAs/SM D=32 / 2 CTAs/SM D=48;
+// LF_GRAD_BWD_DIET=2: Sb aliases T with bwAll hoisted, 3 CTAs/SM D=48). Bitwise identical under setDeterministic(true).
+template <int D, class DKV, bool ALIAS_SB, bool UNROLL_HQ, bool GEN, bool HAS_DQO = false>
+__global__ void __launch_bounds__(THREADS, 3)
+bwdBf1SK(Sdpa a, BiasTile bt, HSrc qs_, HSrc ks_, HSrc vs_, HSrc os_,
+         const float* __restrict__ lse, const float* __restrict__ Di,
+         float* __restrict__ dq, int lddq, DKV* __restrict__ dk, int lddk,
+         DKV* __restrict__ dv, int lddv, bool accK, bool accV,
+         unsigned long long* fx0, unsigned long long* fx1,
+         uint16_t* __restrict__ dqo, int ldqo, unsigned* __restrict__ cnt) {
+  constexpr int QT = 64, DP = padD<D>(), LK = DP, LBL = BC;
+  const int* const seqQ = GEN ? a.seqQ : nullptr;
+  const int* const seqK = GEN ? a.seqK : nullptr;
+  if constexpr (!GEN) { fx0 = nullptr; fx1 = nullptr; }
+  extern __shared__ __align__(16) float sm[];
+  uint16_t* Kb = reinterpret_cast<uint16_t*>(sm);
+  uint16_t* Qb = Kb + BC * LK;
+  uint16_t* Ob = Qb + QT * LK;
+  uint16_t* Tb = Ob + QT * LK;
+  uint16_t* Sb = ALIAS_SB ? Tb : (Tb + QT * LBL);
+  float* QV = reinterpret_cast<float*>(ALIAS_SB ? (Tb + QT * LBL) : (Sb + BC * QT));
+  const int nkb = (a.K + BC - 1) / BC;
+  const int bx = blockIdx.x;
+  const int kb = bx % nkb, h = (bx / nkb) % a.H, b = bx / (nkb * a.H);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int k0 = kb * BC, kl0 = warp * 16;
+  const size_t bh = (size_t)b * a.H + h;
+  const uint16_t* tp = bt.p ? bt.p + b * bt.sb + h * bt.sh + k0 : nullptr;
+  const float* lseb = lse + bh * a.Q;
+  const float* lgb = lseb + (size_t)a.B * a.H * a.Q;
+  const float* Dib = Di + bh * a.Q;
+  loadH<DP>(Kb, LK, ks_, b, h, k0);
+  float kaR[2]; int ksR[2];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const int k = k0 + kl0 + g + r * 8;
+    kaR[r] = keyAdd(a, b, h, k);
+    ksR[r] = seqK && k < a.K ? seqK[k] : 0;
+  }
+  const float hiC = a.clip ? 1e8f : INFINITY;
+  const float loC[2] = {kaR[0] == -INFINITY || !a.clip ? -INFINITY : -1e8f, kaR[1] == -INFINITY || !a.clip ? -INFINITY : -1e8f};
+  const float ckL[2] = {kaR[0] * LOG2E, kaR[1] * LOG2E}, sl2 = a.scale * LOG2E;
+  auto sOff = [](int k, int q) { return k * QT + (((q >> 3) ^ (k & (QT / 8 - 1))) << 3) + (q & 7); };
+  uint32_t ka[DP / 16][4], va[DP / 16][4];
+#pragma unroll
+  for (int s = 0; s < DP / 16; ++s) {
+    aFragS(ka[s], ks_, b, h, k0 + kl0 + g, s * 16 + 2 * t);
+    aFragS(va[s], vs_, b, h, k0 + kl0 + g, s * 16 + 2 * t);
+  }
+  float dka[D / 8][4], dva[D / 8][4];
+#pragma unroll
+  for (int n = 0; n < D / 8; ++n)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) dka[n][e] = dva[n][e] = 0.f;
+  float* dqb = dq + (size_t)b * a.Q * lddq + h * D;
+  real* g0 = a.bias[0].grad ? a.bias[0].grad + a.bias[0].off(b) + h * a.bias[0].sh + k0 : nullptr;
+  real* g1 = a.bias[1].grad ? a.bias[1].grad + a.bias[1].off(b) + h * a.bias[1].sh + k0 : nullptr;
+  unsigned long long* f0 = fx0 && g0 ? fx0 + (g0 - a.bias[0].grad) : nullptr;
+  unsigned long long* f1 = fx1 && g1 ? fx1 + (g1 - a.bias[1].grad) : nullptr;
+  const int nq = (a.Q + QT - 1) / QT;
+  for (int it = 0; it < nq; ++it) {
+    const int q0 = it * QT;
+    loadH<DP, QT>(Qb, LK, qs_, b, h, q0);
+    loadH<DP, QT>(Ob, LK, os_, b, h, q0);
+    if (tp) {
+      for (int i = threadIdx.x; i < QT * BC / 8; i += THREADS) {
+        const int r = i / (BC / 8), c = (i % (BC / 8)) * 8;
+        cp16(Tb + tSwzDiet(r, c), tp + (size_t)(q0 + r) * bt.ld + c, true);
+      }
+    }
+    if (threadIdx.x < QT) {
+      const int j = threadIdx.x, q = q0 + j; const bool in = q < a.Q;
+      cp4(QV + 4 * j, in ? lseb + q : lseb, in);
+      cp4(QV + 4 * j + 1, in ? lgb + q : lgb, in);
+      cp4(QV + 4 * j + 2, in ? Dib + q : Dib, in);
+      if (seqQ) cp4(QV + 4 * j + 3, in ? seqQ + q : seqQ, in);
+    }
+    cpCommit(); cpWait0Diet(); __syncthreads();
+    uint32_t bwAll[QT / 32][8];
+    if constexpr (ALIAS_SB) {
+#pragma unroll
+      for (int hq = 0; hq < QT / 32; ++hq) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) bwAll[hq][e] = 0u;
+        if (tp) {
+#pragma unroll
+          for (int x = 0; x < 2; ++x) {
+            const int m = x * 4 + (lane >> 3);
+            ldT4(bwAll[hq] + 4 * x, Tb + tSwzDiet((hq * 4 + (m >> 1)) * 8 + (lane & 7), kl0 + (m & 1) * 8));
+          }
+        }
+      }
+      if (tp) __syncthreads();
+    }
+    auto doHq = [&](int hq, const uint32_t* bwIn) {
+      float sa[4][4], dpt[4][4];
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) sa[jj][e] = dpt[jj][e] = 0.f;
+#pragma unroll
+      for (int s = 0; s < DP / 16; ++s)
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+          const int i = ((hq * 4 + jj) * 8 + g) * LK + s * 16 + 2 * t;
+          mma16(sa[jj], ka[s], word(Qb, i), word(Qb, i + 8));
+          mma16(dpt[jj], va[s], word(Ob, i), word(Ob, i + 8));
+        }
+      uint32_t bw[8];
+      if constexpr (ALIAS_SB) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) bw[e] = bwIn[e];
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) bw[e] = 0u;
+        if (tp) {
+#pragma unroll
+          for (int x = 0; x < 2; ++x) {
+            const int m = x * 4 + (lane >> 3);
+            ldT4(bw + 4 * x, Tb + tSwzDiet((hq * 4 + (m >> 1)) * 8 + (lane & 7), kl0 + (m & 1) * 8));
+          }
+        }
+      }
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) {
+        const int qe = (hq * 4 + jj) * 8 + 2 * t;
+        float Lq[2], Lgq[2], Dq[2]; int sq[2];
+#pragma unroll
+        for (int par = 0; par < 2; ++par) {
+          const float4 v = *reinterpret_cast<const float4*>(QV + 4 * (qe + par));
+          Lq[par] = q0 + qe + par < a.Q && v.x != -INFINITY ? v.x : INFINITY;
+          Lgq[par] = LOG2E * v.y; Dq[par] = v.z; sq[par] = __float_as_int(v.w);
+        }
+        const float cq[2] = {fmaf(Lq[0], LOG2E, Lgq[0]), fmaf(Lq[1], LOG2E, Lgq[1])};
+#pragma unroll
+        for (int hk = 0; hk < 2; ++hk) {
+          const int kl = kl0 + g + hk * 8;
+          const uint32_t bp = bw[jj * 2 + hk];
+          float dsp[2];
+#pragma unroll
+          for (int par = 0; par < 2; ++par) {
+            const int e = hk * 2 + par;
+            const float bias = __uint_as_float(par ? bp & 0xffff0000u : bp << 16);
+            float p;
+            if constexpr (!GEN) {
+              if (Lq[par] > -1e8f) p = ex2(fmaf(sa[jj][e], sl2, fmaf(bias, LOG2E, ckL[hk] - cq[par])));
+              else p = ex2(fmaf(fmaf(sa[jj][e], a.scale, kaR[hk] + bias) - Lq[par], LOG2E, -Lgq[par]));
+            } else {
+              float x = fminf(fmaxf(fmaf(sa[jj][e], a.scale, kaR[hk] + bias), loC[hk]), hiC);
+              if (seqQ && ksR[hk] != sq[par]) x = -INFINITY;
+              p = ex2(fmaf(x - Lq[par], LOG2E, -Lgq[par]));
+            }
+            const float ds = p * (dpt[jj][e] - Dq[par]);
+            sa[jj][e] = p; dpt[jj][e] = ds; dsp[par] = ds;
+          }
+          *reinterpret_cast<uint32_t*>(Sb + sOff(kl, qe)) = bf2(dsp[0], dsp[1]);
+        }
+      }
+      const int qb = q0 + hq * 32 + 2 * t;
+      const bool full = qb - 2 * t + 32 <= a.Q && k0 + BC <= a.K;
+      bool v4 = false;
+#if __CUDA_ARCH__ >= 900
+      if constexpr (sizeof(real) == 4)
+        v4 = full && !f0 && !f1 && (!g0 || (((uintptr_t)g0 & 15) == 0 && a.bias[0].sq % 4 == 0)) &&
+             (!g1 || (((uintptr_t)g1 & 15) == 0 && a.bias[1].sq % 4 == 0));
+#endif
+      auto addJ = [&](int jj, const float* v) {
+        if (v4) {
+          float w[4] = {v[0], v[1], v[2], v[3]};
+#pragma unroll
+          for (int rnd = 0; rnd < 2; ++rnd) {
+            const int bit = rnd, m = 4 << rnd, L = (lane & m) != 0;
+#pragma unroll
+            for (int o = 0; o < 2; ++o) {
+              const int r0 = bit ? o : 2 * o, r1 = r0 | (1 << bit);
+              const float x = __shfl_xor_sync(~0u, L ? w[r0] : w[r1], m);
+              if (L) w[r0] = x; else w[r1] = x;
+            }
+          }
+          const int qo = jj * 8 + (g & 1), ko = kl0 + 4 * (g >> 2) + 8 * ((g >> 1) & 1);
+          if (g0) redV4(g0 + (long long)(qb + qo) * a.bias[0].sq + ko, w[0], w[1], w[2], w[3]);
+          if (g1) redV4(g1 + (long long)(qb + qo) * a.bias[1].sq + ko, w[0], w[1], w[2], w[3]);
+          return;
+        }
+        auto add = [&](auto* gp, long long sq) {
+          const long long base = (long long)qb * sq + kl0 + g;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int qo = jj * 8 + (e & 1), ko = (e >> 1) * 8;
+            const long long o = base + (long long)qo * sq + ko;
+            if (!full && !(qb + qo < a.Q && k0 + kl0 + g + ko < a.K)) continue;
+            if constexpr (sizeof(*gp) == 8) atomicAdd(gp + o, (unsigned long long)__double2ll_rn((double)v[e] * FIXED));
+            else atomicAdd(gp + o, v[e]);
+          }
+        };
+        if (f0) add(f0, a.bias[0].sq); else if (g0) add(g0, a.bias[0].sq);
+        if (f1) add(f1, a.bias[1].sq); else if (g1) add(g1, a.bias[1].sq);
+      };
+      if (g0 || g1) {
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) addJ(jj, dpt[jj]);
+      }
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        uint32_t pa[4], da[4];
+        cToA(pa, sa[2 * u], sa[2 * u + 1]); cToA(da, dpt[2 * u], dpt[2 * u + 1]);
+#pragma unroll
+        for (int n = 0; n < D / 8; ++n) {
+          uint32_t b0, b1;
+          ldT(b0, b1, Ob, hq * 32 + u * 16, n * 8, LK); mma16(dva[n], pa, b0, b1);
+          ldT(b0, b1, Qb, hq * 32 + u * 16, n * 8, LK); mma16(dka[n], da, b0, b1);
+        }
+      }
+    };
+    if constexpr (UNROLL_HQ) {
+#pragma unroll
+      for (int hq = 0; hq < QT / 32; ++hq) doHq(hq, ALIAS_SB ? bwAll[hq] : nullptr);
+    } else {
+#pragma unroll 1
+      for (int hq = 0; hq < QT / 32; ++hq) doHq(hq, ALIAS_SB ? bwAll[hq] : nullptr);
+    }
+    __syncthreads();
+    const int qw = warp * 16;
+    float dqa[D / 8][4];
+#pragma unroll
+    for (int n = 0; n < D / 8; ++n) dqa[n][0] = dqa[n][1] = dqa[n][2] = dqa[n][3] = 0.f;
+#pragma unroll
+    for (int s = 0; s < BC / 16; ++s) {
+      uint32_t A[4];
+      const int m = lane >> 3, k = s * 16 + (m >> 1) * 8 + (lane & 7);
+      ldT4(A, Sb + sOff(k, qw + (m & 1) * 8));
+#pragma unroll
+      for (int n = 0; n < D / 8; ++n) { uint32_t b0, b1; ldT(b0, b1, Kb, s * 16, n * 8, LK); mma16(dqa[n], A, b0, b1); }
+    }
+    const int odd = g & 1;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int qe = q0 + qw + (g & ~1) + r * 8;
+#pragma unroll
+      for (int n = 0; n < D / 8; ++n) {
+        const float c0 = dqa[n][r * 2] * a.scale, c1 = dqa[n][r * 2 + 1] * a.scale;
+        const float x = __shfl_xor_sync(~0u, odd ? c0 : c1, 4);
+        float* p = dqb + (long long)qe * lddq + n * 8 + 2 * t + odd;
+        unsigned long long* f = a.dqFx ? a.dqFx + (p - a.dqBase) : nullptr;
+        if (qe < a.Q) gradAdd(p, f, odd ? x : c0);
+        if (qe + 1 < a.Q) gradAdd(p + lddq, f ? f + lddq : nullptr, odd ? c1 : x);
+      }
+    }
+    __syncthreads();
+  }
+  if constexpr (HAS_DQO) {
+    if (dqo) {
+      __shared__ int last;
+      __threadfence(); __syncthreads();
+      if (threadIdx.x == 0) last = atomicAdd(cnt + bh, 1u) == (unsigned)(nkb - 1);
+      __syncthreads();
+      if (last) {
+        __threadfence();
+        for (int i = threadIdx.x; i < a.Q * (D / 4); i += THREADS) {
+          const int qq = i / (D / 4), c = (i % (D / 4)) * 4;
+          const float4 v = __ldcg(reinterpret_cast<const float4*>(dqb + (long long)qq * lddq + c));
+          *reinterpret_cast<uint2*>(dqo + ((size_t)b * a.Q + qq) * ldqo + h * D + c) = make_uint2(bf2(v.x, v.y), bf2(v.z, v.w));
+        }
+      }
+    }
+  }
+  DKV* dkb = dk + (size_t)b * a.K * lddk + h * D;
+  DKV* dvb = dv + (size_t)b * a.K * lddv + h * D;
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const int kk = k0 + kl0 + g + r * 8; if (kk >= a.K) continue;
+#pragma unroll
+    for (int n = 0; n < D / 8; ++n) {
+      DKV* pk = dkb + (long long)kk * lddk + n * 8 + 2 * t; DKV* pv = dvb + (long long)kk * lddv + n * 8 + 2 * t;
+      float xk0 = dka[n][r * 2] * a.scale, xk1 = dka[n][r * 2 + 1] * a.scale, xv0 = dva[n][r * 2], xv1 = dva[n][r * 2 + 1];
+      if (accK) { xk0 += ldOut(pk); xk1 += ldOut(pk + 1); }
+      if (accV) { xv0 += ldOut(pv); xv1 += ldOut(pv + 1); }
+      st2(pk, xk0, xk1); st2(pv, xv0, xv1);
+    }
+  }
+}
+#endif  // LF_GRAD_BWD_DIET
+
 template <int D, int QT = 64, int CR = 1>
 inline size_t bwdBfSmem() {
   return 2 * (BC * ldBf<D>() + 4 * QT * ldBf<D>() + 2 * QT * LB + BC * QT) + 4 * (2 * 4 * QT) + (CR > 1 ? 4 * THREADS * 16 + 16 : 0);
@@ -1863,6 +2169,86 @@ inline void backwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, 
                                         dqoK, ldqo, cnt, rowShared, fx[0] != nullptr || fx[1] != nullptr)) {
       if (dqo && !inK) narrowDqK<<<blocks((size_t)a.B * a.Q * a.H * D), 256, 0, STREAM>>>(dq, lddq, dqo, ldqo, a.H * D, (size_t)a.B * a.Q);
       return;
+    }
+  }
+#endif
+#if LF_GRAD_BWD_DIET
+  if constexpr (D == 32 || D == 48) {
+    const int dietMode = gradBwdDietMode();
+    if (dietMode > 0 && narrow) {
+      static std::mutex dMu;
+      static std::array<std::atomic<uint8_t>, 64> dState{};
+      int dDev = 0; GK(cudaGetDevice(&dDev));
+      if (dDev >= 0 && dDev < 64) {
+      uint8_t st = dState[dDev].load(std::memory_order_acquire);
+      if (!(st & 0x80u)) {
+        std::lock_guard<std::mutex> hold(dMu);
+        st = dState[dDev].load(std::memory_order_relaxed);
+        if (!(st & 0x80u)) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          GK(cudaStreamIsCapturing(STREAM, &cs));
+          if (cs == cudaStreamCaptureStatusInvalidated) GK(cudaErrorStreamCaptureInvalidated);
+          if (cs != cudaStreamCaptureStatusActive) {
+            int maxOpt = 0;
+            GK(cudaDeviceGetAttribute(&maxOpt, cudaDevAttrMaxSharedMemoryPerBlockOptin, dDev));
+            auto prep4 = [&](auto k0, auto k1, auto k2, auto k3, size_t sm, int minPer) -> bool {
+              if (sm > (size_t)maxOpt) return false;
+              int per = 0;
+              auto setSmem = [&](auto k) -> bool {
+                const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+                if (e != cudaSuccess) { (void)cudaGetLastError(); return false; }
+                return true;
+              };
+              auto setCarve = [&](auto k) -> bool {
+                const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                if (e != cudaSuccess) { (void)cudaGetLastError(); return false; }
+                return true;
+              };
+              if (!setSmem(k0) || !setSmem(k1) || !setSmem(k2) || !setSmem(k3)) return false;
+              const cudaError_t oe = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k1, THREADS, sm);
+              if (oe != cudaSuccess) { (void)cudaGetLastError(); return false; }
+              if (per < minPer) return false;
+              return setCarve(k0) && setCarve(k1) && setCarve(k2) && setCarve(k3);
+            };
+            uint8_t nextSt = 0x80u;
+            if (prep4(bwdBf1SK<D, DKV, false, false, true, false>, bwdBf1SK<D, DKV, false, false, false, false>,
+                      bwdBf1SK<D, DKV, false, false, true, true>,  bwdBf1SK<D, DKV, false, false, false, true>,
+                      bwdBf1SSmem<D, false>(), 2)) nextSt |= 0x01u;
+            if constexpr (D == 48) {
+              if (prep4(bwdBf1SK<D, DKV, true, true, true, false>, bwdBf1SK<D, DKV, true, true, false, false>,
+                        bwdBf1SK<D, DKV, true, true, true, true>,  bwdBf1SK<D, DKV, true, true, false, true>,
+                        bwdBf1SSmem<D, true>(), 3)) nextSt |= 0x02u;
+            }
+            dState[dDev].store(nextSt, std::memory_order_release);
+            st = nextSt;
+          }
+        }
+      }
+      if constexpr (D == 48) {
+        if (dietMode >= 2 && (st & 0x02u)) {
+          auto launchAl = [&](auto hasDqoTag) {
+            constexpr bool HQ = decltype(hasDqoTag)::value;
+            (gen ? bwdBf1SK<D, DKV, true, true, true, HQ> : bwdBf1SK<D, DKV, true, true, false, HQ>)<<<(unsigned)grid, THREADS, bwdBf1SSmem<D, true>(), STREAM>>>(
+                a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, fx[0], fx[1], dqoK, ldqo, cnt);
+          };
+          if (dqoK) launchAl(std::true_type{}); else launchAl(std::false_type{});
+          if (dqo && !inK) narrowDqK<<<blocks((size_t)a.B * a.Q * a.H * D), 256, 0, STREAM>>>(dq, lddq, dqo, ldqo, a.H * D, (size_t)a.B * a.Q);
+          for (int j = 0; j < 2; ++j) if (fx[j]) fromFixedK<<<blocks(ext[j]), 256, 0, STREAM>>>(a.bias[j].grad, fx[j], ext[j]);
+          return;
+        }
+      }
+      if (st & 0x01u) {
+        auto launchSep = [&](auto hasDqoTag) {
+          constexpr bool HQ = decltype(hasDqoTag)::value;
+          (gen ? bwdBf1SK<D, DKV, false, false, true, HQ> : bwdBf1SK<D, DKV, false, false, false, HQ>)<<<(unsigned)grid, THREADS, bwdBf1SSmem<D, false>(), STREAM>>>(
+              a, bt, qs_, ks_, vs_, os_, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, fx[0], fx[1], dqoK, ldqo, cnt);
+        };
+        if (dqoK) launchSep(std::true_type{}); else launchSep(std::false_type{});
+        if (dqo && !inK) narrowDqK<<<blocks((size_t)a.B * a.Q * a.H * D), 256, 0, STREAM>>>(dq, lddq, dqo, ldqo, a.H * D, (size_t)a.B * a.Q);
+        for (int j = 0; j < 2; ++j) if (fx[j]) fromFixedK<<<blocks(ext[j]), 256, 0, STREAM>>>(a.bias[j].grad, fx[j], ext[j]);
+        return;
+      }
+      }
     }
   }
 #endif

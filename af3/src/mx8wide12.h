@@ -12,6 +12,9 @@
 #ifndef LF_MXFP8_WIDE_SM12
 #define LF_MXFP8_WIDE_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif
+#ifndef LF_MXFP8_WIDE_2P16W_SM12
+#define LF_MXFP8_WIDE_2P16W_SM12 0  // 1: 0-ULP 16w/SM (8w x 2 CTA) DownRes + dead-warp skip + uint4 RMW & coalesced uint4 lnQuant on 2P_L2
+#endif
 #ifndef LF_MXFP8_WIDE256_SM12
 #define LF_MXFP8_WIDE256_SM12 1   // (1-pass zero-scratch C=256 wide tiles on sm_120a/121a. FoldBench, Protenix-2 --fp8, PRO 6000, six seeds, VBIO: DockQ +0.0039 [-0.0096, +0.0161], ligands +3.2 points [0.0, +7.0])
 #endif
@@ -33,8 +36,11 @@
 #ifndef LF_GOUT_MX8WIDE_HEADS_SM12
 #define LF_GOUT_MX8WIDE_HEADS_SM12 1 // 1: also fuse NH=16 lnNormHeadsK<256,4> epilogue off L2-hot pair (0-ULP)
 #endif
+#ifndef LF_MXFP8_WIDE_BM96_384_SM12
+#define LF_MXFP8_WIDE_BM96_384_SM12 0 // 1: extend 0-ULP BM=96 NW=12 1P + GoutWide fusion to C=384 (OpenDDE trunk & refiner; default OFF pending Linux ABBA)
+#endif
 #if LF_MXFP8_WIDE_SM12
-#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12
 #include <cuda.h>
 #endif
 #include <cstdint>
@@ -60,10 +66,15 @@ inline constexpr size_t SMEM_1P_320 = 44144;  // BM=48, 3x2=6w (192 th), NST=3 -
 inline constexpr size_t SMEM_BM96_320       = 63200; // BM=96, 6x2=12w, NST=3 (1 CTA/SM, 0 B spills)
 #endif
 #endif
-#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
+#if LF_MXFP8_WIDE_BM96_384_SM12 && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
+inline constexpr size_t SMEM_BM96_384          = 81824;  // BM=96, 6x2=12w, NST=3, 2-tile bank-free sAcc stash (1 CTA/SM, 0 B spills)
+inline constexpr size_t SMEM_BM96_384_GOUT     = 94112;  // FUSE_GOUT=true: 4-tile sAcc stash (-8 regs headroom for CUDA 12.9/13.5 0 B spills)
+inline constexpr size_t MIN_ROWS_BM96_384_WIDE = 144000; // n >= 380 for C=384 I > 768 (avoids flat L=300 vs 2P; wins 9-10/10 at L>=400)
+#endif
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
 inline constexpr size_t MIN_ROWS_BM96       = 90000; // n >= 300: ~5 waves on 188 SMs, clears L=269 short-L crossover
 #endif
-#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12
 inline constexpr size_t MIN_ROWS_GOUT_WIDE  = 90000; // n >= 300: ~5 waves on 188 SMs, safely above L2 crossover
 #endif
 inline constexpr size_t SMEM_1P_384 = 54704;
@@ -135,25 +146,30 @@ bool launch2P(const float* x, float* dst, const float* lnScale, const float* lnO
               uint8_t* X8, uint16_t* sfX, uint8_t* G8, uint16_t* sfG,
               size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream);
 
-#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
 // Per-device SMEM + SASS readiness bitmask for BM=96 NW=12 kernels on sm_120 (call outside CUDA Graph capture):
 //   bit 0: C=256 standalone 1P, bit 1: C=256 fused Gout (+ heads if LF_GOUT_MX8WIDE_HEADS_SM12),
-//   bit 2: C=320 standalone 1P, bit 3: C=320 fused Gout.
+//   bit 2: C=320 standalone 1P, bit 3: C=320 fused Gout,
+//   bit 4: C=384 standalone 1P, bit 5: C=384 fused Gout (when LF_MXFP8_WIDE_BM96_384_SM12=1).
 inline constexpr int BM96_1P_256_BIT   = 1 << 0;
 inline constexpr int BM96_GOUT_256_BIT = 1 << 1;
 inline constexpr int BM96_1P_320_BIT   = 1 << 2;
 inline constexpr int BM96_GOUT_320_BIT = 1 << 3;
+#if LF_MXFP8_WIDE_BM96_384_SM12
+inline constexpr int BM96_1P_384_BIT   = 1 << 4;
+inline constexpr int BM96_GOUT_384_BIT = 1 << 5;
+#endif
 int readyBM96Mask();
 #endif
-#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_MXFP8_WIDE_BM96_SM12
-// 0-ULP 1-CTA/SM BM=96 NW=12 standalone 1P pairTransition for C in {256, 320} (supports dst == x and dst != x).
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_MXFP8_WIDE_BM96_SM12
+// 0-ULP 1-CTA/SM BM=96 NW=12 standalone 1P pairTransition for C in {256, 320} (+ C=384 under BM96_384; supports dst == x and dst != x).
 bool launch1PBM96(const float* x, float* dst, const float* lnScale, const float* lnOffset,
                   const uint8_t* w1_8, const uint4* sf1, const uint8_t* w2_8, const uint32_t* sf2,
                   size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream);
 #endif
-#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12
 // 0-ULP L2-resident BM=96 NW=12 fused contiguous GridCol Out (mx8go12) + 1P pairTransition (mx8w12)
-// for C in {256, 320} (+ optional NH=16 lnNormHeadsK<256,4> epilogue when C == 256).
+// for C in {256, 320} (+ C=384 under BM96_384; + optional NH=16 lnNormHeadsK<256,4> epilogue when C == 256).
 bool launchGoutWide(int C, const CUtensorMap* tmWout, const uint4* sfWout,
                     const uint8_t* w1_8, const uint4* sf1, const uint8_t* w2_8, const uint32_t* sf2,
                     const void* g16, void* pair, const float* lnScale, const float* lnOffset,

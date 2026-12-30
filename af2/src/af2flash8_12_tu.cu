@@ -1,5 +1,5 @@
 // af2flash8_12_tu.cu - Separate TU for Blackwell (sm_120 / sm_121) 2-CTA/SM RR=4 FP32-accum FP8 pair attention (cf-af2).
-//   - Native on sm_120/sm_120a/sm_121/sm_121a; empty stub on sm_75..sm_100a.
+//   - Native on sm_120/sm_120a/sm_121/sm_121a; sm_89 with LF_AF2_GRID12_SM89=1 and CUDA >= 12.8.
 //   - Zero pointer aliasing hints (__restrict__), zero libcuda linkage, <= 128 regs, 0 B stack/spills on CUDA 12.8..13.2 (-O1 & -O2 --use_fast_math).
 //   - WARPS=2, MT=2, RR=4 (BQ=64, BK=64, D=32, 256 threads/CTA, 49,152 B SMEM -> 2 CTAs/SM = 16 warps/SM).
 //   - 0-ULP bit-exact to stock flash8<2, 64, 2, 3, SPEC=true, NOGATE=true> (Q8=true, vtDone=true).
@@ -10,7 +10,7 @@
 
 namespace af2flash8 {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (AF2GRID12_ADA && __CUDA_ARCH__ == 890))
 #define AF2FLASH8_12_DEV 1
 static __global__ void __launch_bounds__(32) af2Flash8_12ProbeK() {}
 #else
@@ -48,7 +48,7 @@ __device__ __forceinline__ void ldsm4u(uint32_t* r, uint32_t off) {
 }
 __device__ __forceinline__ uint32_t lds32u(uint32_t off) {
   uint32_t v;
-  asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(off));
+  asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(v) : "r"(off) : "memory");
   return v;
 }
 __device__ __forceinline__ void mma8h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -334,8 +334,9 @@ af2Flash8_12K(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
 #endif
 }
 
-bool ready() {
+bool ready(int cc) {
   RelaxedCaptureGuard guard;
+  if (!guard.active) return false;
   int dev = 0, major = 0, minor = 0, maxSmem = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -344,12 +345,17 @@ bool ready() {
     cudaGetLastError();
     return false;
   }
-  if (major != 12 || (minor != 0 && minor != 1) || (size_t)maxSmem < SMEM) return false;
+  if (major * 10 + minor != cc || maxSmem < (int)SMEM) return false;
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, af2Flash8_12ProbeK) != cudaSuccess || attr.maxThreadsPerBlock != 32) {
-    cudaGetLastError();
-    return false;
-  }
+  if (!af2grid12::checked(cudaFuncGetAttributes(&attr, af2Flash8_12ProbeK)) || attr.maxThreadsPerBlock != 32) return false;
+#if AF2GRID12_ADA
+  if (cc == 89)
+    return attr.binaryVersion == 89 && attr.ptxVersion >= 89 &&
+           af2grid12::configure89(af2Flash8_12K<false>, SMEM, maxSmem, true) &&
+           af2grid12::configure89(af2Flash8_12K<true>, SMEM, maxSmem, true);
+#endif
+  // An sm_89 PTX image can also be loaded on Blackwell.
+  if ((cc != 120 && cc != 121) || (attr.ptxVersion != 120 && attr.ptxVersion != 121)) return false;
   if (cudaFuncSetAttribute(af2Flash8_12K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess ||
       cudaFuncSetAttribute(af2Flash8_12K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
     cudaGetLastError();

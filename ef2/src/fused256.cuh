@@ -77,11 +77,19 @@ void triangleOut(const TP* prod, const float* sc, const float* of, const half* W
   }
   triangleOutRun<256, WARPS, TP, T2, NC>(prod, sc, of, Wout, t2, pair, L, Lp, nullptr, rm);
 }
+#ifdef LF_EF2_TEST_COUNTERS
+inline LF_TLS size_t gTriInMt2Count = 0;
+inline LF_TLS size_t gTriIn16wCount = 0;
+inline LF_TLS size_t gTriInSkCount = 0;
+inline LF_TLS size_t gTriInI8Count = 0;
+#endif
 template <int WARPS, class TA, int XROUNDS = 1, int MT = 1, class T2 = half>
 void triIn256Form(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, T2* t2, int n, int np, size_t cs,
                   RectMap rm = {}) {
   constexpr int C = 256, R = 16 * WARPS * MT;
-  size_t pp = rm.J ? rm.size : (size_t)np * np, smem = XROUNDS == 1 ? std::max((size_t)R * (C + 8) * 2, triIn256Smem<TA>(C, WARPS * MT)) : triIn256Smem<TA>(C, WARPS, XROUNDS);
+  size_t pp = rm.J ? rm.size : (size_t)np * np;
+  size_t smem = XROUNDS == 1 ? std::max((size_t)R * (C + 8) * 2, triIn256Smem<TA>(C, WARPS * MT))
+                             : triIn256Smem<TA>(C, WARPS, XROUNDS, MT);
   std::string pg = concatColumns("f/" + Tn + "projectionGate~", C, {{"f/" + Tn + "projection", 2 * C, false},
                                                                    {"f/" + Tn + "gate", 2 * C, false}});
   static std::map<std::string, half*> wtCache;
@@ -104,13 +112,20 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<T2, half>) {
     static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
     const size_t s8 = triInSSmem<256, 8, 2, TA>(), s4 = triInSSmem<256, 4, 2, TA>();
-    if (smallSetsCard() && !rm.J && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && a && b && t2) {
+    const float* scSk = PAIR16 ? F(Tn + "leftNormInputScale") : nullptr;
+    const float* ofSk = PAIR16 ? F(Tn + "leftNormInputOffset") : nullptr;
+    const bool vec16Aligned = !PAIR16 || (scSk && ofSk && (((uintptr_t)pair | (uintptr_t)scSk | (uintptr_t)ofSk) & 15u) == 0);
+    if (smallSetsCard() && vec16Aligned && !rm.J && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && a && b && t2) {
       if ((pp + 63) / 64 <= (size_t)sms && fitsSmem(s4)) {
         WITH_PAIR_T(
           static bool attr4 = false;
           if (!attr4) { smemAttr((triInSK<256, 4, 2, TA, PT>), (int)s4); attr4 = true; }
           triInSK<256, 4, 2, TA, PT><<<(unsigned)((pp + 63) / 64), 256, s4, STREAM>>>(
             pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr));
+#ifdef LF_EF2_TEST_COUNTERS
+        CK(cudaGetLastError());
+        ++gTriInSkCount;
+#endif
         return;
       }
       if ((pp + 127) / 128 <= (size_t)sms && fitsSmem(s8)) {
@@ -119,19 +134,21 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
           if (!attr8) { smemAttr((triInSK<256, 8, 2, TA, PT>), (int)s8); attr8 = true; }
           triInSK<256, 8, 2, TA, PT><<<(unsigned)((pp + 127) / 128), 512, s8, STREAM>>>(
             pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr));
+#ifdef LF_EF2_TEST_COUNTERS
+        CK(cudaGetLastError());
+        ++gTriInSkCount;
+#endif
         return;
       }
     }
-  }
-  // --fp8 on an Ampere card (int8Fast) whose SM holds four of its blocks (an A100): the plain form on the INT8 tensor cores
-  // (trii8.cuh) - the kernel 0.90 -> 0.65 ms at 512 residues, 3.50 -> 2.49 at 1,024; a, b and t2 within 8e-3 of the f16 form's
-  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<T2, half>) {
+    // --fp8 on an Ampere card (int8Fast) whose SM holds four of its blocks (an A100): the plain form on the INT8 tensor cores
+    // (trii8.cuh) - the kernel 0.90 -> 0.65 ms at 512 residues, 3.50 -> 2.49 at 1,024; a, b and t2 within 8e-3 of the f16 form's
     static const bool four = [] {
       int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       return (size_t)perSm >= 4 * (tri8::smem() + 1024);
     }();
-    if (int8Fast() && four && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && (!rm.J || !rm.stride || rm.stride == rm.size) && (a || b)) {
+    if (int8Fast() && four && vec16Aligned && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && (!rm.J || !rm.stride || rm.stride == rm.size) && (a || b)) {
       static std::map<std::string, const unsigned char*> wqCache;
       static const bool wqHook = (FORGET_HOOKS.push_back([] { wqCache.clear(); }), true);
       (void)wqHook;
@@ -155,39 +172,69 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
         wq1 = it1->second;
       }
       WITH_PAIR_T(tri8::run<PT, TA>(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wq, a, b, t2, n, np, cs, rm, wq1));
+#ifdef LF_EF2_TEST_COUNTERS
+      CK(cudaGetLastError());
+      ++gTriInI8Count;
+#endif
       return;
     }
   }
   WITH_PAIR_T(                    // (the pair f32, or bf16 under PAIR16: see trunk.cuh's EF2_P16)
-    static bool attr = false;
+    static LF_TLS int attrDev = -1;
     constexpr int MB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
-                     : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1;      // (the kernel's own default)
-    if (!attr) { smemAttr((triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2>), (int)smem); attr = true; }
+                     : ((C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ||
+                        (C == 256 && WARPS == 4 && XROUNDS == 2 && MT == 2)) ? 2 : 1;      // (the kernel's own default)
+    int curDev = 0; CK(cudaGetDevice(&curDev));
+    if (attrDev != curDev) { smemAttr((triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2>), (int)smem); attrDev = curDev; }
     triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, rm));
+#ifdef LF_EF2_TEST_COUNTERS
+  CK(cudaGetLastError());
+  if constexpr (WARPS == 4 && XROUNDS == 2 && MT == 2) { ++gTriInMt2Count; }
+  else if constexpr (WARPS == 16 && XROUNDS == 8 && MT == 1) { ++gTriIn16wCount; }
+#endif
 }
 // the 8-warp form where it fits, else the T4's - and where an SM holds two blocks of it, 4 warps of two 16-row tiles
 // each (the same 128 rows, shared memory and grid): each weight fragment then feeds two warps' worth of MMAs, the
 // kernel being shared-memory bound (Nsight Compute at 988 tokens: the shared wavefronts 68% -> 40% of peak).
 // triIn256K 742 -> 714 ms of a 988-token fold, 185.7 -> 178.0 at 494, 61.3 -> 59.8 at 261, flat at 195;
 // byte-identical (each output's k order unchanged). 8 warps of two tiles - one block an SM - lost (786): nothing
-// then overlaps a block's LN prologue. A part holding one block (an L4, an RTX card: ~100 KB an SM) would lose
-// half its warps, unmeasured, so it keeps the one-tile form.
+// then overlaps a block's LN prologue. A 100 KB SMEM card (sm_86/sm_89/sm_120/sm_121) holds two blocks of the
+// 2-round MT=2 form (4 warps x 2 row tiles, 50,176 B, 218 regs, 0 spills), whereas the T4 16-warp 8-round form
+// (49,664 B, 122 regs) holds only one block/SM; opt-out with --define=LF_EF2_TRIIN_MT2=0.
+#ifndef LF_EF2_TRIIN_MT2
+#define LF_EF2_TRIIN_MT2 1
+#endif
 template <class T> struct NoDeduce { using type = T; };     // (t2 typed by the caller, never deduced: a null t2 is f16)
 template <class TA, class T2 = half>
 void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, typename NoDeduce<T2>::type* t2, int n, int np, size_t cs,
               RectMap rm = {}) {
-  static const bool twoTiles = [] {
-    int dev, perSm = 0; CK(cudaGetDevice(&dev));
+  static LF_TLS int cachedDev = -1;
+  static LF_TLS int perSm = 0;
+  int dev = 0; CK(cudaGetDevice(&dev));
+  if (dev != cachedDev) {
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-    return (size_t)perSm >= 2 * (TRI_IN256_SMEM + 1024);          // (1 KB a block the driver reserves)
-  }();
-  // ...and where an SM holds ONE 8-warp block (~100 KB: an RTX PRO 6000, an L4), the T4's 16-warp form, its rows normed
-  // in rounds, which fits two: measured on Colab's RTX PRO 6000 - 457 -> 428 ms of ESMFold2's 988-token fold, 4490 ->
-  // 3882 at 2,964 tokens (the 8-warp form at one block an SM, Nsight Compute: the tensor pipe at 60%); byte-identical
-  // (the 8-warp form's arm removed in 40aeaf6)
-  if (fused256Big() && twoTiles) triIn256Form<4, TA, 1, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
-  else triIn256Form<16, TA, 8, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+    cachedDev = dev;
+  }
+  const float* sc = PAIR16 ? F(Tn + "leftNormInputScale") : nullptr;
+  const float* of = PAIR16 ? F(Tn + "leftNormInputOffset") : nullptr;
+  // LN_VEC16 performs 16-byte loads on pair/scale/offset when PAIR16 is active; keep scalar 16w8r fallback if misaligned.
+  const bool ln16Aligned = !PAIR16 || (sc && of && (((uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of) & 15u) == 0);
+  const bool twoTiles = (size_t)perSm >= 2 * (TRI_IN256_SMEM + 1024);          // (1 KB a block the driver reserves)
+  if (fused256Big() && twoTiles && ln16Aligned) {
+    triIn256Form<4, TA, 1, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+    return;
+  }
+#if LF_EF2_TRIIN_MT2
+  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<T2, half>) {
+    constexpr size_t smem2r = triIn256Smem<TA>(256, 4, 2, 2);
+    if (fused256Big() && bf16Kernels() && fitsSmem(smem2r) && (size_t)perSm >= 2 * (smem2r + 1024) && ln16Aligned) {
+      triIn256Form<4, TA, 2, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+      return;
+    }
+  }
+#endif
+  triIn256Form<16, TA, 8, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
 }
 
 inline int fused256MinTokens() {

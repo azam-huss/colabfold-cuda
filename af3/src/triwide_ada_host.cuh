@@ -119,7 +119,7 @@ inline void prepareModel() {
     targets.push_back({pre, C});
   }
 
-  const bool smemInOk = fitsSmem(TRIIN_SMEM);
+  const bool smemInOk = !LF_TRIWA_OUT_ONLY_SM89 && fitsSmem(TRIIN_SMEM);
   // Upfront memory preflight: total packed E4M3 + scale bytes PLUS any cold FP16 weight bytes (!WH && !WH_AT)
   // before calling Wh() or allocHeldSlab(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
   size_t needBytes = 0;
@@ -210,38 +210,49 @@ inline void prepareModel() {
   s.prepared = true;
 }
 
+// Everything runIn() tests that does not need the call's pointers or its shape: the card, the
+// flags, the head, the width, and whether this prefix's weights are packed and ready. The scratch
+// lever asks this before it counts tri.adax / tri.adari, so a call the launch will decline is not
+// charged for buffers it will never take. Pure: allocates nothing, packs nothing, launches nothing.
+inline bool readyIn(const std::string& pre, int C, int K) {
+  if constexpr (LF_TRIWA_OUT_ONLY_SM89) return false;
+  if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return false;
+  if (IN_CONF_HEAD || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
+  if (!isWideC(C)) return false;
+  if (K <= 0 || K > C) return false;
+  if (!fitsSmem(TRIIN_SMEM)) return false;
+  if (lenW(pre + ".projection") != (size_t)2 * C * C ||
+      lenW(pre + ".gate") != (size_t)2 * C * C ||
+      lenW(pre + ".gatingLinear") != (size_t)C * C)
+    return false;
+  const State& s = state();
+  if (!s.prepared || s.readySt != 1 || !s.ovf) return false;
+  auto it = s.inCache.find(pre + ".triwa");
+  return it != s.inCache.end() && it->second.C == C;
+}
+
 inline bool runIn(const std::string& pre, const float* pair, const float* mask,
                   const float* lnScale, const float* lnOffset,
                   const half* Wp, const half* Wgate, const half* Wgl,
                   __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
                   int n, int np, size_t cs, int C, int K, bool tr) {
   // Pure deterministic load/job constants: NEVER consults capturingNow() or roomFor(), NEVER lazily packs weights.
-  if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return false;
-  if (IN_CONF_HEAD || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
-  if (!isWideC(C)) return false;
+  if (!readyIn(pre, C, K)) return false;
   if (!pair || !lnScale || !lnOffset || !Wp || !Wgate || !Wgl || !a8 || !b8 || !t2) return false;
   if (n <= 0 || np <= 0 || np > 65535 || (np & 15) != 0 || cs != (size_t)np * (size_t)np) return false;
-  if (K <= 0 || K > C) return false;
-  if (!fitsSmem(TRIIN_SMEM)) return false;
   if (((uintptr_t)pair & (PAIR16 ? 7 : 15)) != 0 || (((uintptr_t)a8 | (uintptr_t)b8 | (uintptr_t)t2) & 15) != 0)
-    return false;
-  if (lenW(pre + ".projection") != (size_t)2 * C * C ||
-      lenW(pre + ".gate") != (size_t)2 * C * C ||
-      lenW(pre + ".gatingLinear") != (size_t)C * C)
     return false;
 
   const State& s = state();
-  if (!s.prepared || s.readySt != 1 || !s.ovf) return false;
   auto it = s.inCache.find(pre + ".triwa");
   if (it == s.inCache.end() || it->second.wp != Wp || it->second.wgate != Wgate ||
       it->second.wgl != Wgl || it->second.C != C)
     return false;
   const PackedIn* p = &it->second;
 
-  const int rChunk = std::max(128, (int)((CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
-  const int allocRows = (int)std::min<size_t>((size_t)rChunk, cs);
-  const int allocPad = (allocRows + 127) & ~127;
+  const int rChunk = chunkRows(C);
+  const int allocPad = (int)chunkPadRows(C, cs);
   uint8_t* x8 = scratch<uint8_t>("tri.adax", (size_t)allocPad * (size_t)C);
   float* rowInv = scratch<float>("tri.adari", (size_t)allocPad);
   if ((((uintptr_t)x8) & 15) != 0) return false;
@@ -250,7 +261,7 @@ inline bool runIn(const std::string& pre, const float* pair, const float* mask,
   fl90::PV_HACC_USED = true;
   return launchTriIn(PAIR16, tr, C, pair, mask, lnScale, lnOffset,
                      p->w8, p->colInv, x8, rowInv, rChunk,
-                     a8, b8, reinterpret_cast<__nv_fp8_e4m3*>(t2), n, np, cs, liveAb, s.ovf, STREAM);
+                     a8, b8, reinterpret_cast<T2In*>(t2), n, np, cs, liveAb, s.ovf, STREAM);
 }
 
 template <int C, class T2>

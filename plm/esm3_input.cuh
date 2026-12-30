@@ -169,6 +169,19 @@ inline int embeddings(std::string seq, const std::string& path, const std::strin
   M.loadBundle(bundle,"c");
   validateWeights();
   CB(cublasCreate(&H)); CB(cublasSetStream(H,STREAM));
+  struct CublasGuard {
+    void* ws = nullptr;
+    ~CublasGuard() {
+      releaseScratch();
+      if (H) {
+        if (ws) (void)cublasSetWorkspace(H, nullptr, 0);
+        (void)cublasDestroy(H);
+        H = nullptr;
+      }
+      if (ws) { (void)lfFree(ws); ++MEM_GEN; }
+    }
+  } cublasGuard;
+  CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
   for (int i=0; i<(int)M.segs.size(); ++i) M.upload(i);
   // Keep the discrete structure token assignment in FP32, including on the fast path.
   bool bf16 = fast && bf16Kernels();
@@ -193,10 +206,23 @@ inline int embeddings(std::string seq, const std::string& path, const std::strin
   }
   if (fast && !bf16) fprintf(stderr, "ESM3: BF16 kernels or workspace unavailable, using FP32\n");
   if (xyz) structureTokens(rows);
+  if (bf16) {
+    // Allocate cuBLAS workspace only after compactWeights() and structureTokens() so it neither
+    // steals headroom from roomFor(extra) nor perturbs FP32 structureTokens() or --f32.
+    cudaError_t wsErr = devMalloc(&cublasGuard.ws, (size_t)64 << 20);
+    if (wsErr == cudaSuccess) {
+      CB(cublasSetWorkspace(H, cublasGuard.ws, (size_t)64 << 20));
+    } else if (wsErr == cudaErrorMemoryAllocation) {
+      cudaGetLastError();
+      cublasGuard.ws = nullptr;
+    } else {
+      CK(wsErr);
+    }
+    // Accelerates the !flashHere cublasSgemmStridedBatched fallback (CUDA_R_16BF linear() uses CUBLAS_COMPUTE_32F).
+    CB(cublasSetMathMode(H, CUBLAS_TF32_TENSOR_OP_MATH));
+  }
   const float* x=backbone(rows,bf16);
   writeNpy(out,download(x+C,seq.size()*C),{seq.size(),C});
-  releaseScratch();
-  CB(cublasDestroy(H));
   return 0;
 }
 }  // namespace esm3forward

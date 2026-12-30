@@ -91,14 +91,68 @@ struct ProtenixRecipe : Of3Recipe {
   double lineWeight(const Example& e) const { return e.ion ? 0 : e.weight / e.copies; }
   bool chainCrop(const Example&) const { return false; }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
-    std::vector<int> centre(base.n);
-    for (int t = 0; t < base.n; ++t) centre[t] = L.atomized[t] ? L.start[t] : L.lddtRep[t];
-    const auto tok = pxcrop::tokens(base.n, base.dense, base.asym.data(), centre, L.exists, base.uid.data(), base.xt, base.gm);
+    const int n = base.n;
+    std::vector<int> centre((size_t)n);
+    int* centrePtr = centre.data();
+    const char* atomizedPtr = L.atomized.data();
+    const int* startPtr = L.start.data();
+    const int* lddtRepPtr = L.lddtRep.data();
+    for (int t = 0; t < n; ++t) centrePtr[t] = atomizedPtr[t] ? startPtr[t] : lddtRepPtr[t];
+    const auto tok = pxcrop::tokens(n, base.dense, base.asym.data(), centre, L.exists, base.uid.data(), base.xt, base.gm);
     // (the reference chains: the example's preferred chain or interface, by pxcrop::tokens's numbering; else every one)
     std::vector<int> ref;
-    for (int t = 0; t < base.n; ++t) {
-      const bool want = base.preferred.empty() || std::count(base.preferred.begin(), base.preferred.end(), base.asym[t]);
-      if (want && !std::count(ref.begin(), ref.end(), tok[t].chain)) ref.push_back(tok[t].chain);
+    const size_t nPref = base.preferred.size();
+    pxcrop::detail::FlatIntMap prefSet;
+    if (nPref > 8) {
+      prefSet.init(nPref);
+      for (int id : base.preferred) prefSet.insertSet(id);
+    }
+    const int pref0 = nPref >= 1 ? base.preferred[0] : 0;
+    const int pref1 = nPref >= 2 ? base.preferred[1] : 0;
+    const int* asymPtr = base.asym.data();
+    int lastAsym = 0, lastCh = -1;
+    bool lastAsymValid = false, lastWant = false, hasLastCh = false;
+    uint64_t seenMask = 0;
+    std::vector<uint8_t> seenHi;
+    for (int t = 0; t < n; ++t) {
+      bool want = true;
+      if (nPref != 0) {
+        const int a = asymPtr[t];
+        if (lastAsymValid && a == lastAsym) {
+          want = lastWant;
+        } else {
+          if (nPref == 1) want = a == pref0;
+          else if (nPref == 2) want = a == pref0 || a == pref1;
+          else if (nPref > 8) want = prefSet.find(a) != -1;
+          else want = std::find(base.preferred.begin(), base.preferred.end(), a) != base.preferred.end();
+          lastAsym = a;
+          lastAsymValid = true;
+          lastWant = want;
+        }
+      }
+      if (!want) continue;
+      const int ch = tok[(size_t)t].chain;
+      if (hasLastCh && ch == lastCh) continue;
+      hasLastCh = true;
+      lastCh = ch;
+      if (ch >= 0 && ch < 64) {
+        const uint64_t bit = uint64_t{1} << (unsigned)ch;
+        if (seenMask & bit) continue;
+        seenMask |= bit;
+        ref.push_back(ch);
+      } else if (ch >= 64) {
+        const size_t hi = (size_t)(ch - 64);
+        if (hi >= seenHi.size()) {
+          size_t cap = seenHi.empty() ? 64 : seenHi.size() * 2;
+          while (cap <= hi) cap *= 2;
+          seenHi.resize(cap, 0);
+        }
+        if (seenHi[hi]) continue;
+        seenHi[hi] = 1;
+        ref.push_back(ch);
+      } else if (std::find(ref.begin(), ref.end(), ch) == ref.end()) {
+        ref.push_back(ch);
+      }
     }
     pxcrop::Draws D;
     D.choice = [&](const std::vector<double>& w) {

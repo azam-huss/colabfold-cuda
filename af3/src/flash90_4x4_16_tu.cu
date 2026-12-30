@@ -8,10 +8,34 @@
 #define LF_FL16_SEER_EARLY 0
 #endif
 
+// Independent experiments for the wide gated sparse kernel only. The 16-bit
+// bias is reused across row groups, unlike the row-specific Q/K/V streams.
+#ifndef LF_FL16_SEER_BHINT
+#define LF_FL16_SEER_BHINT 0
+#endif
+#ifndef LF_FL16_SEER_HEAD
+#define LF_FL16_SEER_HEAD 0
+#endif
+
 // WARP #1256. Rotate complete groups of four quads when G fixes a CTA
 // to the same quarter each wave. All producers and consumers use itemAt.
 #ifndef LF_FL16_SEER_ROT4
 #define LF_FL16_SEER_ROT4 0
+#endif
+
+// Wide sparse PAIR8: spread the doubled K/V tail over all CTAs.
+#ifndef LF_FL16_SEER_ROT11
+#define LF_FL16_SEER_ROT11 0
+#endif
+
+// #1410 (sacdallago and s2-m): rotate heads independently of the query schedule.
+#ifndef LF_FL16_SEER_ROT_H
+#define LF_FL16_SEER_ROT_H 0
+#endif
+
+// Dense PAIR8 only. Rotate 11-item groups on grids divisible by 11.
+#ifndef LF_FL16_DENSE_ROT11
+#define LF_FL16_DENSE_ROT11 0
 #endif
 
 namespace fl90 {
@@ -130,6 +154,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 1, period) == 1) ? 1
                     : (gcdInt(G + 3, period) == 1) ? 3 : 5;
 #endif
+  // For each row group this is a permutation of all heads. PAIR8 uses
+  // the same group for its two four-row halves and its eight-row tail.
+  auto rotateHead = [&](int h, int group) {
+    if constexpr (LF_FL16_SEER_ROT_H && SPARSE && GATED && ROW_HEADS) {
+      if (heads > 4) {
+#if LF_FL_FASTDIV
+        h += st.fdH.rem(group, heads);
+#else
+        h += group % heads;
+#endif
+        if (h >= heads) h -= heads;
+      }
+    }
+    return h;
+  };
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
       const int item = (int)blockIdx.x + k * G;
@@ -160,6 +199,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
 #endif
+      h = rotateHead(h, sg);
+      if constexpr ((SPARSE && GATED && LF_FL16_SEER_ROT11 && PAIR8 == 1) ||
+                    (!SPARSE && LF_FL16_DENSE_ROT11)) {
+        // At 22 tiles each group has 10 quads and one eight-row pair. When
+        // the grid is divisible by 11 even a short last wave contains whole
+        // groups. All 11 items agree on k, so this permutes only their order.
+        if (qt1 == 22 && G % 11 == 0)
+          qi = int((unsigned(qi) + unsigned(k)) % 11u);
+      }
       if (qi < perRowP8) {
         isPair = false; isTrip = p8Rem1 && (qi == qFullP8); row0 = (sg << 3); q0 = (qi << 2) * BQ;
       } else if (qi < 2 * perRowP8) {
@@ -277,6 +325,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         qi = rem - rg * qtp; row0 = rg * 4;
       }
 #endif
+      h = rotateHead(h, row0 >> 2);
       if constexpr (SPARSE && LF_FL16_SEER_ROT4) {
         if (qt1 == 16 && (G & 3) == 0)
           qi = (int)(((unsigned)qi - (unsigned)(row0 >> 2)) & 3u);
@@ -291,6 +340,36 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     const uint32_t* buf = p.spBuf;
     const int qt0 = q0 >> 6;
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+#if LF_FL_SP_SEER != 0 && (LF_FL16_SP_SEER != 0 || LF_FL16_SEER_WIDE != 0) && (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT)
+    if constexpr (!GATED && LF_FL16_SP_SEER != 0 && LF_FL_SEER_JOINT) {
+      if (buf && heads == 4 && tiles <= 64 && p.rows == n && (unsigned)row0 < (unsigned)p.rows &&
+          (unsigned)h < 4u && (unsigned)qt0 < (unsigned)tiles && buf[0] == JointGroups::TAG &&
+          buf[2] == (uint32_t)tiles && buf[3] == 4u) {
+        const int idx = JointGroups::index(tiles, qt0, isTrip, (PAIR8 != 0) && isPair);
+        const uint64_t* masks = reinterpret_cast<const uint64_t*>(buf + 16);
+        uint64_t jm = ((unsigned)idx < 64u)
+            ? masks[((((size_t)(row0 >> 2)) * 4u + (size_t)h) << 6) + (size_t)idx]
+            : fullM;
+        jm &= fullM;
+        if (__popcll(jm) < 3) { jm = (jm | 7ull) & fullM; }
+        return jm;
+      }
+    }
+    if constexpr (GATED && LF_FL16_SEER_WIDE != 0 && LF_FL_SEER_WIDE_JOINT) {
+      if (buf && heads <= 16 && tiles <= 64 && (unsigned)row0 < (unsigned)p.rows &&
+          (unsigned)h < (unsigned)heads && (unsigned)qt0 < (unsigned)tiles && buf[0] == JointGroups::TAG &&
+          buf[2] == (uint32_t)tiles && buf[3] == (uint32_t)heads && buf[5] == (uint32_t)p.rows) {
+        const int idx = JointGroups::index(tiles, qt0, isTrip, (PAIR8 != 0) && isPair);
+        const uint64_t* masks = reinterpret_cast<const uint64_t*>(buf + 16);
+        uint64_t jm = ((unsigned)idx < 64u)
+            ? masks[((((size_t)(row0 >> 2)) * (size_t)heads + (size_t)h) << 6) + (size_t)idx]
+            : fullM;
+        jm &= fullM;
+        if (__popcll(jm) < 3) { jm = (jm | 7ull) & fullM; }
+        return jm;
+      }
+    }
+#endif
 #if LF_FL16_SEER_WIDE && LF_FL16_SEER_GROUPS
     if constexpr (GATED) {
       using Groups = Wide16Groups;
@@ -366,7 +445,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     const int pTid = tid & 127;
-    const bool hintB = p.bHint != 0;
+    const bool hintB = p.bHint != 0 || (SPARSE && GATED && LF_FL16_SEER_BHINT);
     uint64_t polB = 0;
     if (hintB) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(polB));
     auto tma3B = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
@@ -1253,7 +1332,13 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const bool p8Rem2 = ((qt1 & 3) == 2) && qt1 >= 10;
   const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && (LAST == 32) && ((qt1 & 3) == 1) && qt1 >= 9 &&
                       (useBs3 || (!useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0)));
-  const bool usePair8Shape = (fl16Pair8 > 0) && !st.on && (p8Rem2 || p8Rem1) && rg4 >= 2 && ((rg4 & 1) == 0);
+  // LF_FL16_SEER_NOPAIR 1: with a mask, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
+  // (the pair takes the union of eight rows' key tiles, and its form is the slow one when tiles are left out)
+#ifndef LF_FL16_SEER_NOPAIR
+#define LF_FL16_SEER_NOPAIR 0
+#endif
+  const bool maskNoPair = (LF_FL16_SEER_NOPAIR != 0) && p.spBuf != nullptr && useBs3 && (qt1 & 3) == 2;
+  const bool usePair8Shape = (fl16Pair8 > 0) && !maskNoPair && !st.on && (p8Rem2 || p8Rem1) && rg4 >= 2 && ((rg4 & 1) == 0);
   const bool usePair8 = usePair8Shape && (useBs3 || (!useApprox && ((LF_FL16_4X4_OPT ? (qt1 >= 10) : (qt1 >= 14)) || p8Rem1)));
   st.headPair = ((LF_FL16_HP != 0) && !st.on && !usePair8 && p.n >= 769) ? 1 : 0;
   const bool use16dQwgP8 = !useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0) && (LF_FL16_4X4_OPT ? true : (LAST == 64 || LAST == 32)) && usePair8;
@@ -1280,25 +1365,27 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         // stay in the matching LAST unit. F16x4 keeps the dense default.
         if constexpr ((!GATED && LF_FL16_SP_SEER != 0) || (GATED && LF_FL16_SEER_WIDE != 0 && !RF3)) {
           if (p.spBuf) {
+            // Change only the sparse item order. Keep all tensor maps and the dense control fixed.
+            constexpr bool rowFirst = decltype(rhTag)::value && !(GATED && LF_FL16_SEER_HEAD);
             if constexpr (!decltype(spTag)::value) {
               if (usePair8) {
                 if constexpr (LAST == 32) {
                   if (p8Rem1) {
-                    auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED, RF3, true>;
+                    auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 2, GATED, RF3, true>;
                     static thread_local bool ready = false;
                     setSmemOnce4(k, ready, SMEM_P8);
                     launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                     return;
                   }
                 }
-                auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED, RF3, true>;
+                auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 1, GATED, RF3, true>;
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM_P8);
                 launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                 return;
               }
             }
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3, true>;
+            auto k = streamRows16_4x4K<LAST, rowFirst, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3, true>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM);
             const bool pairedPeriod = !GATED && LF_FL16_SEER_HP2 && decltype(rhTag)::value && p.heads == 4 && st.headPair;

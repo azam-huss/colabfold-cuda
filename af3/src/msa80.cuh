@@ -263,6 +263,232 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
 #endif
 }
 
+
+#if defined(LF_OPM_HAD64_I8) && LF_OPM_HAD64_I8 && defined(LF_OPM_HAD64_FUSED_OUT) && LF_OPM_HAD64_FUSED_OUT
+// =================================================================================================
+// 1b. opmOutI32_80K: Fused INT32->FP16 rescale + OPM tail (pairs with opmhad64_i8.cuh).
+//     Reads cublasGemmEx INT32 output Pi32 directly with 1-step-ahead register prefetch overlapping
+//     mma16816 and L1-cached sR scales. Eliminates opmRescale4RowsK + half P HBM round-trip
+//     (0-ULP byte-exact vs opmRescale4RowsK + opmOut80K; 128 regs, 0 B stack, 0 B spills on sm_80).
+// =================================================================================================
+template <class PT, int C, bool AFTER>
+__global__ void __launch_bounds__(256, 2)
+opmOutI32_80K(const int32_t* __restrict__ Pi32, const float* __restrict__ SL, const float* __restrict__ SR,
+              const half* __restrict__ Wt, const float* __restrict__ bias,
+              const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
+              int i0, int bi, int n, int Mp, float down, float up, unsigned* __restrict__ ovf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int GROUPS = (C + 127) / 128;
+  const int grp = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % GROUPS);
+  const size_t tileIdx = (gridDim.y > 1) ? (size_t)blockIdx.y : (size_t)(blockIdx.x / GROUPS);
+  const size_t row0 = tileIdx * OPM_BM;
+  const size_t pp = (size_t)bi * n;
+  if (row0 >= pp) return;
+
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* smH = reinterpret_cast<half*>(smem);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wm = warp & 3, wn = warp >> 2;
+  const int g = lane >> 2, tig = lane & 3;
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+
+  const half* Wg = Wt + (size_t)grp * 1024 * 128;
+  const int rA0 = tid >> 2, cA0 = (tid & 3) * 8;
+  const int dA0 = sw32(rA0, cA0);
+  const int kB0 = tid >> 4, nB0 = (tid & 15) * 8;
+  const int dB0 = OPM_BM * OPM_BK + sw128(kB0, nB0);
+
+  const int32_t* srcA[2];
+  const float* sLp[2];
+  const float* sRp[2];
+  bool okA[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const size_t q = row0 + rA0 + 64 * i;
+    okA[i] = (q < pp);
+    if (okA[i]) {
+      const unsigned u = (unsigned)q, qi = u / (unsigned)n, qj = u - qi * (unsigned)n;
+      srcA[i] = Pi32 + (size_t)qi * 32 * (size_t)Mp + (size_t)qj * 32 + cA0;
+      sLp[i] = SL + (size_t)qi * 32;
+      sRp[i] = SR + (size_t)qj * 32 + cA0;
+    } else {
+      srcA[i] = Pi32; sLp[i] = SL; sRp[i] = SR;
+    }
+  }
+  const half* srcB0 = Wg + (size_t)kB0 * 128 + nB0;
+  const size_t kStepA = (size_t)Mp;
+  unsigned bad = 0u;
+
+  auto fetchA = [&](int kc, int4 (&q0)[2], int4 (&q1)[2], float (&sl)[2]) {
+    if (kc < 32) {
+      const size_t aOff = (size_t)kc * kStepA;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        if (okA[i]) {
+          sl[i] = __ldg(sLp[i] + kc) * down;
+          q0[i] = __ldg(reinterpret_cast<const int4*>(srcA[i] + aOff));
+          q1[i] = __ldg(reinterpret_cast<const int4*>(srcA[i] + aOff + 4));
+        } else {
+          sl[i] = 0.f; q0[i] = make_int4(0, 0, 0, 0); q1[i] = make_int4(0, 0, 0, 0);
+        }
+      }
+    }
+  };
+  auto packStoreA = [&](int st, const int4 (&q0)[2], const int4 (&q1)[2], const float (&sl)[2]) {
+    half* dst0 = smH + (size_t)st * OPM_STAGE_HALVES + dA0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      uint4 out{};
+      if (okA[i]) {
+        const float4 sr0 = __ldg(reinterpret_cast<const float4*>(sRp[i]));
+        const float4 sr1 = __ldg(reinterpret_cast<const float4*>(sRp[i] + 4));
+        const float f0 = (float)q0[i].x * (sl[i] * sr0.x), f1 = (float)q0[i].y * (sl[i] * sr0.y);
+        const float f2 = (float)q0[i].z * (sl[i] * sr0.z), f3 = (float)q0[i].w * (sl[i] * sr0.w);
+        const float f4 = (float)q1[i].x * (sl[i] * sr1.x), f5 = (float)q1[i].y * (sl[i] * sr1.y);
+        const float f6 = (float)q1[i].z * (sl[i] * sr1.z), f7 = (float)q1[i].w * (sl[i] * sr1.w);
+        half2 h0 = __floats2half2_rn(f0, f1), h1 = __floats2half2_rn(f2, f3);
+        half2 h2 = __floats2half2_rn(f4, f5), h3 = __floats2half2_rn(f6, f7);
+        out = make_uint4(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1),
+                         *reinterpret_cast<uint32_t*>(&h2), *reinterpret_cast<uint32_t*>(&h3));
+        if (ovf) {
+          // Matches opmhad64_i8.cuh: catches NaN/Inf scales and overflow rounding to half Inf/NaN.
+          bad |= ((out.x & 0x7c007c00u) + 0x04000400u) |
+                 ((out.y & 0x7c007c00u) + 0x04000400u) |
+                 ((out.z & 0x7c007c00u) + 0x04000400u) |
+                 ((out.w & 0x7c007c00u) + 0x04000400u);
+        }
+      }
+      *reinterpret_cast<uint4*>(dst0 + i * 2048) = out;
+    }
+  };
+  auto issueB = [&](int kc, int st) {
+    if (kc < 32) {
+      half* base = smH + (size_t)st * OPM_STAGE_HALVES;
+      const size_t bOff = (size_t)kc * 32 * 128;
+      cpAsync16(base + dB0,        srcB0 + bOff,        true);
+      cpAsync16(base + dB0 + 2048, srcB0 + bOff + 2048, true);
+    }
+    cpCommit();
+  };
+
+  int4 p0[2], p1[2]; float psl[2];
+  fetchA(0, p0, p1, psl); packStoreA(0, p0, p1, psl); issueB(0, 0);
+  fetchA(1, p0, p1, psl); packStoreA(1, p0, p1, psl); issueB(1, 1);
+  fetchA(2, p0, p1, psl);
+
+  float acc[2][8][4];
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+    for (int nj = 0; nj < 8; ++nj) {
+      acc[mi][nj][0] = 0.f; acc[mi][nj][1] = 0.f; acc[mi][nj][2] = 0.f; acc[mi][nj][3] = 0.f;
+    }
+
+  const int ar = wm * 32 + (lane & 15);
+  const int aBase0 = sw32(ar, cl);
+  const int bBase0 = OPM_BM * OPM_BK + sw128(kl, wn * 64 + cl);
+  int st = 0, stNext = 2;
+#pragma unroll 1
+  for (int kc = 0; kc < 32; ++kc) {
+    cpWait<1>();
+    __syncthreads();
+    issueB(kc + 2, stNext);
+    if (kc + 2 < 32) packStoreA(stNext, p0, p1, psl);
+    fetchA(kc + 3, p0, p1, psl);
+    const half* cur = smH + (size_t)st * OPM_STAGE_HALVES;
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      const int aK = aBase0 ^ (kk * 16);
+      const int bK = bBase0 + kk * 2048;
+      uint32_t af[2][4], bf[2][4];
+      ldsm4(af[0], cur + aK);
+      ldsm4(af[1], cur + aK + 512);
+      ldsm4t(bf[0], cur + bK);
+#pragma unroll
+      for (int nj = 0; nj < 4; ++nj) {
+        if (nj + 1 < 4) ldsm4t(bf[(nj + 1) & 1], cur + (bK ^ ((nj + 1) * 16)));
+        const uint32_t b0 = bf[nj & 1][0], b1 = bf[nj & 1][1], b2 = bf[nj & 1][2], b3 = bf[nj & 1][3];
+        mma16816(acc[0][2 * nj],     af[0], b0, b1);
+        mma16816(acc[0][2 * nj + 1], af[0], b2, b3);
+        mma16816(acc[1][2 * nj],     af[1], b0, b1);
+        mma16816(acc[1][2 * nj + 1], af[1], b2, b3);
+      }
+    }
+    st = (st == 2) ? 0 : (st + 1);
+    stNext = (stNext == 2) ? 0 : (stNext + 1);
+  }
+  cpWait<0>();
+  __syncthreads();
+  if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0u) && !(threadIdx.x & 31))
+    atomicExch(ovf, 1u);
+
+  constexpr int LDY = 68;
+  float* Ys = reinterpret_cast<float*>(smem) + (size_t)warp * 16 * LDY;
+  const int c4 = (lane & 15) * 4;
+  const int f = grp * 128 + wn * 64 + c4;
+  const bool colValid = (C % 128 == 0) || (f < C);
+  const float4 b4 = colValid ? __ldg(reinterpret_cast<const float4*>(bias + f)) : make_float4(0.f, 0.f, 0.f, 0.f);
+  const size_t pairBaseIdx = (size_t)i0 * n;
+
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      const int c = t * 8 + 2 * tig;
+      *reinterpret_cast<float2*>(Ys + g * LDY + c)       = make_float2(acc[mi][t][0], acc[mi][t][1]);
+      *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[mi][t][2], acc[mi][t][3]);
+    }
+    __syncwarp();
+    if (colValid) {
+#pragma unroll
+      for (int hb = 0; hb < 2; ++hb) {
+        float4 a4[4], p4[4];
+        float nv[4];
+        size_t at[4];
+        bool ok[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int rl = (hb * 4 + e) * 2 + (lane >> 4);
+          const size_t q = row0 + wm * 32 + mi * 16 + rl;
+          ok[e] = (q < pp);
+          if (ok[e]) {
+            const size_t ij = pairBaseIdx + q;
+            at[e] = ij * C + f;
+            a4[e] = *reinterpret_cast<const float4*>(Ys + rl * LDY + c4);
+            nv[e] = __ldg(norm + ij);
+            p4[e] = pairLd4<PT>(pair, at[e]);
+          }
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          if (!ok[e]) continue;
+          float4 v;
+          if constexpr (AFTER) {
+            const float d = fmaxf(nv[e], 1.f);
+            v = make_float4(up * a4[e].x / d + b4.x, up * a4[e].y / d + b4.y,
+                            up * a4[e].z / d + b4.z, up * a4[e].w / d + b4.w);
+          } else {
+            const float d = 1e-3f + nv[e];
+            v = make_float4((b4.x + up * a4[e].x) / d, (b4.y + up * a4[e].y) / d,
+                            (b4.z + up * a4[e].z) / d, (b4.w + up * a4[e].w) / d);
+          }
+          if (keep) *reinterpret_cast<float4*>(keep + at[e]) = v;
+          p4[e].x += v.x; p4[e].y += v.y; p4[e].z += v.z; p4[e].w += v.w;
+          pairSt4<PT>(pair, at[e], p4[e]);
+        }
+      }
+    }
+    if (mi == 0) __syncwarp();
+  }
+#else
+  (void)Pi32; (void)SL; (void)SR; (void)Wt; (void)bias; (void)norm; (void)pair; (void)keep;
+  (void)i0; (void)bi; (void)n; (void)Mp; (void)down; (void)up; (void)ovf;
+  if (threadIdx.x == 0) __trap();
+#endif
+}
+#endif
+
 // =================================================================================================
 // 2. opmInWide: Fused OPM front end for CM in {128, 192}, O = 32 (single or dual LayerNorm)
 //    Zero-padding XOR-swizzled SMEM: CM=128 -> 32 KB (3 blk/SM sm_86, 5 blk/SM sm_80);
@@ -853,6 +1079,53 @@ inline void runOpmOut(bool p16, int C, const half* P, const half* Wout, const fl
     default: break;
   }
 }
+
+
+#if defined(LF_OPM_HAD64_I8) && LF_OPM_HAD64_I8 && defined(LF_OPM_HAD64_FUSED_OUT) && LF_OPM_HAD64_FUSED_OUT
+template <class PT, int C>
+inline void launchOpmOutI32(const int32_t* Pi32, const float* SL, const float* SR,
+                            const half* Wt, const float* bias, const float* norm, float* pair,
+                            float* keep, int i0, int bi, int n, int Mp, float down, float up, bool after, unsigned* ovf) {
+  constexpr int GROUPS = (C + 127) / 128;
+  const size_t pp = (size_t)bi * n;
+  const size_t rowTiles = (pp + OPM_BM - 1) / OPM_BM;
+  if (rowTiles == 0) return;
+  const dim3 grid = rowTiles <= 65535 ? dim3(GROUPS, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * GROUPS), 1);
+  if (after) {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((opmOutI32_80K<PT, C, true>), (int)OPM_OUT_SMEM); attr = true; }
+    opmOutI32_80K<PT, C, true><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(Pi32, SL, SR, Wt, bias, norm, pair, keep, i0, bi, n, Mp, down, up, ovf);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((opmOutI32_80K<PT, C, false>), (int)OPM_OUT_SMEM); attr = true; }
+    opmOutI32_80K<PT, C, false><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(Pi32, SL, SR, Wt, bias, norm, pair, keep, i0, bi, n, Mp, down, up, ovf);
+  }
+  CK(cudaGetLastError());
+}
+
+template <int C>
+inline void runOpmOutI32Width(bool p16, const int32_t* Pi32, const float* SL, const float* SR,
+                              const half* Wt, const float* bias, const float* norm,
+                              float* pair, float* keep, int i0, int bi, int n, int Mp,
+                              float down, float up, bool after, unsigned* ovf) {
+  if (p16) {
+    launchOpmOutI32<P16, C>(Pi32, SL, SR, Wt, bias, norm, pair, keep, i0, bi, n, Mp, down, up, after, ovf);
+  } else {
+    launchOpmOutI32<float, C>(Pi32, SL, SR, Wt, bias, norm, pair, keep, i0, bi, n, Mp, down, up, after, ovf);
+  }
+}
+
+inline void runOpmOutI32(bool p16, int C, const int32_t* Pi32, const float* SL, const float* SR,
+                         const half* Wt, const float* bias, const float* norm,
+                         float* pair, float* keep, int i0, int bi, int n, int Mp,
+                         float down, float up, bool after, unsigned* ovf) {
+  switch (C) {
+    case 128: runOpmOutI32Width<128>(p16, Pi32, SL, SR, Wt, bias, norm, pair, keep, i0, bi, n, Mp, down, up, after, ovf); break;
+    case 256: runOpmOutI32Width<256>(p16, Pi32, SL, SR, Wt, bias, norm, pair, keep, i0, bi, n, Mp, down, up, after, ovf); break;
+    default: break;
+  }
+}
+#endif
 
 inline bool canOpmInWide(int Cm, int O) {
   if (!LF_MSA80 || ccMajor() < 8 || O != OPM_O) return false;

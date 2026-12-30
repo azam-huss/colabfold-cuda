@@ -967,10 +967,20 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   }
 
   // Group slots by asym in a single flat pass without per-atom std::map lookups.
+  // Also fuse crop/resolved counting and flag packing per named atom.
   detail::FlatIntMap asymToRaw;
   asymToRaw.init((size_t)P.n);
   std::vector<int> rawAsym, rawFirstEnt;
   std::vector<std::vector<size_t>> rawAtoms;
+  std::vector<std::vector<uint8_t>> rawInCrop, rawIsRes;
+  std::vector<size_t> rawMc, rawRc;
+  rawAsym.reserve(32);
+  rawFirstEnt.reserve(32);
+  rawAtoms.reserve(32);
+  rawInCrop.reserve(32);
+  rawIsRes.reserve(32);
+  rawMc.reserve(32);
+  rawRc.reserve(32);
   for (int t = 0; t < P.n; ++t) {
     const int a = P.asym[t];
     bool ins = false;
@@ -979,12 +989,30 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
       rawAsym.push_back(a);
       rawFirstEnt.push_back(P.ent[t]);  // (a molecule's entity its first token's)
       rawAtoms.emplace_back();
+      rawInCrop.emplace_back();
+      rawIsRes.emplace_back();
+      rawMc.push_back(0);
+      rawRc.push_back(0);
     }
     const size_t base = (size_t)t * D;
     auto& dst = rawAtoms[rid];
+    auto& icVec = rawInCrop[rid];
+    auto& irVec = rawIsRes[rid];
+    size_t mcAdd = 0, rcAdd = 0;
     for (int k = 0; k < D; ++k) {
-      if (!P.name[base + k].empty()) dst.push_back(base + k);
+      const size_t s = base + k;
+      if (!P.name[s].empty()) {
+        dst.push_back(s);
+        const uint8_t ic = cropAt[s] >= 0 ? 1 : 0;
+        const uint8_t ir = P.gm[s] > 0 ? 1 : 0;
+        icVec.push_back(ic);
+        irVec.push_back(ir);
+        mcAdd += ic;
+        rcAdd += ir;
+      }
     }
+    rawMc[rid] += mcAdd;
+    rawRc[rid] += rcAdd;
   }
 
   // Only chains with >= 1 named atom enter atomsOf / iids, sorted ascending by asym id to match std::map order.
@@ -999,11 +1027,18 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   const int N = (int)nonEmpty.size();
   std::vector<int> iids(N), entOf(N);
   std::vector<std::vector<size_t>> atomsOf(N);
+  std::vector<double> nmod(N, 0.0);
+  std::vector<size_t> nResolved(N, 0);
+  std::vector<std::vector<uint8_t>> isInCrop(N), isRes(N);
   for (int u = 0; u < N; ++u) {
     const int rid = nonEmpty[u].second;
     iids[u] = nonEmpty[u].first;
     entOf[u] = rawFirstEnt[rid];
     atomsOf[u] = std::move(rawAtoms[rid]);
+    isInCrop[u] = std::move(rawInCrop[rid]);
+    isRes[u] = std::move(rawIsRes[rid]);
+    nmod[u] = (double)rawMc[rid];
+    nResolved[u] = rawRc[rid];
   }
 
   // (an entity's instances must have the same atoms, as RF3's atom arrays do: one keyed by its first token's entity and
@@ -1019,29 +1054,6 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
     byEnt[it->second].push_back(u);
   }
   const int nEnt = (int)byEnt.size();
-
-  // Pre-pack per-instance resolved truth and crop flags/counts once so centre calculation is contiguous.
-  std::vector<double> nmod(N, 0.0);
-  std::vector<size_t> nResolved(N, 0);
-  std::vector<std::vector<uint8_t>> isInCrop(N), isRes(N);
-  for (int u = 0; u < N; ++u) {
-    const auto& slots = atomsOf[u];
-    const size_t L = slots.size();
-    isInCrop[u].resize(L);
-    isRes[u].resize(L);
-    size_t mc = 0, rc = 0;
-    for (size_t p = 0; p < L; ++p) {
-      const size_t s = slots[p];
-      const uint8_t ic = cropAt[s] >= 0 ? 1 : 0;
-      const uint8_t ir = P.gm[s] > 0 ? 1 : 0;
-      isInCrop[u][p] = ic;
-      isRes[u][p] = ir;
-      mc += ic;
-      rc += ir;
-    }
-    nmod[u] = (double)mc;
-    nResolved[u] = rc;
-  }
 
   int srcU = 0;
   for (int u = 1; u < N; ++u) if (nmod[u] > nmod[srcU]) srcU = u;
@@ -1109,7 +1121,6 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
 
   // Pre-pack per-instance coordinates & bitmasks once per entity so intra-entity centres reuse O(1) centroids when
   // masks cover each other and otherwise iterate only over the compact in-crop positions in exact ascending p order.
-  const double NaN = std::nan("");
   struct EntCentres {
     int nI = 0;
     std::vector<std::array<double, 3>> natC, predC;
@@ -1130,15 +1141,15 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
     const size_t nWords = (L + 63) >> 6;
     auto& ec = entC[e];
     ec.nI = nI;
-    ec.natC.assign((size_t)nI * nI, {NaN, NaN, NaN});
-    ec.predC.assign((size_t)nI * nI, {NaN, NaN, NaN});
+    ec.natC.resize((size_t)nI * nI);
+    ec.predC.resize((size_t)nI * nI);
     ec.hasC.assign((size_t)nI * nI, 0);
 
     tPack.resize((size_t)nI * L * 3);
     resBits.assign((size_t)nI * nWords, 0);
     cropBits.assign((size_t)nI * nWords, 0);
-    fullNatC.assign(nI, {NaN, NaN, NaN});
-    fullPredC.assign(nI, {NaN, NaN, NaN});
+    fullNatC.resize(nI);
+    fullPredC.resize(nI);
     cropPos.resize(nI);
     xPack.resize(nI);
 
@@ -1281,6 +1292,11 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
     double cost = 0;
     std::fill(asgU.begin(), asgU.end(), -1);
     const Xf& f = xf[t];
+    const double mm0 = f.mm[0], mm1 = f.mm[1], mm2 = f.mm[2];
+    const double mf0 = f.mf[0], mf1 = f.mf[1], mf2 = f.mf[2];
+    const double r00 = f.R[0][0], r01 = f.R[0][1], r02 = f.R[0][2];
+    const double r10 = f.R[1][0], r11 = f.R[1][1], r12 = f.R[1][2];
+    const double r20 = f.R[2][0], r21 = f.R[2][1], r22 = f.R[2][2];
     for (int e : order) {
       const int nRes = entNRes[e];
       if (!nRes) continue;
@@ -1288,30 +1304,35 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
       const int nI = (int)in.size();
       const auto& ec = entC[e];
       w.resize((size_t)nI * nI);
-      rowMinVal.assign(nI, unavailable);
-      rowMinCol.assign(nI, 0);
+      rowMinVal.resize(nI);
+      rowMinCol.resize(nI);
       rowActive.assign(nI, 1);
       colActive.assign(nI, 1);
 
       for (int a = 0; a < nI; ++a) {
         double rBest = unavailable;
         int rCol = 0;
+        const size_t rowBase = (size_t)a * nI;
         for (int b = 0; b < nI; ++b) {
-          const size_t pairIdx = (size_t)a * nI + b;
+          const size_t pairIdx = rowBase + b;
           if (!ec.hasC[pairIdx]) {
             w[pairIdx] = unavailable;
             continue;
           }
           const auto& nc = ec.natC[pairIdx];
           const auto& pc = ec.predC[pairIdx];
-          double m[3];
-          for (int q = 0; q < 3; ++q) {
-            m[q] = f.mf[q];
-            for (int c = 0; c < 3; ++c) m[q] += (nc[c] - f.mm[c]) * f.R[c][q];
-          }
-          double d2 = 0;
-          for (int q = 0; q < 3; ++q) { const double df = pc[q] - m[q]; d2 += df * df; }
-          const double d = std::sqrt(d2);
+          const double d0 = nc[0] - mm0, d1 = nc[1] - mm1, d2 = nc[2] - mm2;
+          // Preserve the individual updates from the original transform and distance loops.
+          double m0 = mf0, m1 = mf1, m2 = mf2;
+          m0 += d0 * r00; m0 += d1 * r10; m0 += d2 * r20;
+          m1 += d0 * r01; m1 += d1 * r11; m1 += d2 * r21;
+          m2 += d0 * r02; m2 += d1 * r12; m2 += d2 * r22;
+          const double e0 = pc[0] - m0, e1 = pc[1] - m1, e2 = pc[2] - m2;
+          double sum = 0;
+          sum += e0 * e0;
+          sum += e1 * e1;
+          sum += e2 * e2;
+          const double d = std::sqrt(sum);
           const double val = std::isfinite(d) ? d : unavailable;
           w[pairIdx] = val;
           if (val < rBest) { rBest = val; rCol = b; }
@@ -1461,9 +1482,10 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
 
   std::vector<std::vector<std::vector<int>>> out;
   detail::FlatStrViewMap slotMap, baseMap;
-  std::vector<size_t> rowSeen, cols, memberUsed, mappedIdx;
+  std::vector<uint32_t> rowSeen, memberUsed;
+  std::vector<size_t> cols, mappedIdx;
   std::vector<int> baseSlot, sortedSlots;
-  std::vector<uint8_t> isMember;
+  uint32_t rowStamp = 0;
 
   size_t e0 = 0;
   while (e0 < entries.size()) {
@@ -1509,35 +1531,41 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
     e0 = e1;
 
     baseSlot.assign(width, -1);
-    isMember.assign(width, 0);
     cols.clear();
     sortedSlots.clear();
+    bool strictlyAsc = true;
     std::vector<std::vector<int>> g(1);
     g[0].reserve(width);
     for (size_t q = 0; q < width; ++q) {
       const int sl = slotMap.find(base[q]);
       if (sl < 0) continue;
       baseSlot[q] = sl;
-      isMember[q] = 1;
       cols.push_back(q);
       g[0].push_back(sl);
+      if (!sortedSlots.empty() && sl <= sortedSlots.back()) strictlyAsc = false;
       sortedSlots.push_back(sl);
     }
     if (cols.empty()) continue;
-    std::sort(sortedSlots.begin(), sortedSlots.end());
-    if (std::adjacent_find(sortedSlots.begin(), sortedSlots.end()) != sortedSlots.end()) continue;
+    if (!strictlyAsc) {
+      std::sort(sortedSlots.begin(), sortedSlots.end());
+      if (std::adjacent_find(sortedSlots.begin(), sortedSlots.end()) != sortedSlots.end()) continue;
+    }
 
     mappedIdx.resize(width);
-    rowSeen.assign(width, 0);
-    memberUsed.assign(width, 0);
+    if (rowSeen.size() < width || rowStamp >= std::numeric_limits<uint32_t>::max() - (uint32_t)it->second.size() - 4u) {
+      rowSeen.assign(std::max(rowSeen.size(), width), 0u);
+      memberUsed.assign(std::max(memberUsed.size(), width), 0u);
+      rowStamp = 0u;
+    }
     for (size_t j = 1; j < it->second.size(); ++j) {
       const auto& naming = it->second[j];
       if (naming.size() != width) continue;
+      const uint32_t curStamp = ++rowStamp;
       bool bijective = true;
       for (size_t q = 0; q < width; ++q) {
         const int tIdx = baseMap.find(naming[q]);
-        if (tIdx < 0 || rowSeen[(size_t)tIdx] == j) { bijective = false; break; }
-        rowSeen[(size_t)tIdx] = j;
+        if (tIdx < 0 || rowSeen[(size_t)tIdx] == curStamp) { bijective = false; break; }
+        rowSeen[(size_t)tIdx] = curStamp;
         mappedIdx[q] = (size_t)tIdx;
       }
       if (!bijective) continue;
@@ -1547,9 +1575,10 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
       bool closed = true;
       for (size_t q : cols) {
         const size_t tIdx = mappedIdx[q];
-        if (!isMember[tIdx] || memberUsed[tIdx] == j) { closed = false; break; }
-        memberUsed[tIdx] = j;
-        row.push_back(baseSlot[tIdx]);
+        const int dstSl = baseSlot[tIdx];
+        if (dstSl < 0 || memberUsed[tIdx] == curStamp) { closed = false; break; }
+        memberUsed[tIdx] = curStamp;
+        row.push_back(dstSl);
       }
       if (closed && row.size() == cols.size()) g.push_back(std::move(row));
     }
@@ -1613,8 +1642,8 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
   size_t R = 0;
   auto rebuildResolvedSoA = [&]() {
     const size_t padR = (totalResolvedAll + 15) & ~size_t(15);
-    resX0.assign(padR, 0.0); resX1.assign(padR, 0.0); resX2.assign(padR, 0.0);
-    resXt0.assign(padR, 0.0); resXt1.assign(padR, 0.0); resXt2.assign(padR, 0.0);
+    resX0.resize(padR); resX1.resize(padR); resX2.resize(padR);
+    resXt0.resize(padR); resXt1.resize(padR); resXt2.resize(padR);
     std::fill(slotToRes.begin(), slotToRes.end(), -1);
     size_t wr = 0;
     for (size_t a = 0; a < A; ++a) {
@@ -1623,6 +1652,15 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
       resX0[wr] = allX0[a]; resX1[wr] = allX1[a]; resX2[wr] = allX2[a];
       resXt0[wr] = allXt0[a]; resXt1[wr] = allXt1[a]; resXt2[wr] = allXt2[a];
       ++wr;
+    }
+    if (wr < padR) {
+      const size_t tail = padR - wr;
+      std::memset(resX0.data() + wr, 0, tail * sizeof(double));
+      std::memset(resX1.data() + wr, 0, tail * sizeof(double));
+      std::memset(resX2.data() + wr, 0, tail * sizeof(double));
+      std::memset(resXt0.data() + wr, 0, tail * sizeof(double));
+      std::memset(resXt1.data() + wr, 0, tail * sizeof(double));
+      std::memset(resXt2.data() + wr, 0, tail * sizeof(double));
     }
     R = wr;
   };
@@ -1634,8 +1672,9 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     totalWorkEst += g[0].size() * A;
     ++candidates;
   }
-  // Inactive workers also participate in every generation barrier.
-  const int teamThreads = totalWorkEst >= 32768
+  // Inactive workers also participate in every generation barrier; keep normal crops single-threaded
+  // so per-call std::thread spawn/join overhead never dwarfs sub-millisecond SIMD evaluation.
+  const int teamThreads = totalWorkEst >= 8000000
       ? std::min(of3::LOSS_THREADS, (int)std::min(candidates, MAX_BATCH)) : 1;
   detail::ResidueWorkerTeam team(std::max(1, teamThreads));
 
@@ -1777,6 +1816,10 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
   };
   std::vector<DirtyAtom> dirtyAtoms;
   std::vector<double> dirtyDp, dirtyDtOld, dirtyDtNew, dirtyPairDelta;
+  std::vector<size_t> movCols;
+  std::vector<uint8_t> paired;
+  std::vector<int> srcIdxByJM;
+  std::vector<double> swapNx, swapNg;
 
   size_t gPos = 0;
   while (gPos < gs.size()) {
@@ -1788,17 +1831,19 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     while (gPos < gs.size() && nb < MAX_BATCH) {
       const auto& g = gs[gPos];
       if (!g.empty() && !g[0].empty()) {
-        bool overlaps = false;
-        for (const auto& row : g) {
-          for (int sl : row) {
-            if (sl >= 0 && (size_t)sl < nSlots && batchSlotStamp[(size_t)sl] == bStamp) {
-              overlaps = true;
-              break;
+        if (nb > 0) {
+          bool overlaps = false;
+          for (const auto& row : g) {
+            for (int sl : row) {
+              if (sl >= 0 && (size_t)sl < nSlots && batchSlotStamp[(size_t)sl] == bStamp) {
+                overlaps = true;
+                break;
+              }
             }
+            if (overlaps) break;
           }
           if (overlaps) break;
         }
-        if (overlaps && nb > 0) break;
         for (const auto& row : g) {
           for (int sl : row) {
             if (sl >= 0 && (size_t)sl < nSlots) batchSlotStamp[(size_t)sl] = bStamp;
@@ -1853,8 +1898,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
           bg.uniqPairs.clear();
           bg.cycles2.clear();
           ++localSrcStamp;
-          std::vector<size_t> movCols;
-          movCols.reserve(K - firstMov);
+          movCols.clear();
           for (size_t u = firstMov; u < K; ++u) {
             const int s0 = g[0][u];
             bool same = true;
@@ -1885,18 +1929,23 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
             };
             if (bgSafe) {
               for (size_t u = 0; u < K && bgSafe; ++u) {
-                checkGroupPt(&x[(size_t)id[u] * 3]);
+                const size_t idSl = (size_t)id[u];
+                if (idSl >= nSlots || slotToAll[idSl] < 0) checkGroupPt(&x[idSl * 3]);
                 for (size_t j = 0; j < M && bgSafe; ++j) {
                   if (g[j].size() != K) continue;
                   const size_t src = (size_t)g[j][u];
-                  if (gm[src] > 0) checkGroupPt(&xt[src * 3]);
+                  if (gm[src] > 0 && (src >= nSlots || slotToAll[src] < 0)) checkGroupPt(&xt[src * 3]);
                 }
               }
             }
 
             if (bgSafe && R > bg.exclRes.size()) {
               bg.useFast = true;
-              std::sort(bg.exclRes.begin(), bg.exclRes.end());
+              bool exclSorted = true;
+              for (size_t ei = 1; ei < bg.exclRes.size(); ++ei) {
+                if (bg.exclRes[ei] < bg.exclRes[ei - 1]) { exclSorted = false; break; }
+              }
+              if (!exclSorted) std::sort(bg.exclRes.begin(), bg.exclRes.end());
               bg.validSegs.clear();
               size_t pos = 0;
               size_t ei = 0;
@@ -1912,7 +1961,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
 
               // Check whether M == 2 decomposes completely into resolved disjoint 2-cycles (ASP, GLU, VAL, LEU, PHE, TYR...).
               if (M == 2 && g[1].size() == K && (K_mov & 1u) == 0) {
-                std::vector<uint8_t> paired(K_mov, 0);
+                paired.assign(K_mov, 0);
                 bool allPaired = true;
                 for (size_t a = 0; a < K_mov; ++a) {
                   if (paired[a]) continue;
@@ -1944,7 +1993,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
                   const size_t sl = (size_t)id[movCols[um]];
                   bg.movPx[um] = {x[sl * 3 + 0], x[sl * 3 + 1], x[sl * 3 + 2]};
                 }
-                std::vector<int> srcIdxByJM(M * K_mov, -1);
+                srcIdxByJM.assign(M * K_mov, -1);
                 for (size_t j = 0; j < M; ++j) {
                   if (g[j].size() != K) continue;
                   for (size_t um = 0; um < K_mov; ++um) {
@@ -1994,8 +2043,8 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     const double *pRxt0 = resXt0.data(), *pRxt1 = resXt1.data(), *pRxt2 = resXt2.data();
 
     auto evalFastGroup = [&](BatchGroup& bg, ThreadScratch& scr) {
-      bg.sMov.assign(bg.M, 0.0);
       if (bg.use2Cycles) {
+        if (bg.sMov.size() < 2) bg.sMov.resize(2);
         double s0 = 0, s1 = 0;
         for (const auto& cyc : bg.cycles2) {
           for (const auto& [segLo, segHi] : bg.validSegs) {
@@ -2009,6 +2058,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
         bg.sMov[1] = s1;
         return;
       }
+      bg.sMov.assign(bg.M, 0.0);
 
       const size_t K_mov = bg.K_mov, S_mov = bg.S_mov, nPairs = bg.uniqPairs.size();
       if (scr.dpTile.size() < K_mov * detail::RES_TILE) scr.dpTile.resize(K_mov * detail::RES_TILE);
@@ -2181,27 +2231,28 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
       const auto& g = gs[bg.gi];
       const auto& id = g[0];
       const size_t K = bg.K;
-      std::vector<double> nx(K * 3), ng(K);
+      swapNx.resize(K * 3);
+      swapNg.resize(K);
       for (size_t u = 0; u < K; ++u) {
         const size_t s = (size_t)g[bestJ][u];
-        ng[u] = gm[s];
-        for (int q = 0; q < 3; ++q) nx[u * 3 + q] = xt[s * 3 + q];
+        swapNg[u] = gm[s];
+        for (int q = 0; q < 3; ++q) swapNx[u * 3 + q] = xt[s * 3 + q];
       }
       for (size_t u = 0; u < K; ++u) {
         const size_t dst = (size_t)id[u];
-        gm[dst] = ng[u];
-        for (int q = 0; q < 3; ++q) xt[dst * 3 + q] = nx[u * 3 + q];
+        gm[dst] = swapNg[u];
+        for (int q = 0; q < 3; ++q) xt[dst * 3 + q] = swapNx[u * 3 + q];
         if (dst < nSlots && slotToAll[dst] >= 0) {
           const size_t a = (size_t)slotToAll[dst];
-          const uint8_t newG = ng[u] > 0 ? 1 : 0;
+          const uint8_t newG = swapNg[u] > 0 ? 1 : 0;
           const uint8_t prevG = allGm[a];
           const double ox0 = allXt0[a], ox1 = allXt1[a], ox2 = allXt2[a];
-          const double nx0 = nx[u * 3 + 0], nx1 = nx[u * 3 + 1], nx2 = nx[u * 3 + 2];
+          const double nx0 = swapNx[u * 3 + 0], nx1 = swapNx[u * 3 + 1], nx2 = swapNx[u * 3 + 2];
           if (prevG == newG && ox0 == nx0 && ox1 == nx1 && ox2 == nx2) continue;
           // A resolved source outside exists[] can enter the live rest set.
           // Cover dirty corrections now and carry its bound into later batches.
           if (newG && coordsSafe) {
-            scanCoord3(&nx[u * 3]);
+            scanCoord3(&swapNx[u * 3]);
             batchMaxCoord = std::max(batchMaxCoord, maxAbsCoord);
           }
 

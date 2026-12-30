@@ -20,7 +20,10 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <set>
+#include <string_view>
+#include <unordered_map>
 #include "adam.cuh"
 #include "checkpoint_steps.h"
 #include "of3dist.cuh"
@@ -112,20 +115,27 @@ struct Of3Optimizer {
   // four), and the accumulators one contiguous range the data-parallel sum reads in place
   real *mSlab = nullptr, *vSlab = nullptr, *accSlab = nullptr, *emaSlab = nullptr; size_t slabN = 0;
   void init(const Params& ps) {
+    const size_t nAll = ps.all.size();
     std::vector<size_t> off;
+    off.reserve(nAll);
+    m.reserve(nAll); v.reserve(nAll); acc.reserve(nAll); ema.reserve(nAll);
     for (auto* p : ps.all) { off.push_back(slabN); slabN += (p->n + 63) / 64 * 64; }
     auto zeros = [&] { real* p; GK(cudaMalloc(&p, std::max<size_t>(slabN, 1) * sizeof(real))); GK(cudaMemset(p, 0, std::max<size_t>(slabN, 1) * sizeof(real))); return p; };
     mSlab = zeros(); vSlab = zeros(); accSlab = zeros(); emaSlab = zeros();
-    for (size_t i = 0; i < ps.all.size(); ++i) {
+    for (size_t i = 0; i < nAll; ++i) {
       m.push_back(mSlab + off[i]); v.push_back(vSlab + off[i]); acc.push_back(accSlab + off[i]); ema.push_back(emaSlab + off[i]);
       if (ps.all[i]->n) GK(cudaMemcpy(ema[i], ps.all[i]->w, ps.all[i]->n * sizeof(real), cudaMemcpyDeviceToDevice));
     }
-    participation.assign(ps.all.size(), 0);
-    paramStep.assign(ps.all.size(), 0);
-    frozen.assign(ps.all.size(), 0);
+    participation.assign(nAll, 0);
+    paramStep.assign(nAll, 0);
+    frozen.assign(nAll, 0);
     GK(cudaMalloc(&norm, sizeof(double)));
     std::vector<OptTab> th; std::vector<uint2> ch;
-    for (size_t i = 0; i < ps.all.size(); ++i) {
+    th.reserve(nAll);
+    size_t estChunks = 0;
+    for (const Param* p : ps.all) estChunks += (p->n + OPT_CHUNK - 1) / OPT_CHUNK;
+    ch.reserve(estChunks);
+    for (size_t i = 0; i < nAll; ++i) {
       const Param* p = ps.all[i];
       th.push_back({p->w, p->g, acc[i], m[i], v[i], ema[i], p->n});
       for (size_t b = 0; b < p->n; b += OPT_CHUNK) ch.push_back(make_uint2((unsigned)i, (unsigned)b));
@@ -242,14 +252,21 @@ struct Of3Optimizer {
   // ---- a checkpoint: "LFCKPT2", sizeof(real), step, count, then per parameter: name, length, paramStep, and four arrays (w, m, v, ema)
   void save(const Params& ps, const std::string& path) const {
     const std::string tmp = path + ".tmp";
-    std::ofstream f(tmp, std::ios::binary);
+    static constexpr size_t kIoBufBytes = 256u << 10;
+    std::unique_ptr<char[]> ioBuf(new char[kIoBufBytes]);
+    std::ofstream f;
+    f.rdbuf()->pubsetbuf(ioBuf.get(), static_cast<std::streamsize>(kIoBufBytes));
+    f.open(tmp, std::ios::binary);
     f.write("LFCKPT2", 7);
     const uint8_t realBytes = (uint8_t)sizeof(real);
     f.write((const char*)&realBytes, 1);
     const int64_t step64 = (int64_t)step;
     f.write((const char*)&step64, 8);
     const uint64_t count = ps.all.size(); f.write((const char*)&count, 8);
+    size_t maxN = 0;
+    for (const Param* p : ps.all) maxN = std::max(maxN, p->n);
     std::vector<real> h;
+    h.reserve(maxN);
     for (size_t i = 0; i < ps.all.size(); ++i) {
       const Param* p = ps.all[i];
       const uint32_t len = (uint32_t)p->name.size(); f.write((const char*)&len, 4); f.write(p->name.data(), len);
@@ -276,12 +293,15 @@ struct Of3Optimizer {
   }
   // every parameter by name, and nothing missing, duplicate, wrong dtype, or extra (a checkpoint from another model is refused, not half read)
   void load(Params& ps, const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+    static constexpr size_t kIoBufBytes = 256u << 10;
+    std::unique_ptr<char[]> ioBuf(new char[kIoBufBytes]);
+    std::ifstream f;
+    f.rdbuf()->pubsetbuf(ioBuf.get(), static_cast<std::streamsize>(kIoBufBytes));
+    f.open(path, std::ios::binary);
     if (!f) { fprintf(stderr, "cannot read checkpoint %s\n", path.c_str()); exit(1); }
     char tag[7] = {}; f.read(tag, 7);
-    const std::string magic(tag, 7);
-    const bool v2 = magic == "LFCKPT2";
-    if (!v2 && magic != "LFCKPT1") { fprintf(stderr, "%s: not a checkpoint\n", path.c_str()); exit(1); }
+    const bool v2 = std::memcmp(tag, "LFCKPT2", 7) == 0;
+    if (!v2 && std::memcmp(tag, "LFCKPT1", 7) != 0) { fprintf(stderr, "%s: not a checkpoint\n", path.c_str()); exit(1); }
     if (v2) {
       uint8_t realBytes = 0; f.read((char*)&realBytes, 1);
       if (!f || realBytes != (uint8_t)sizeof(real)) {
@@ -298,7 +318,8 @@ struct Of3Optimizer {
     uint64_t count = 0; f.read((char*)&count, 8);
     if (!f) { fprintf(stderr, "%s is truncated\n", path.c_str()); exit(1); }
     if (count != ps.all.size()) { fprintf(stderr, "%s: %zu parameters, this model has %zu\n", path.c_str(), (size_t)count, ps.all.size()); exit(1); }
-    std::map<std::string, size_t> at;
+    std::unordered_map<std::string_view, size_t> at;
+    at.reserve(ps.all.size() * 2);
     size_t maxName = 0;
     for (size_t i = 0; i < ps.all.size(); ++i) {
       if (!at.emplace(ps.all[i]->name, i).second) {
@@ -309,11 +330,14 @@ struct Of3Optimizer {
     }
     std::vector<char> seen(ps.all.size(), 0);
     std::vector<long> loadedParamStep(ps.all.size(), step);
+    std::string name;
+    name.reserve(maxName);
     std::vector<real> h;
     for (uint64_t k = 0; k < count; ++k) {
       uint32_t len = 0; f.read((char*)&len, 4);
       if (!f || len > maxName) { fprintf(stderr, "%s: invalid or unknown parameter entry\n", path.c_str()); exit(1); }
-      std::string name(len, ' '); f.read(&name[0], len);
+      name.resize(len);
+      if (len) f.read(&name[0], len);
       uint64_t n = 0; f.read((char*)&n, 8);
       int64_t ps64 = (int64_t)step;
       if (v2) f.read((char*)&ps64, 8);

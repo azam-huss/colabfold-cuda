@@ -162,6 +162,19 @@ void testConstraintValidation() {
           "accept valid CH3 star");
     check(hc.size() == 1 && hc[0].water == 0 && hc[0].na == 4 && hc[0].nc == 3 && hc[0].atom[0] == 1,
           "CH3 star centre at atom[0]");
+
+    // 8. Non-finite/negative masses and dual-zero-mass constrained pairs rejected; single pinned (0-mass) + positive-mass accepted.
+    const double infVal = std::numeric_limits<double>::infinity();
+    check(!omm::buildConstraintClusters(3, {infVal, 1.008, 1.008}, {0, 0, 1}, {1, 2, 2}, {0.09572, 0.09572, 0.15139}, hc, err),
+          "reject +inf oxygen mass in SETTLE water");
+    check(!omm::buildConstraintClusters(2, {-1.0, 1.008}, {0}, {1}, {0.1}, hc, err),
+          "reject negative mass on constrained atom");
+    check(!omm::buildConstraintClusters(2, {0.0, 0.0}, {0}, {1}, {0.1}, hc, err),
+          "reject dual-zero-mass star constraint");
+    check(!omm::buildConstraintClusters(2, {0x1p-1024, 1.0}, {0}, {1}, {0.1}, hc, err),
+          "reject subnormal positive mass whose reciprocal overflows to +inf");
+    check(omm::buildConstraintClusters(2, {12.011, 0.0}, {0}, {1}, {0.1}, hc, err),
+          "accept single pinned zero-mass atom paired with massive atom");
 }
 
 void testSharedRegistryLifecycle() {
@@ -216,6 +229,20 @@ void testBondedSingularities() {
     check(std::isnan(omm::safeTorsionCos(nanfVal, 1.f, 1.f)), "torsion cos propagates NaN");
     omm::safeTorsionCoefs(10.f, 0.04f, 0.2f, nanfVal, 0.01f, 0.02f, -0.01f, im, in_, p, r);
     check(std::isnan(im), "torsion coefs propagate NaN");
+
+    // 3. Large/small/subnormal/collinear norms stay exact via double-precision sqrt(m2*n2); numerator NaNs preserved on 0/0.
+    check(omm::safeTorsionCos(6.f, 6.f, 6.f) == 1.f, "safeTorsionCos exact +1 on collinear (6,6,6)");
+    check(omm::safeTorsionCos(-6.f, 6.f, 6.f) == -1.f, "safeTorsionCos exact -1 on antiparallel (-6,6,6)");
+    const float subD = 0x1p-148f;
+    check(std::fabs(omm::safeTorsionCos(-subD, subD, 2.f * subD) - (-0.707106781f)) < 1e-6f,
+          "safeTorsionCos accurate on subnormal norms");
+    check(std::fabs(omm::safeTorsionCos(-1e20f, 1e20f, 1e20f) - (-1.f)) < 1e-6f, "safeTorsionCos avoids m2*n2 overflow");
+    check(std::fabs(omm::safeTorsionCos(-1e-24f, 1e-24f, 1e-24f) - (-1.f)) < 1e-6f, "safeTorsionCos avoids m2*n2 underflow");
+    check(std::isnan(omm::safeTorsionCos(nanfVal, 0.f, 1.f)), "safeTorsionCos propagates NaN dotMN when mn=0");
+    check(std::isnan(omm::safeBondScale(nanfVal, 0.f, 0.15f)), "safeBondScale propagates NaN k when r=0");
+    check(std::isnan(omm::safeBondScale(1000.f, 0.f, nanfVal)), "safeBondScale propagates NaN r0 when r=0");
+    omm::safeTorsionCoefs(nanfVal, 0.f, 0.f, 0.f, 0.f, nanfVal, nanfVal, im, in_, p, r);
+    check(std::isnan(im) && std::isnan(in_) && std::isnan(p) && std::isnan(r), "safeTorsionCoefs propagates numerator NaNs on 0/0");
 }
 
 void testLbfgsCompactCoefs() {
@@ -271,7 +298,22 @@ void testLbfgsCompactCoefs() {
     }
     for (int k = 0; k < 3; k++) check(std::fabs(dCompact[k] - q[k]) < 1e-13, "compact L-BFGS matches 2-loop reference");
 
-    // 4. NaN input propagates NaN.
+    // 4. bound == 0 ignores stale SY[0][0]/YY[0][0] (gamma=1) and bound < M ignores NaN in unused slots u >= bound.
+    {
+        double SYu[M][M] = {}, YYu[M][M] = {}, sgu[M] = {}, ygu[M] = {}, ysu[M] = {};
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        SYu[0][0] = 6.0; YYu[0][0] = 2.0; ysu[0] = 6.0; sgu[0] = 1.0; ygu[0] = 1.0;
+        omm::lbfgsCompactCoefs<M>(0, SYu, YYu, sgu, ygu, ysu, coef);
+        check(coef[2 * M] == 1.0, "bound=0 forces gamma=1");
+        for (int t = 0; t < 2 * M; t++) check(coef[t] == 0.0, "bound=0 zeroes all pair coefs");
+
+        YYu[0][1] = qnan; SYu[1][0] = qnan;
+        omm::lbfgsCompactCoefs<M>(1, SYu, YYu, sgu, ygu, ysu, coef);
+        check(std::isfinite(coef[0]) && std::isfinite(coef[M]) && coef[2 * M] == 3.0,
+              "bound=1 ignores NaN in unused slot u >= bound");
+    }
+
+    // 5. NaN input in active slot propagates NaN.
     SY2[0][0] = std::numeric_limits<double>::quiet_NaN();
     omm::lbfgsCompactCoefs<M>(2, SY2, YY2, sg2, yg2, ys2, coef);
     check(std::isnan(coef[2 * M]), "L-BFGS propagates NaN");

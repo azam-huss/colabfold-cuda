@@ -72,7 +72,15 @@ def main(argv=None):
 
     binary = os.path.abspath(args.binary)
     repo = os.path.dirname(binary)
-    os.makedirs(os.path.join(args.run, "pred"), exist_ok=True)
+    with open(args.subset) as f:
+        targets = list(dict.fromkeys(f.read().split()))
+    if not targets:
+        sys.exit(f"{args.subset}: no targets in it")
+    with open(os.path.join(args.data, "manifest.csv"), newline="") as f:
+        tokens = {r["pdb_id"]: int(r["tokens"]) for r in csv.DictReader(f)}
+    missing = set(targets) - tokens.keys()
+    if missing:
+        sys.exit(f"{args.subset}: targets absent from manifest.csv: {sorted(missing)[:4]}")
     git_status = _sh(repo, "git", "status", "--porcelain", "--untracked-files=no")
     run_meta = {
         "model": args.model,
@@ -84,15 +92,6 @@ def main(argv=None):
         "extra": extra,
         "subset": os.path.abspath(args.subset),
     }
-    with open(args.subset) as f:
-        targets = list(dict.fromkeys(f.read().split()))
-    if not targets:
-        sys.exit(f"{args.subset}: no targets in it")
-    with open(os.path.join(args.data, "manifest.csv"), newline="") as f:
-        tokens = {r["pdb_id"]: int(r["tokens"]) for r in csv.DictReader(f)}
-    missing = set(targets) - tokens.keys()
-    if missing:
-        sys.exit(f"{args.subset}: targets absent from manifest.csv: {sorted(missing)[:4]}")
     old = {}
     run_json = os.path.join(args.run, "run.json")
     run_meta["targets"] = targets
@@ -115,6 +114,8 @@ def main(argv=None):
     changed = [k for k in ("model", "seeds", "extra") if k in old and old[k] != run_meta[k]]
     if changed and any(folded_ok(t) for t in run_meta["targets"]):
         sys.exit(f"{args.run} already contains folds with different {', '.join(changed)}. Use another --run folder.")
+
+    os.makedirs(os.path.join(args.run, "pred"), exist_ok=True)
 
     # A previous score may cover a smaller list or an earlier attempt.
     # Mark it pending before exposing any new requests or changing a fold.

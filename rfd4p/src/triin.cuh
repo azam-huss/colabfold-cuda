@@ -10,6 +10,7 @@
 // wrote two: the gated a and b are the only thing that reaches memory.
 #pragma once
 #include "tri_i8_80_host.cuh"
+#include "triin8_12_host.cuh"
 #ifndef RFD4P_HOPPER_TRI
 #define RFD4P_HOPPER_TRI 1
 #endif
@@ -202,6 +203,11 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
                   bool hasInBias = false) {
   constexpr size_t smem = triInGemmSmem();
   if (hasInBias || !triInAvailable(C, H)) return false;
+#if LF_RFD4P_TRIIN8
+  if (triIn8_12Run(X, mask, pre, a, b, t2, pairs, cs, C, H, stats, gn, gnp)) {
+    return true;
+  }
+#endif
 #if LF_RFD4P_I8_TRI80
   if (triInI8_80Available(C, H) && pairs >= tri_i8_80::TRI_IN_MIN_PAIRS &&
       (gn == 0u || gn >= (unsigned)tri_i8_80::TRI_IN_MIN_N) && cs >= pairs && (cs & 7) == 0 &&

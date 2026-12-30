@@ -24,7 +24,7 @@ bool verifySharedDeviceWeights(const float* gi1, const float* gi2,
                                const float* bo1, const float* bo2,
                                const half* wg1, const half* wg2,
                                const half* wo1, const half* wo2,
-                               cudaStream_t s);
+                               uint32_t* dDiff, cudaStream_t s);
 #endif
 #if LF_CHAI_SHARED_TRIOUT && defined(LF_AF3_MAIN_TU)
 bool launch16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -494,6 +495,185 @@ int main(int argc, char** argv) {
       }
     }
     assert(td(std::numeric_limits<double>::quiet_NaN()) == rf3::binOf(std::numeric_limits<double>::quiet_NaN(), 32.0, 64));
+  }
+
+  // Adversarial crossEntropyFast 0-ULP checks (float + double, g + nullptr, NaN/Inf/-0.0/underflow across K).
+  {
+    std::mt19937_64 rng(4242);
+    std::uniform_real_distribution<double> UD(-8.0, 8.0);
+    const double NaN = std::numeric_limits<double>::quiet_NaN();
+    const double Inf = std::numeric_limits<double>::infinity();
+    for (int K : {1, 2, 3, 7, 8, 15, 16, 50, 64, 65, 128, 129}) {
+      std::vector<double> ld(K);
+      std::vector<float> lf(K);
+      for (int mode = 0; mode < 8; ++mode) {
+        for (int k = 0; k < K; ++k) {
+          double v = UD(rng);
+          if (mode == 1) v = -800.0 + k;
+          else if (mode == 2) v = 0.0;
+          else if (mode == 3) v = (k == 0) ? -0.0 : +0.0;
+          else if (mode == 4) v = (k == 0) ? NaN : v;
+          else if (mode == 5) v = (k == K / 2) ? NaN : v;
+          else if (mode == 6) v = (k == 0) ? Inf : ((k == K - 1) ? -Inf : v);
+          else if (mode == 7) v = -708.3964185322641 + (k - K / 2) * 0.5;
+          ld[k] = v; lf[k] = (float)v;
+        }
+        const int bin = K / 2;
+        std::vector<double> gRefD(K, 0.125), gOptD = gRefD, gRefF(K, 0.125), gOptF = gRefF;
+        assertBitDouble(rf3::detail::crossEntropyFast(ld.data(), K, bin, 0.42, gOptD.data()),
+                        of3::crossEntropy(ld.data(), K, bin, 0.42, gRefD.data()), "ceFastD");
+        assertBitVec(gOptD, gRefD, "ceFastD_grad");
+        assertBitDouble(rf3::detail::crossEntropyFast(ld.data(), K, bin, 0.42, nullptr),
+                        of3::crossEntropy(ld.data(), K, bin, 0.42, nullptr), "ceFastD_nog");
+        assertBitDouble(rf3::detail::crossEntropyFast(lf.data(), K, bin, 0.42, gOptF.data()),
+                        of3::crossEntropy(lf.data(), K, bin, 0.42, gRefF.data()), "ceFastF");
+        assertBitVec(gOptF, gRefF, "ceFastF_grad");
+        assertBitDouble(rf3::detail::crossEntropyFast(lf.data(), K, bin, 0.42, nullptr),
+                        of3::crossEntropy(lf.data(), K, bin, 0.42, nullptr), "ceFastF_nog");
+      }
+    }
+  }
+
+  // Directed rounding mode parity for crossEntropyFast at K in {50, 64, 65}.
+  {
+    const int prevRound = std::fegetround();
+    const int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    const int ks[] = {50, 64, 65};
+    std::mt19937 rng(20261229u);
+    std::uniform_real_distribution<double> udist(-12.0, 12.0);
+    for (int rm : modes) {
+      if (std::fesetround(rm) != 0) continue;
+      for (int K : ks) {
+        std::vector<double> ld(K);
+        std::vector<float> lf(K);
+        for (int k = 0; k < K; ++k) {
+          ld[k] = udist(rng);
+          lf[k] = (float)ld[k];
+        }
+        const int bin = K / 2;
+        std::vector<double> gRefD(K, 0.125), gOptD = gRefD, gRefF(K, 0.125), gOptF = gRefF;
+        assertBitDouble(rf3::detail::crossEntropyFast(ld.data(), K, bin, 0.42, gOptD.data()),
+                        of3::crossEntropy(ld.data(), K, bin, 0.42, gRefD.data()), "ceFastD_rm");
+        assertBitVec(gOptD, gRefD, "ceFastD_rm_grad");
+        assertBitDouble(rf3::detail::crossEntropyFast(lf.data(), K, bin, 0.42, gOptF.data()),
+                        of3::crossEntropy(lf.data(), K, bin, 0.42, gRefF.data()), "ceFastF_rm");
+        assertBitVec(gOptF, gRefF, "ceFastF_rm_grad");
+      }
+    }
+    std::fesetround(prevRound);
+  }
+
+  // Spurious FE_UNDERFLOW regression witnesses for crossEntropyFast.
+  {
+    const int prevRound = std::fegetround();
+    std::fesetround(FE_TONEAREST);
+    const double cases[][4] = {
+        {0.0, -1e-200, 0.0, 0.0},
+        {0.0, -1e-320, 0.0, 0.0},
+        {0.0, -std::log(2.0) - 1e-200, 0.0, 0.0},
+        {0.0, -1e-200, -1e-250, 0.0},
+    };
+    for (const auto& lg4 : cases) {
+      for (int K : {4, 8, 50, 64, 65}) {
+        std::vector<double> ld(K, 0.0);
+        for (int i = 0; i < 4; ++i) ld[i] = lg4[i];
+        std::vector<double> gRef(K, 0.0), gOpt(K, 0.0);
+        std::feclearexcept(FE_ALL_EXCEPT);
+        const double got = rf3::detail::crossEntropyFast(ld.data(), K, 0, 1.0, gOpt.data());
+        const int uflow = std::fetestexcept(FE_UNDERFLOW);
+        if (uflow != 0) {
+          std::fprintf(stderr, "FAIL spurious FE_UNDERFLOW in crossEntropyFast (K=%d, lg1=%g)\n", K, lg4[1]);
+          std::exit(1);
+        }
+        const double ref = of3::crossEntropy(ld.data(), K, 0, 1.0, gRef.data());
+        assertBitDouble(got, ref, "ceFast_no_uflow");
+        assertBitVec(gOpt, gRef, "ceFast_no_uflow_grad");
+      }
+    }
+    std::fesetround(prevRound);
+  }
+
+  // plddtLoss 15.0f cutoff under FE_UPWARD / FE_DOWNWARD around g2 = nextafterf(225.0f, 0.0f).
+  {
+    const int prevRound = std::fegetround();
+    auto C = buildRF3LossCase(4242, 2, 10, 0, 0, 4);
+    const float near15 = std::nextafter(15.0f, 0.0f);
+    // Zero all ground-truth coords except token 0 atom 0 and token 1 atom 0 at (near15, 0, 0),
+    // and ensure remaining atoms sit far apart (> 100 A) so pair (0, 1) cleanly isolates the cutoff.
+    const int nAt = C.L.atoms();
+    for (int a = 0; a < nAt; ++a) {
+      C.xt[(size_t)a * 3 + 0] = 1000.0 * (double)a;
+      C.xt[(size_t)a * 3 + 1] = 0.0;
+      C.xt[(size_t)a * 3 + 2] = 0.0;
+      C.x[(size_t)a * 3 + 0] = 1000.0 * (double)a;
+      C.x[(size_t)a * 3 + 1] = 0.0;
+      C.x[(size_t)a * 3 + 2] = 0.0;
+    }
+    C.xt[0] = 0.0; C.xt[1] = 0.0; C.xt[2] = 0.0;
+    const int a1 = C.L.dense;
+    C.L.exists[0] = 1; C.L.exists[(size_t)a1] = 1;
+    C.gm[0] = 1.0; C.gm[(size_t)a1] = 1.0;
+    C.xt[(size_t)a1 * 3 + 0] = (double)near15; C.xt[(size_t)a1 * 3 + 1] = 0.0; C.xt[(size_t)a1 * 3 + 2] = 0.0;
+    C.x[0] = 0.0; C.x[1] = 0.0; C.x[2] = 0.0;
+    C.x[(size_t)a1 * 3 + 0] = (double)near15; C.x[(size_t)a1 * 3 + 1] = 0.0; C.x[(size_t)a1 * 3 + 2] = 0.0;
+    std::vector<float> lg50((size_t)nAt * 50, 0.05f);
+    auto singleThreadPlddtRef = [&](int K, double scale, std::vector<double>& gOut) {
+      const size_t A = C.L.atoms();
+      std::vector<size_t> live;
+      for (size_t i = 0; i < A; ++i) if (C.L.exists[i] && C.gm[i] > 0) live.push_back(i);
+      const size_t M = live.size();
+      const double den = (double)M + 1e-6;
+      std::vector<int> bins(M, 0);
+      for (size_t a = 0; a < M; ++a) {
+        const size_t l = live[a];
+        double num = 0, cnt = 0;
+        for (size_t m : live) {
+          if (l / C.L.dense == m / C.L.dense) continue;
+          float g2 = 0, p2 = 0;
+          for (int q = 0; q < 3; ++q) {
+            const float e = (float)C.xt[l * 3 + q] - (float)C.xt[m * 3 + q];
+            const float f = (float)C.x[l * 3 + q] - (float)C.x[m * 3 + q];
+            g2 += e * e; p2 += f * f;
+          }
+          const float dg = std::sqrt(g2);
+          if (!(dg < 15.0f)) continue;
+          const float del = std::fabs(dg - std::sqrt(p2));
+          num += 0.25 * ((del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f));
+          cnt += 1;
+        }
+        bins[a] = rf3::binOfF((float)num / ((float)cnt + 1e-6f), 1.0, K);
+      }
+      if (std::fegetround() == FE_UPWARD) assert(bins[0] == 0);
+      const int T = (int)std::min<size_t>(of3::LOSS_THREADS, std::max<size_t>(M, 1));
+      double sum = 0;
+      for (int t = 0; t < T; ++t) {
+        const size_t a0 = M * (size_t)t / (size_t)T;
+        const size_t a1 = M * (size_t)(t + 1) / (size_t)T;
+        double part = 0;
+        for (size_t a = a0; a < a1; ++a) {
+          const size_t hr = C.L.headRow(live[a]);
+          part += of3::crossEntropy(lg50.data() + hr * K, K, bins[a], scale / den, gOut.data() + hr * K);
+        }
+        sum += part;
+      }
+      return sum / den;
+    };
+    for (int rm : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+      if (std::fesetround(rm) != 0) continue;
+      if (rm == FE_UPWARD) {
+        const volatile float ex = (float)C.xt[0] - (float)C.xt[(size_t)a1 * 3 + 0];
+        const volatile float g2 = ex * ex;
+        const volatile float dg = std::sqrt((float)g2);
+        assert((float)g2 == std::nextafter(225.0f, 0.0f));
+        assert(!((float)dg < 15.0f));
+      }
+      std::vector<double> gRef((size_t)nAt * 50, 0.0), gOpt((size_t)nAt * 50, 0.0);
+      const double ref = singleThreadPlddtRef(50, 1.0, gRef);
+      const double got = rf3::plddtLoss(C.L, C.x, C.xt, C.gm, lg50.data(), 50, 1.0, gOpt.data());
+      assertBitDouble(got, ref, "plddt_rm_cutoff");
+      assertBitVec(gOpt, gRef, "plddt_rm_cutoff_grad");
+    }
+    std::fesetround(prevRound);
   }
 
   // Nonfinite inputs in the full comparison.

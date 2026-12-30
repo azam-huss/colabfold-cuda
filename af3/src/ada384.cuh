@@ -1,11 +1,8 @@
-// The 384-channel pair block (OpenDDE) on an L40S (sm_89) in 8 bits, --approx: every update of the block in one chain, each kernel ending
-// one update and beginning the next, so the pair is read and written four times a block and not eleven. The kernels are Bryan Briney's
-// (colabfold-cuda #676); the chain is run here by one function with one buffer of its own:
-//   triangle input > product > [output + incoming's input] > product > [output + row attention's input] > attention >
-//   [output + column attention's input] > attention > [output + transition + single track's logits + next block's triangle input]
-// What it can run is decided by the model, the shape and the card before anything of the block is computed; where the memory for it is
-// refused the fold ends with an error, as another kernel would give other bytes. Every kernel's products sum in FP16: an overflow
-// reruns the job without them (fl90::pvOverflowed), as Hopper's kernels do.
+// OpenDDE C=384 on Ada or opt-in SM12 (--approx), using Bryan Briney's kernels (#676). Four launches make five BF16 pair updates.
+// colOutTrans updates the pair for both the column projection and the transition. That gives five logical reads and five writes
+// per element across the block. Without a triangle handoff, triIn adds one read. The triangle product accumulates in FP32.
+// triIn > product > triOutIn > product > triOutRowIn > attn > rowOutColIn > attn > colOutTrans
+// fl90::pvOverflowed triggers a retry on FP16 overflow. Allocation failure remains fatal after admission.
 #pragma once
 #include "ada384.h"
 #if LF_ADA384 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16      // (its kernels read a BF16 pair - CODEX)
@@ -20,6 +17,9 @@ inline std::map<std::string, W8>& packs() {
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {      // (packed() and biasW each own their pool allocations)
+#if LF_ADA384_SM12
+      PackRelease owner;
+#endif
       for (auto& [key, r] : c) {
         CK(cudaFreeAsync(const_cast<F8*>(r.w), STREAM));
         if (r.invs) CK(cudaFreeAsync(const_cast<float*>(r.invs), STREAM));
@@ -33,10 +33,10 @@ inline std::map<std::string, W8>& packs() {
 // the power of two that brings the largest weight to at most `most`; NaN where one is infinite (E4M3 would clamp it)
 inline float scaleFor(float top, float most, float& inv) {
   inv = 1.f;
-  unsigned topBits = 0u;
-  memcpy(&topBits, &top, 4);
+  unsigned topBits = 0u; memcpy(&topBits, &top, 4);
   if ((topBits & 0x7F800000u) == 0x7F800000u) { inv = std::nanf(""); return std::nanf(""); }
   if (!(top > 0.f)) return 1.f;
+  if (LF_ADA384_SM12 && top <= std::ldexp(most, -127)) { inv = 0x1p-127f; return 0x1p127f; }  // finite power of two for tiny maxima
   int k = (int)std::floor(std::log2(most / top));
   while (std::ldexp(top, k + 1) <= most) ++k;
   while (std::ldexp(top, k) > most) --k;
@@ -162,7 +162,11 @@ inline Room roomOf(int n) {
 }
 inline bool on(const float* pair, const float* mask, int n, int c, bool swap) {
   if (!MODEL_ON || c != C || n < MIN_N || n > MAX_N || !swap || !PAIR16 || STAGES || TIGHT_STACK || RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED) return false;
+#if LF_ADA384_SM12
+  const bool card = ready();
+#else
   static const bool card = ccOf() == 89 && fp8Attn() && lfmath::allowApprox() && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208;
+#endif
   if (!card || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || (mask && !MASK_ALL_ONES)) return false;
   if (mg::splitting(pair)) return false;
   // (a quarter of the card at most - of its size, or of the --memory budget, not of what happens to be free: the answer is the same in
@@ -174,7 +178,6 @@ inline bool on(const float* pair, const float* mask, int n, int c, bool swap) {
 // The last block's hand-over: the outgoing triangle's input for the block NEXT_B, if the loop has named one
 inline LF_TLS std::string NEXT_B, READY_B;
 inline void loopStart() { NEXT_B.clear(); READY_B.clear(); }
-
 inline bool block(float* pair, const float* mask, int n, int c, const std::string& pre, bool swap, bool divide, bool lean) {
   const std::string nextB = NEXT_B, readyB = READY_B;
   loopStart();
@@ -183,28 +186,25 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
                     col = pre + ".pairAttention2", tr = pre + ".pairTransition";
   const int I = (int)(lenW(tr + ".transition1") / ((size_t)2 * C));
   BlockPacks batch;
-  const W8& oW = batch.get(out + ".outputProjection");
-  const W8& iW = batch.get(in + ".outputProjection");
+  const W8& oW = batch.get(out + ".outputProjection"), &iW = batch.get(in + ".outputProjection");
   const W8& inW = batch.get(in, BlockPacks::Triangle);
   const W8& q1 = batch.get(qkvgWeight(row, C, C, true), BlockPacks::Linear, 4 * C);
   const W8& q2 = batch.get(qkvgWeight(col, C, C, true), BlockPacks::Linear, 4 * C);
-  const W8& o1 = batch.get(row + ".outputProjection");
-  const W8& o2 = batch.get(col + ".outputProjection");
-  const W8& w1 = batch.get(tr + ".transition1", BlockPacks::Up, I);
-  const W8& w2 = batch.get(tr + ".transition2", BlockPacks::Down, I);
+  const W8& o1 = batch.get(row + ".outputProjection"), &o2 = batch.get(col + ".outputProjection");
+  const W8& w1 = batch.get(tr + ".transition1", BlockPacks::Up, I), &w2 = batch.get(tr + ".transition2", BlockPacks::Down, I);
   const W8* ow = readyB == pre ? nullptr : &batch.get(out, BlockPacks::Triangle);
   const std::string no = !nextB.empty() && blockOn(nextB) ? nextB + ".triangleMultiplicationOutgoing" : "";
   const W8* nw = no.empty() ? nullptr : &batch.get(no, BlockPacks::Triangle);
+#if LF_ADA384_SM12
+  if (!captureReady(pre, n, !batch.todo.empty())) return false;
+#else
   if (!batch.todo.empty() && capturingNow()) return false;
-  // (`lean`, a pair short of room, is an answer of the free memory: it gives back what the other updates held, and changes nothing else.
-  // The buffer is one and a half FP32 pairs, where that answer turns at 18)
+#endif
   if (lean) releaseScratch({ "tri.", "trib.", "grid.", "tr." });
   unsigned* ovf = fl90::pvOvfDev();      // (before anything is captured: its first ask allocates)
   fl90::PV_HACC_USED = true;
   const Room rm = roomOf(n);
   const int np = rm.np, NK = rm.NK, NQ = rm.NQ;
-  // A and B are free once their product is made, a gate or a product once its output is written, Q, K, V
-  // and the gate once their attention is
   const size_t plane = rm.plane;
   F8* s = scratch<F8>("ada384.planes", rm.bytes);
   F8 *A = s, *B = s + plane, *P = s + 2 * plane, *T1 = s + 3 * plane, *T2 = s + 4 * plane, *X = s + 5 * plane;
@@ -247,5 +247,92 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
   if (heads) TRANS_HEADS.made = true;
   return true;
 }
+
+#if LF_ADA384_SM12
+struct RelaxedCaptureGuard {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool active = checked(cudaThreadExchangeStreamCaptureMode(&mode));
+  ~RelaxedCaptureGuard() {
+    if (active) checked(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+};
+
+// AF3 shares its model, scratch and overflow slot within a rank. Keep the entire
+// pack (including bias scales and the next triangle) on the same device.
+inline LF_TLS int packDevice = -1;
+inline PackRelease::PackRelease() {
+  if (packDevice < 0) return;
+  int dev;
+  CK(cudaGetDevice(&dev));
+  if (dev != packDevice) {
+    CK(cudaSetDevice(packDevice));
+    previous = dev;
+  }
+}
+inline PackRelease::~PackRelease() {
+  if (previous >= 0) CK(cudaSetDevice(previous));
+  packDevice = -1;
+}
+
+inline bool ready(int cc) {
+  if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1208 || !lfmath::allowApprox()) return false;
+  RelaxedCaptureGuard guard;
+  if (!guard.active) return false;
+  int dev;
+  cudaStreamCaptureStatus capture;
+  if (!checked(cudaGetDevice(&dev)) || !checked(cudaStreamIsCapturing(STREAM, &capture)) ||
+      capture == cudaStreamCaptureStatusInvalidated) return false;
+
+  static std::mutex mu;
+  static LF_TLS std::map<int, bool> cache;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(dev);
+  if (it == cache.end() && capture != cudaStreamCaptureStatusNone) return false;
+  if (!cc) cc = ccOf();
+  if ((cc != 89 && cc != 120 && cc != 121) || !fp8Attn()) return false;
+  if (it == cache.end()) {
+    int major, minor, maxSmem;
+    if (!checked(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev)) ||
+        !checked(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev)) ||
+        !checked(cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) ||
+        major * 10 + minor != cc) return false;  // ccOf() is process-wide
+    static LF_TLS const bool hooked = (FORGET_HOOKS.push_back([] {
+      std::lock_guard<std::mutex> guard(mu);
+      cache.clear();
+      loopStart();
+    }), true);
+    (void)hooked;
+    const KernelChecks check{cc, maxSmem};
+    it = cache.emplace(dev, attnReady(check) && pairReady(check) && transReady(check)).first;
+  }
+  return it->second && (packDevice < 0 || packDevice == dev);
+}
+
+// The ordinary batch covers neither the two padded biases nor optional single-track logits.
+// Reject a cold capture before allocating planes, arming the single track or writing the pair.
+inline bool captureReady(const std::string& pre, int n, bool pending) {
+  RelaxedCaptureGuard guard;
+  if (!guard.active) return false;
+  cudaStreamCaptureStatus capture;
+  if (!checked(cudaStreamIsCapturing(STREAM, &capture))) return false;
+  if (capture == cudaStreamCaptureStatusNone) {
+    int dev;
+    if (!checked(cudaGetDevice(&dev)) || (packDevice >= 0 && packDevice != dev)) return false;
+    packDevice = dev;
+    return true;
+  }
+  if (pending || capture != cudaStreamCaptureStatusActive || packDevice < 0 || !fl90::pvOvfSlot()) return false;
+  const std::string name = "ada384.planes";
+  const auto slot = SCRATCH.find(SCRATCH_NS ? SCRATCH_NS + name : heldAs(name));
+  if (slot == SCRATCH.end() || !slot->second.first || slot->second.second < roomOf(n).bytes) return false;
+  const auto& weights = packs();
+  for (const char* suffix : { ".pairAttention1", ".pairAttention2" }) {
+    const auto w = paddedColumns(pre + suffix + ".pairBiasProjection", C, HEADS, 16);
+    if (!weights.count(w + "~ada384b")) return false;
+  }
+  const bool heads = TRANS_HEADS.arm && TRANS_HEADS.rows == (size_t)n * n && !TRANS_HEADS.made;
+  return !heads || weights.count(pre + ".singlePairLogitsProjection~ada384b");
+}
+#endif
 }  // namespace ada384
 #endif

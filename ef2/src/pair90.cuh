@@ -4276,6 +4276,21 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
 // Bit-exact 16-bit (0 FP8), supports plain 2x64 (EDGE=false) and 8x16 right-edge (EDGE=true), TIK=1024 (EF2) or 512 (Chai-1).
 constexpr int F16_SMEM = 2 * 64 * CZ * 2 + BMT * CZ * 2 + 3 * 32768 + 256;
 static_assert(F16_SMEM <= 232448, "triOutTrans90F16K shared memory over sm_90's 227 KB");
+#ifndef LF_TRI90_F16_L2H
+#define LF_TRI90_F16_L2H 0  // L2 evict_first on streaming X/Z/O + evict_last(0.5) on reused weights W/W1/W2 (0-BYTE exact)
+#endif
+#if LF_TRI90 && LF_TRI90_F16_L2H
+T90_DEVI uint64_t f16_evict_first() { uint64_t pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
+T90_DEVI uint64_t f16_evict_last05() { uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 0.5;\n" : "=l"(pol)); return pol; }
+T90_DEVI void f16_tma3_h(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+T90_DEVI void f16_tma3s_h(const CUtensorMap* m, const void* src, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n"
+               :: "l"(m), "r"(smem_u32(src)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+#endif
 
 template <class P, int TIK = TI>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_constant__ P p) {
@@ -4294,6 +4309,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
+#if LF_TRI90_F16_L2H
+  const uint64_t polF = f16_evict_first(), polL = f16_evict_last05();
+#endif
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
   if (tid == 0) {
     mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG); mbar_init(xRead, 1);
@@ -4323,7 +4341,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
             for (int c = 0; c < NCWG; ++c) {
               uint64_t* ready = c ? xRead : xFull;
               mbar_expect(ready, 32768);
-              for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * 32768 + cb * 8192, &p.tm_xe, ready, j0, i0 + p.eh / 2 * c, 64 * cb);
+              for (int cb = 0; cb < 4; ++cb)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(sX + c * 32768 + cb * 8192, &p.tm_xe, ready, j0, i0 + p.eh / 2 * c, 64 * cb, polF);
+#else
+              tma_load_3d(sX + c * 32768 + cb * 8192, &p.tm_xe, ready, j0, i0 + p.eh / 2 * c, 64 * cb);
+#endif
             }
             continue;
           }
@@ -4333,7 +4356,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
         for (int c = 0; c < NCWG; ++c) {
           uint64_t* ready = c ? xRead : xFull;
           mbar_expect(ready, 32768);
-          for (int cb = 0; cb < 4; ++cb) tma_load_3d(sX + c * 32768 + cb * 8192, &p.tm_x, ready, j0, i0 + c, 64 * cb);
+          for (int cb = 0; cb < 4; ++cb)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(sX + c * 32768 + cb * 8192, &p.tm_x, ready, j0, i0 + c, 64 * cb, polF);
+#else
+              tma_load_3d(sX + c * 32768 + cb * 8192, &p.tm_x, ready, j0, i0 + c, 64 * cb);
+#endif
         }
       }
     } else if (warp == 0 && lane == 0) {
@@ -4346,14 +4374,24 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
           if (at.edge) {
             const int i0 = at.i0, j0 = at.j0;
 #pragma unroll
-            for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_ze, zFull, 64 * kc, j0, i0);
+            for (int kc = 0; kc < 4; ++kc)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(sZ + kc * CHUNK_BYTES, &p.tm_ze, zFull, 64 * kc, j0, i0, polF);
+#else
+              tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_ze, zFull, 64 * kc, j0, i0);
+#endif
             continue;
           }
         }
         const TileAt whole = tileAt(tile, p.half0, p.tiles_j);
         const int i0 = whole.i0, j0 = whole.j0;
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_z, zFull, 64 * kc, j0, i0);
+        for (int kc = 0; kc < 4; ++kc)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(sZ + kc * CHUNK_BYTES, &p.tm_z, zFull, 64 * kc, j0, i0, polF);
+#else
+              tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_z, zFull, 64 * kc, j0, i0);
+#endif
       }
     } else if (warp == 1 && lane == 0) {
       uint32_t p1c = 0;
@@ -4367,7 +4405,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
             uint8_t* dst = sW + s * 32768;
             mbar_expect(p1Full + s, 32768);
 #pragma unroll
-            for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 8192, &p.tm_w, p1Full + s, 64 * kc, 64 * b, 0);
+            for (int kc = 0; kc < 4; ++kc)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(dst + kc * 8192, &p.tm_w, p1Full + s, 64 * kc, 64 * b, 0, polL);
+#else
+              tma_load_3d(dst + kc * 8192, &p.tm_w, p1Full + s, 64 * kc, 64 * b, 0);
+#endif
             ++p1c;
           }
           {
@@ -4376,7 +4419,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
             uint8_t* dst = sW + s * 32768;
             mbar_expect(p1Full + s, 32768);
 #pragma unroll
-            for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 8192, &p.tm_w, p1Full + s, 64 * kc, CZ + 64 * b, 0);
+            for (int kc = 0; kc < 4; ++kc)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(dst + kc * 8192, &p.tm_w, p1Full + s, 64 * kc, CZ + 64 * b, 0, polL);
+#else
+              tma_load_3d(dst + kc * 8192, &p.tm_w, p1Full + s, 64 * kc, CZ + 64 * b, 0);
+#endif
             ++p1c;
           }
         }
@@ -4386,14 +4434,28 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
           if (u > 0) mbar_wait(wEmpty + 0, (u - 1) & 1);
           mbar_expect(wFull + 0, 32768);
 #pragma unroll
-          for (int kc = 0; kc < 4; ++kc) tma_load_3d(sW + kc * 8192, &p.tm_w1, wFull + 0, 64 * kc, 64 * j, 0);
+          for (int kc = 0; kc < 4; ++kc)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(sW + kc * 8192, &p.tm_w1, wFull + 0, 64 * kc, 64 * j, 0, polL);
+#else
+              tma_load_3d(sW + kc * 8192, &p.tm_w1, wFull + 0, 64 * kc, 64 * j, 0);
+#endif
           if (u > 0) mbar_wait(wEmpty + 1, (u - 1) & 1);
           mbar_expect(wFull + 1, 32768);
 #pragma unroll
-          for (int kc = 0; kc < 4; ++kc) tma_load_3d(sW + 32768 + kc * 8192, &p.tm_w1, wFull + 1, 64 * kc, TIK + 64 * j, 0);
+          for (int kc = 0; kc < 4; ++kc)
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(sW + 32768 + kc * 8192, &p.tm_w1, wFull + 1, 64 * kc, TIK + 64 * j, 0, polL);
+#else
+              tma_load_3d(sW + 32768 + kc * 8192, &p.tm_w1, wFull + 1, 64 * kc, TIK + 64 * j, 0);
+#endif
           if (u > 0) mbar_wait(wEmpty + 2, (u - 1) & 1);
           mbar_expect(wFull + 2, 32768);
-          tma_load_3d(sW + 65536, &p.tm_w2, wFull + 2, 64 * j, 0, 0);
+#if LF_TRI90_F16_L2H
+              f16_tma3_h(sW + 65536, &p.tm_w2, wFull + 2, 64 * j, 0, 0, polL);
+#else
+              tma_load_3d(sW + 65536, &p.tm_w2, wFull + 2, 64 * j, 0, 0);
+#endif
         }
       }
     }
@@ -4634,14 +4696,29 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
         if constexpr (EDGE) {
           if (isEdge) {
 #pragma unroll
-            for (int sl = 0; sl < 4; ++sl) tma_store_3d(&p.tm_oe, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + p.eh / 2 * cw);
+            for (int sl = 0; sl < 4; ++sl)
+#if LF_TRI90_F16_L2H
+            f16_tma3s_h(&p.tm_oe, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + p.eh / 2 * cw, polF);
+#else
+            tma_store_3d(&p.tm_oe, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + p.eh / 2 * cw);
+#endif
           } else {
 #pragma unroll
-            for (int sl = 0; sl < 4; ++sl) tma_store_3d(&p.tm_o, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + cw);
+            for (int sl = 0; sl < 4; ++sl)
+#if LF_TRI90_F16_L2H
+            f16_tma3s_h(&p.tm_o, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + cw, polF);
+#else
+            tma_store_3d(&p.tm_o, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + cw);
+#endif
           }
         } else {
 #pragma unroll
-          for (int sl = 0; sl < 4; ++sl) tma_store_3d(&p.tm_o, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + cw);
+          for (int sl = 0; sl < 4; ++sl)
+#if LF_TRI90_F16_L2H
+            f16_tma3s_h(&p.tm_o, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + cw, polF);
+#else
+            tma_store_3d(&p.tm_o, sW + sl * 16384 + cw * 8192, 64 * sl, j0, i0 + cw);
+#endif
         }
         tma_commit();
       }

@@ -32,7 +32,7 @@ __device__ __forceinline__ void w4Stcs8(void* dst, const uint2& v) {
 __device__ __forceinline__ uint2 w4Ldcs8(const void* src) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   uint2 r;
-  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(src));
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(src) ADA384_SM12_CLOBBER);
   return r;
 #else
   return *reinterpret_cast<const uint2*>(src);
@@ -82,7 +82,7 @@ __device__ __forceinline__ int w4SwEmit64(int r, int col) {
 }
 __device__ __forceinline__ void w4PrefetchL2(const void* p) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+  asm volatile("prefetch.global.L2 [%0];" :: "l"(p) ADA384_SM12_CLOBBER);
 #else
   (void)p;
 #endif
@@ -169,8 +169,7 @@ __device__ __forceinline__ void w4Ldsm4(uint32_t* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_ADA384 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208
-#define W4_SM89 1
+#if ADA384_DEV_ARCH
 __device__ __forceinline__ void w4Mma8h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -190,7 +189,6 @@ __device__ __forceinline__ unsigned short w4ScalePackE4m3x2(uint32_t h2u, __half
   return d;
 }
 #else
-#define W4_SM89 0
 __device__ __forceinline__ void w4Mma8h(uint32_t*, const uint32_t*, uint32_t, uint32_t) {}
 __device__ __forceinline__ uint32_t w4F4ToE4m3(float, float, float, float) { return 0; }
 __device__ __forceinline__ unsigned short w4F2ToE4m3(float, float) { return 0; }
@@ -247,11 +245,16 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
                                 F8* __restrict__ aOut, F8* __restrict__ bOut, F8* __restrict__ t2Out,
                                 const F8* __restrict__ Wh8, const float* __restrict__ hInv,
                                 const float* __restrict__ extraBias, unsigned* ovf) {
-#if W4_SM89
-  constexpr int C = 384, WARPS = 16, R = 128, NTH = 512;
+#if ADA384_DEV_ARCH
+  constexpr int C = 384, NTH = 512;
   constexpr int OS_STRIDE = 392;
   constexpr bool kL2PinPair = std::is_same_v<PT, __nv_bfloat16>;
   extern __shared__ __align__(16) unsigned char smem[];  // 101376 B (99 KB)
+  // Keep thread-index arithmetic local to each phase on SM12.
+  auto phaseTid = []() {
+    if constexpr (ADA384_SM12_DEV) { return w4ReloadI32((int)threadIdx.x); }
+    return (int)threadIdx.x;
+  };
   auto iqIdx = []() -> int {
     int r;
     asm volatile("mad.lo.s32 %0, %1, 16, %2;" : "=r"(r) : "r"((int)blockIdx.z), "r"((int)blockIdx.x));
@@ -262,7 +265,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
   // Padding rows (iq >= n): zero aOut and bOut with 128B full cache-line stores and exit immediately!
   if constexpr (DO_NEXT_TRI) {
     if (iqIdx() >= n) {
-      const int tid = (int)threadIdx.x;
+      const int tid = phaseTid();
       const int iq = iqIdx(), jq0 = (int)blockIdx.y * 128;
       int seg = tid & 7;      // 0..7 -> 8 * 16B = 128B full cache line!
       int cStart = tid >> 3;  // 0..63 -> 64 channels/iter x 6 = 384 channels!
@@ -283,7 +286,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
 
   // ---- Scope 1: Phase 0a (g8Col 1x128) + 0b (Wo GEMM) + 0c (2-half OsG -> pair RMW + LN -> Xs) ----
   {
-    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int tid = phaseTid(), warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
     const int iq  = iqIdx();
     const int jq0 = (int)blockIdx.y * 128;
     const int wOff0 = w4Sw64b(tid >> 2, (tid & 3) << 4);
@@ -510,7 +513,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
 
   // ---- Scope 2 + Scope 3: Pair Transition + 4-Quarter Epilogue (pair RMW + Heads + Xs_next) ----
   {
-    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int tid = phaseTid(), warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
     const int NTILES = I / 64;
     const int wm = warp >> 2, wn = warp & 3;
     uint32_t acc[2][12][2] = {};
@@ -1245,7 +1248,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
 
   // ---- Scope 4: Phase 4 — 16-Warp (tSub=2, wm4=4, wn2=2) Next-Block Outgoing triIn (128B coalesced aOut/bOut!) ----
   {
-    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int tid = phaseTid(), warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
     const int iq  = iqIdx();
     const int jq0 = (int)blockIdx.y * 128;
     const int wOff0 = w4Sw64b(tid >> 2, (tid & 3) << 4);
@@ -1371,7 +1374,6 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
       }
       check(ovf, accN);
       if (tp < 6) {
-        F8* Es = reinterpret_cast<F8*>(smem + 52224);  // [128 arr: 64 aOut + 64 bOut][128 jq] = 16 KB
         unsigned char* EsU8 = smem + 52224;
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
@@ -1564,6 +1566,17 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
 #endif
 }
 
+constexpr size_t TRANS_BYTES = 101376;
+#if LF_ADA384_SM12
+bool transReady(const KernelChecks& check) {
+  return check.probe(ada384ProbeK) &&
+         check.kernel(packFusedTransW1_8K, 256) && check.kernel(packFusedTransW2_8K, 256) &&
+         check.kernel(fusedPairTransTriIn8_1x128_384K<__nv_bfloat16, false, false, false, false>, 512, TRANS_BYTES) &&
+         check.kernel(fusedPairTransTriIn8_1x128_384K<__nv_bfloat16, false, true, false, false>, 512, TRANS_BYTES) &&
+         check.kernel(fusedPairTransTriIn8_1x128_384K<__nv_bfloat16, true, false, false, false>, 512, TRANS_BYTES) &&
+         check.kernel(fusedPairTransTriIn8_1x128_384K<__nv_bfloat16, true, true, false, false>, 512, TRANS_BYTES);
+}
+#else
 // (a kernel whose shared memory was refused must not be launched)
 template <class K>
 static void smem(K k, bool& done, size_t bytes) {
@@ -1573,6 +1586,7 @@ static void smem(K k, bool& done, size_t bytes) {
   }
   done = true;
 }
+#endif
 
 void packW1(const half* W, F8* out, int I, float s, cudaStream_t st) {
   packFusedTransW1_8K<<<(unsigned)(((size_t)C * 2 * I + 255) / 256), 256, 0, st>>>(W, out, C, I, s);
@@ -1582,11 +1596,13 @@ void packW2(const half* W, F8* out, int I, float s, cudaStream_t st) {
 }
 void colOutTrans(const F8* out, const F8* Wo, float alphaO, float* pair, const float* sc, const float* of, const F8* W1, const F8* W2, int n, int np, int I,
                  float a1, float a2, const Heads& h, const Next& x, unsigned* ovf, cudaStream_t s) {
-  constexpr size_t bytes = 101376;
+  constexpr size_t bytes = TRANS_BYTES;
   auto go = [&](auto H, auto T) {
     constexpr bool HD = decltype(H)::value, TI = decltype(T)::value;
+#if !LF_ADA384_SM12
     static thread_local bool done = false;
     smem(fusedPairTransTriIn8_1x128_384K<__nv_bfloat16, HD, TI, false, false>, done, bytes);
+#endif
     const int m = TI ? np : n;
     fusedPairTransTriIn8_1x128_384K<__nv_bfloat16, HD, TI, false, false><<<dim3(16, (m + 127) / 128, (m + 15) / 16), 512, bytes, s>>>(
       out, Wo, alphaO, pair, sc, of, W1, W2, n, m, TI ? (size_t)np * np : 0, I, a1, a2, h.sc, h.of, h.out, 16, x.mask, x.sc, x.of, x.W, x.alpha, x.a, x.b, x.t2,

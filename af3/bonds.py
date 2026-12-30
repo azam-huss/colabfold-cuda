@@ -272,15 +272,22 @@ def bond_geometry(pdb, conformers, components):
         if carbon is None or nitrogen is None:
             continue
         seen = distance(carbon, nitrogen)
-        if seen <= PEPTIDE_BROKEN:               # a chain break is not a wrong bond length
+        if not math.isfinite(seen) or seen <= PEPTIDE_BROKEN:  # a chain break is not a wrong bond length
             classes["peptide"].append(seen - PEPTIDE_ANGSTROMS)
     return {k: (math.sqrt(sum(v * v for v in vs) / len(vs)) if vs else None, len(vs)) for k, vs in classes.items()}
 
 
 def to_fixed3(x):
     """JavaScript's toFixed(3): the nearer of two neighbours, the larger on an exact tie."""
-    from decimal import Decimal, ROUND_HALF_UP
-    return str(Decimal(x).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+    if math.isnan(x):
+        return "NaN"
+    if math.isinf(x):
+        return "Infinity" if x > 0 else "-Infinity"
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    try:
+        return str(Decimal(x).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+    except InvalidOperation:
+        return str(x)
 
 
 def bond_report(result):

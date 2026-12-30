@@ -249,6 +249,16 @@ def run(name, model, inputs, fold, ref, codes=None):
     return got
 
 
+def _stop_server(server):
+    if server.poll() is None:
+        server.terminate()
+    try:
+        server.wait(60)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+
+
 def served_seeds():
     """🔴 A RESIDENT SERVER MUST FOLD A JOB AT THAT JOB'S --seed: it parsed the flag and then folded at its own
     start-up seed, so two folds of one input at two seeds were one fold (fixed 2026-10-30). Every case above runs
@@ -256,60 +266,64 @@ def served_seeds():
     each fold handed to it with `--server=<dir>` - and the third fold, seed 1 again, must also be a fresh fold's.
     Returns a problem, or None."""
     binary, serve = os.path.join(REPO, "cf-af3"), os.path.join(TMP, "served-seeds")
+    shutil.rmtree(serve, ignore_errors=True)
     for tag in ("a", "b", "c", "cold"):
         stale = os.path.join(TMP, f"served-seed-{tag}.pdb")
         if os.path.exists(stale):
             os.remove(stale)
-    log = open(os.path.join(TMP, "served-seeds.log"), "w")
-    server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25"], stdout=log, stderr=subprocess.STDOUT)
-    try:
-        ready = False
-        for _ in range(600):
-            with open(log.name) as lf:
-                ready = "serving" in lf.read()
-            if server.poll() is not None or ready:
-                break
-            time.sleep(0.1)
-        if server.poll() is not None:
-            with open(log.name) as lf:
-                return "the resident server did not start: " + lf.read().strip()[-200:]
-        if not ready:
-            with open(log.name) as lf:
-                return "the resident server timed out before serving: " + lf.read().strip()[-200:]
-        out = {}
+    log_path = os.path.join(TMP, "served-seeds.log")
+    with open(log_path, "w") as log:
+        server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25"], stdout=log, stderr=subprocess.STDOUT)
         try:
-            for tag, seed in (("a", 1), ("b", 2), ("c", 1)):
-                pdb = os.path.join(TMP, f"served-seed-{tag}.pdb")
-                subprocess.run([binary, f"--server={serve}", f"--sequence={SEQ_6MRR}", f"--seed={seed}", f"--out={pdb}"],
+            ready = False
+            for _ in range(600):
+                with open(log_path) as lf:
+                    ready = "serving" in lf.read()
+                if server.poll() is not None or ready:
+                    break
+                time.sleep(0.1)
+            if server.poll() is not None:
+                with open(log_path) as lf:
+                    return "the resident server did not start: " + lf.read().strip()[-200:]
+            if not ready:
+                with open(log_path) as lf:
+                    return "the resident server timed out before serving: " + lf.read().strip()[-200:]
+            out = {}
+            try:
+                for tag, seed in (("a", 1), ("b", 2), ("c", 1)):
+                    pdb = os.path.join(TMP, f"served-seed-{tag}.pdb")
+                    subprocess.run([binary, f"--server={serve}", f"--sequence={SEQ_6MRR}", f"--seed={seed}", f"--out={pdb}"],
+                                   check=True, capture_output=True)
+                    if not os.path.exists(pdb):
+                        return f"served-seeds fold did not write {pdb}"
+                    with open(pdb) as f:
+                        out[tag] = [l for l in f if l.startswith("ATOM")]
+                    if not out[tag]:
+                        return f"served-seeds fold wrote no ATOM records to {pdb}"
+                cold = os.path.join(TMP, "served-seed-cold.pdb")
+                subprocess.run([binary, f"--sequence={SEQ_6MRR}", "--steps=25", "--seed=1", f"--out={cold}"],
                                check=True, capture_output=True)
-                if not os.path.exists(pdb):
-                    return f"served-seeds fold did not write {pdb}"
-                with open(pdb) as f:
-                    out[tag] = [l for l in f if l.startswith("ATOM")]
-            cold = os.path.join(TMP, "served-seed-cold.pdb")
-            subprocess.run([binary, f"--sequence={SEQ_6MRR}", "--steps=25", "--seed=1", f"--out={cold}"],
-                           check=True, capture_output=True)
-            if not os.path.exists(cold):
-                return f"served-seeds fold did not write {cold}"
-            with open(cold) as f:
-                cold_atoms = [l for l in f if l.startswith("ATOM")]
-        except subprocess.CalledProcessError as e:
-            detail = (e.stdout or b"") + (e.stderr or b"")
-            if isinstance(detail, bytes):
-                detail = detail.decode("utf-8", errors="replace")
-            detail = detail.strip()[-200:]
-            return f"served-seeds fold failed (exit {e.returncode})" + (f": {detail}" if detail else "")
-        if out["a"] == out["b"]:
-            return "seeds 1 and 2 folded the same structure on the resident server"
-        if out["a"] != out["c"]:
-            return "seed 1 folded twice on the resident server came back different"
-        if out["a"] != cold_atoms:
-            return "seed 1 on the resident server is not a fresh process's seed 1"
-        return None
-    finally:
-        server.terminate()
-        server.wait()
-        log.close()
+                if not os.path.exists(cold):
+                    return f"served-seeds fold did not write {cold}"
+                with open(cold) as f:
+                    cold_atoms = [l for l in f if l.startswith("ATOM")]
+                if not cold_atoms:
+                    return f"served-seeds fold wrote no ATOM records to {cold}"
+            except subprocess.CalledProcessError as e:
+                detail = (e.stdout or b"") + (e.stderr or b"")
+                if isinstance(detail, bytes):
+                    detail = detail.decode("utf-8", errors="replace")
+                detail = detail.strip()[-200:]
+                return f"served-seeds fold failed (exit {e.returncode})" + (f": {detail}" if detail else "")
+            if out["a"] == out["b"]:
+                return "seeds 1 and 2 folded the same structure on the resident server"
+            if out["a"] != out["c"]:
+                return "seed 1 folded twice on the resident server came back different"
+            if out["a"] != cold_atoms:
+                return "seed 1 on the resident server is not a fresh process's seed 1"
+            return None
+        finally:
+            _stop_server(server)
 
 
 def command_seeds():
@@ -321,7 +335,17 @@ def command_seeds():
     root = os.path.join(TMP, "command-seeds")
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root)
-    atoms = lambda pdb: [l for l in open(pdb) if l.startswith("ATOM")]
+
+    def read_atoms(name):
+        pdb = os.path.join(root, name)
+        if not os.path.exists(pdb):
+            return None, f"command-seeds fold did not write {pdb}"
+        with open(pdb) as f:
+            rows = [l for l in f if l.startswith("ATOM")]
+        if not rows:
+            return None, f"command-seeds fold wrote no ATOM records to {pdb}"
+        return rows, None
+
     def fold(*args):
         p = subprocess.run([binary, *args], capture_output=True, text=True)
         if p.returncode:
@@ -330,37 +354,45 @@ def command_seeds():
         for seed in (1, 7):
             fold(f"--job={job}", "--steps=25", f"--seed={seed}", f"--out={root}/cold{seed}.pdb")
         lines = os.path.join(root, "lines.txt")
-        open(lines, "w").write(f"{root}/batch1.pdb --job={job}\n{root}/batch7.pdb --job={job} --seed=7\n")
+        with open(lines, "w") as f:
+            f.write(f"{root}/batch1.pdb --job={job}\n{root}/batch7.pdb --job={job} --seed=7\n")
         fold(f"--batch={lines}", "--steps=25", "--seed=1")
         serve = os.path.join(root, "q")
-        log = open(os.path.join(root, "server.log"), "w")
-        server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25", "--seed=1"], stdout=log, stderr=subprocess.STDOUT)
-        try:
-            ready = False
-            for _ in range(600):
-                with open(log.name) as lf:
-                    ready = "serving" in lf.read()
-                if server.poll() is not None or ready:
-                    break
-                time.sleep(0.1)
-            if server.poll() is not None:
-                with open(log.name) as lf:
-                    return "the resident server did not start: " + lf.read().strip()[-200:]
-            if not ready:
-                with open(log.name) as lf:
-                    return "the resident server timed out before serving: " + lf.read().strip()[-200:]
-            fold(f"--server={serve}", f"--job={job}", f"--out={root}/served1.pdb")
-        finally:
-            server.terminate()
-            server.wait()
-            log.close()
+        log_path = os.path.join(root, "server.log")
+        with open(log_path, "w") as log:
+            server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25", "--seed=1"], stdout=log, stderr=subprocess.STDOUT)
+            try:
+                ready = False
+                for _ in range(600):
+                    with open(log_path) as lf:
+                        ready = "serving" in lf.read()
+                    if server.poll() is not None or ready:
+                        break
+                    time.sleep(0.1)
+                if server.poll() is not None:
+                    with open(log_path) as lf:
+                        return "the resident server did not start: " + lf.read().strip()[-200:]
+                if not ready:
+                    with open(log_path) as lf:
+                        return "the resident server timed out before serving: " + lf.read().strip()[-200:]
+                fold(f"--server={serve}", f"--job={job}", f"--out={root}/served1.pdb")
+            finally:
+                _stop_server(server)
     except RuntimeError as e:
         return str(e)
-    if atoms(f"{root}/batch1.pdb") != atoms(f"{root}/cold1.pdb"):
+    loaded = {}
+    for key in ("cold1", "cold7", "batch1", "batch7", "served1"):
+        rows, err = read_atoms(f"{key}.pdb")
+        if err:
+            return err
+        loaded[key] = rows
+    if loaded["cold1"] == loaded["cold7"]:
+        return "seeds 1 and 7 folded the same structure in cold --job folds"
+    if loaded["batch1"] != loaded["cold1"]:
         return "--batch --seed=1 over a job with modelSeeds is not the cold --job --seed=1 fold"
-    if atoms(f"{root}/batch7.pdb") != atoms(f"{root}/cold7.pdb"):
+    if loaded["batch7"] != loaded["cold7"]:
         return "a --batch line's own --seed=7 did not win over the command's --seed=1"
-    if atoms(f"{root}/served1.pdb") != atoms(f"{root}/cold1.pdb"):
+    if loaded["served1"] != loaded["cold1"]:
         return "a job with modelSeeds on a --serve --seed=1 server is not the cold --job --seed=1 fold"
     return None
 
@@ -427,7 +459,7 @@ def main():
     if os.path.exists(BASELINE):
         with open(BASELINE, encoding="utf-8") as f:
             base = json.load(f)
-    failed = 0
+    failed, recorded = 0, 0
     for case in folds:
         name, model, inputs, fold, ref = case[:5]
         codes = case[5] if len(case) > 5 else None
@@ -453,6 +485,7 @@ def main():
             failed += not ok
         if write and "error" not in got:
             base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic", "affinity", "binder") if k in got}
+            recorded += 1
         extra = "".join(f"{cls} {got[cls]:.3f}  " for cls in ("ligand", "nucleic") if cls in got)
         if "affinity" in got: extra += f"log10 IC50 {got['affinity']:.4f}  p {got['binder']:.4f}  "
         rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
@@ -479,7 +512,7 @@ def main():
     if write:
         if failed:
             print(f"not writing {BASELINE} ({failed} case(s) failed)")
-        else:
+        elif recorded:
             tmp = BASELINE + ".part"
             try:
                 with open(tmp, "w", encoding="utf-8") as f:

@@ -6,18 +6,99 @@
 
 namespace be2 {
 
+// Validate job geometry and token/atom index maps once at the job boundary (and defensively in rowMaps/denoiseVjp)
+// so malformed inputs fail cleanly via lfFailJob before any GPU kernel writes or reads out of bounds.
+inline void validateJobInputs(int T, int N) {
+  if (T <= 0 || N < WQ || (N % WQ) != 0 || (size_t)T >= (size_t)INT_MAX / 2)
+    lfFailJob("BioEmu2: invalid job geometry (T=" + std::to_string(T) + " N=" + std::to_string(N) +
+              ", requires T>0 and N a positive multiple of " + std::to_string(WQ) + ")");
+  auto checkEntry = [&](const char* key, char kind, size_t minLen) {
+    auto it = M.index.find(key);
+    if (it == M.index.end() || it->second.kind != kind || it->second.length < minLen)
+      lfFailJob(std::string("BioEmu2: missing, wrong-kind, or truncated ") + key +
+                " (need kind '" + kind + "' and len >= " + std::to_string(minLen) + ")");
+  };
+  checkEntry("token_idx_at_atom", 'i', (size_t)N);
+  checkEntry("atom_pad_mask", 'i', (size_t)N);
+  checkEntry("atom_mask", 'i', (size_t)N);
+  checkEntry("token_center_atom_index", 'i', (size_t)T);
+  checkEntry("token_pad_mask", 'i', (size_t)T);
+  const int* tok = M.i("token_idx_at_atom");
+  const int* pad = M.i("atom_pad_mask");
+  const int* centre = M.i("token_center_atom_index");
+  for (int i = 0; i < N; ++i) {
+    if (pad[i] && (tok[i] < 0 || tok[i] >= T))
+      lfFailJob("BioEmu2: token_idx_at_atom[" + std::to_string(i) + "]=" + std::to_string(tok[i]) +
+                " is outside [0, " + std::to_string(T) + ")");
+  }
+  for (int t = 0; t < T; ++t) {
+    const int c = centre[t];
+    if (c < 0 || c >= N || !pad[c] || tok[c] != t)
+      lfFailJob("BioEmu2: token_center_atom_index[" + std::to_string(t) + "]=" + std::to_string(c) +
+                " must reference a live atom of token " + std::to_string(t) + " in [0, " + std::to_string(N) + ")");
+  }
+}
+
+inline void validateMsaInputs(int T, int S, int nValidRows) {
+  if (T <= 0 || T > INT_MAX / 32 || S <= 0 || S > INT_MAX / 32 || nValidRows <= 0 || nValidRows > S) {
+    lfFailJob("BioEmu2: invalid MSA geometry (T=" + std::to_string(T) + " S=" + std::to_string(S) +
+              " n_valid_rows=" + std::to_string(nValidRows) + ")");
+  }
+  const size_t Tp = ((size_t)T + 7u) & ~size_t(7u);
+  if ((size_t)S > (size_t)INT_MAX / Tp) {
+    lfFailJob("BioEmu2: invalid MSA geometry (T=" + std::to_string(T) + " S=" + std::to_string(S) +
+              " n_valid_rows=" + std::to_string(nValidRows) + ")");
+  }
+  const size_t st = (size_t)S * (size_t)T;
+  auto checkEntry = [&](const char* key, char kind) {
+    auto it = M.index.find(key);
+    if (it == M.index.end() || it->second.kind != kind || it->second.length < st)
+      lfFailJob(std::string("BioEmu2: missing, wrong-kind, or truncated ") + key +
+                " (need kind '" + kind + "' and len >= " + std::to_string(st) + ")");
+  };
+  checkEntry("msa", 'i');
+  checkEntry("has_deletion", 'i');
+  checkEntry("msa_paired", 'i');
+  checkEntry("deletion_value", 't');
+  const int* msa = M.i("msa");
+  for (size_t k = 0; k < st; ++k) {
+    if (msa[k] < 0 || msa[k] >= 33)
+      lfFailJob("BioEmu2: msa[" + std::to_string(k) + "]=" + std::to_string(msa[k]) + " is outside [0, 33)");
+  }
+}
+
 // the row maps of `samples` stacked samples: each atom to its token's conditioning row (padding to zero row T), each
 // token to its own
-struct RowMaps { int samples = 0; int* atomTok = nullptr; int* tok = nullptr; };
+struct RowMaps { int samples = 0; int T = 0; int N = 0; int* atomTok = nullptr; int* tok = nullptr; bool canonicalAtomTok = false; };
 inline RowMaps ROW_MAPS;
 inline const RowMaps& rowMaps(int samples, int T, int N) {
-  if (ROW_MAPS.samples == samples && ROW_MAPS.atomTok) return ROW_MAPS;
-  if (ROW_MAPS.atomTok) { CK(cudaFree(ROW_MAPS.atomTok)); CK(cudaFree(ROW_MAPS.tok)); }
+  if (ROW_MAPS.samples == samples && ROW_MAPS.T == T && ROW_MAPS.N == N && ROW_MAPS.atomTok) return ROW_MAPS;
+  validateJobInputs(T, N);
   const int* tok = M.i("token_idx_at_atom");
+  const int* pad = M.i("atom_pad_mask");
+  std::vector<int> atomRow((size_t)N);
+  bool canonical = true;
+  for (int i = 0; i < N; ++i) {
+    if (pad[i]) {
+      atomRow[i] = tok[i];
+    } else {
+      // Unconditionally map padding atoms to zero conditioning row T so malformed tok[i] cannot read OOB;
+      // mark canonical only when padding atoms also carry tok[i] < 0.
+      if (tok[i] >= 0) canonical = false;
+      atomRow[i] = T;
+    }
+  }
   std::vector<int> a((size_t)samples * N), t((size_t)samples * T);
-  for (size_t r = 0; r < a.size(); ++r) a[r] = tok[r % N] >= 0 ? tok[r % N] : T;   // (a padding atom: the zero row T)
-  for (size_t r = 0; r < t.size(); ++r) t[r] = (int)(r % T);
-  ROW_MAPS = {samples, upload(a.data(), a.size()), upload(t.data(), t.size())};
+  for (size_t r = 0; r < a.size(); ++r) a[r] = atomRow[r % (size_t)N];   // (a padding atom: the zero row T)
+  for (size_t r = 0; r < t.size(); ++r) t[r] = (int)(r % (size_t)T);
+  if (ROW_MAPS.atomTok) {
+    int* oldA = ROW_MAPS.atomTok;
+    int* oldT = ROW_MAPS.tok;
+    ROW_MAPS = {};
+    CK(cudaFree(oldA));
+    CK(cudaFree(oldT));
+  }
+  ROW_MAPS = {samples, T, N, upload(a.data(), a.size()), upload(t.data(), t.size()), canonical};
   return ROW_MAPS;
 }
 inline void forgetRowMaps() {
@@ -321,7 +402,7 @@ __global__ void gatedAddToHalfK(const float* __restrict__ x, const float* __rest
   float4 xv = __ldg(reinterpret_cast<const float4*>(x) + t);
   float4 hv = __ldg(reinterpret_cast<const float4*>(h) + t);
   float4 gv = __ldg(reinterpret_cast<const float4*>(gate) + gr * ldg4 + col4);
-  storeVec4<half>(xh, (int)t,
+  storeVec4<half>(xh, t,
                   xv.x + gv.x * hv.x, xv.y + gv.y * hv.y,
                   xv.z + gv.z * hv.z, xv.w + gv.w * hv.w);
 }
@@ -409,8 +490,17 @@ readoutTailK(const float* __restrict__ h, const float* __restrict__ ah,
 inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, const float* cond = nullptr,
                     int samples = 1, const StepCond* preCond = nullptr) {
   const int T = d.T, N = d.N, Ca = 128, Dt = 768;
+  if (samples <= 0 || samples > 65535 || d.layers <= 0 || d.layers > 16 || T <= 0 || N < WQ || (N % WQ) != 0 ||
+      (size_t)T >= (size_t)INT_MAX / 2 ||
+      (size_t)samples > (size_t)INT_MAX / (size_t)N ||
+      (size_t)samples > ((size_t)INT_MAX - 2 * ((size_t)T + 1)) / (size_t)T) {
+    lfFailJob("BioEmu2: invalid or oversized denoiser batch geometry (samples=" + std::to_string(samples) +
+              " layers=" + std::to_string(d.layers) +
+              " N=" + std::to_string(N) + " T=" + std::to_string(T) + ")");
+  }
   const size_t RN = (size_t)samples * N, RT = (size_t)samples * T;
   const RowMaps& maps = rowMaps(samples, T, N);
+  validateS2QMixerWeights(SM + "layers/coupling/s_to_q_mixer/", -1, d.layers - 1);
   const std::string sc = SM + "single_conditioner/", af = SM + "atom_feature_embedder/";
   const float cIn = 1.f / sqrtf(sigma * sigma + SIGMA_DATA * SIGMA_DATA), t = 0.25f * logf(sigma / SIGMA_DATA);
   const std::string L = SM + "layers/";
@@ -504,21 +594,21 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
               l > 0 ? da : nullptr, preGateA, 2 * Dc + Dt, l == 0 ? thh0 : nullptr);
     if (GEMM_HALF) {
       // s_to_q = [a broadcast | q]; q_to_s = [q centre | a], fused with post-transition gatedAdd directly into adaLN
-      const int Rtok = (int)RT + 2 * (T + 1);
+      const size_t Rtok = RT + 2 * ((size_t)T + 1);
       half* qsh = scratch<half>("be2.dn.qsh", RT * Dc);
-      half* uvb = scratch<half>("be2.s2q.uvb", (size_t)Rtok * 768);
+      half* uvb = scratch<half>("be2.s2q.uvb", Rtok * 768);
       float4* tokStats = scratch<float4>("be2.s2q.tstat", RT);
-      adaLnQ2SK<half><<<(unsigned)((Rtok + 3) / 4), 128, 0, STREAM>>>(q, tAtom, condA + 5 * Ca, 6 * Ca, atomTokDev,
+      adaLnQ2SK<half><<<(unsigned)((Rtok + 3) / 4), 128, 0, STREAM>>>(q, tAtom, condA + 5 * Ca, 6 * Ca, maps.atomTok,
                                                                       a, tTok, condT + 5 * Dt, 6 * Dt, centreDev,
                                                                       qsh, RT, N, T, csc, csc + Dc, 2 * Dc + Dt, maps.tok,
                                                                       uvb, tokStats, cqc, cqc + Dc, 2 * Dc + Ca);
       s2qMixerHalf(a, q, tAtom, condA + 5 * Ca, 6 * Ca, atomTokDev, atomPadDev,
                    dq, RN, N, T, RT, cqc, cqc + Dc, 2 * Dc + Ca, maps.atomTok, cp + "s_to_q_mixer/", l,
-                   uvb, tokStats);
+                   uvb, tokStats, maps.canonicalAtomTok);
       transitionHalf(nullptr, qsh, da, RT, Dc, cp + "q_to_s_mixer/", l, false, false, 0);
     } else {
       float* sqn = scratch<float>("be2.dn.sqn", RN * Dc); float* qsn = scratch<float>("be2.dn.qsn", RT * Dc);
-      adaLnQ2SK<float><<<(unsigned)((RT + 3) / 4), 128, 0, STREAM>>>(q, tAtom, condA + 5 * Ca, 6 * Ca, atomTokDev,
+      adaLnQ2SK<float><<<(unsigned)((RT + 3) / 4), 128, 0, STREAM>>>(q, tAtom, condA + 5 * Ca, 6 * Ca, maps.atomTok,
                                                                      a, tTok, condT + 5 * Dt, 6 * Dt, centreDev,
                                                                      qsn, RT, N, T, csc, csc + Dc, 2 * Dc + Dt, maps.tok);
       adaLnS2QK<float><<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(a, q, tAtom, condA + 5 * Ca, 6 * Ca,

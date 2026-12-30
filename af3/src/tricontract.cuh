@@ -10,6 +10,7 @@
 #include "trimul_mx_rhad64.cuh"
 #include "trimul_pure32_i8.h"
 #include "mx8tri12host.cuh"
+#include "triprod8w_host.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -503,6 +504,13 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
   }
   return cc == 90 ? (e8 ? find(H8) : find(H16)) : (e8 ? find(B8) : find(B16));
 }
+// On 132-SM Hopper with cuBLASLt 13.3.0, keep the 800 x 800 product and widen its row stride to 832.
+// OpenBind-0 at 769..800 tokens rounds to this shape. Leave other library versions on their existing plans.
+inline bool tri8Wide800(int m, int batch) {
+  if (m != 800 || batch != 128 || !LF_TRI_LD_TILES || !LF_TRI_SXM_TILES) return false;
+  static const bool on = ccOf() == 90 && gemm16Sms() == 132 && cublasLtGetVersion() == 130300;
+  return on;
+}
 // The workspace of cuBLASLt's FP8 plans, held from the first eager product on whether that one wants it or not: a captured pass can
 // take a plan its eager pass did not - the triangle's e4m3 product, whose scales the first pass finds - and cannot allocate. At 529
 // to 544 tokens that plan alone wants one, while the eager product there is tc8's own kernel: every --fp8 --approx fold of a
@@ -564,8 +572,11 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
     const int first = lt8Tile(m, n, k, lda, fp8Out, batch);
+    // Try 160 x 128 (e4m3) or 128 x 160 (bf16) first. Keep the old preference if that offer is ineligible.
+    const bool wide = lda == 832 && ldb == lda && ldc == lda && n == m && k == m && tri8Wide800(m, batch) &&
+                      sA == 832LL * 832 && sB == sA && sC == sA && fastAccum && (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_16BF);
     int pick = -1;
-    for (int want : {first, first == 18 ? 20 : 0}) for (int i = 0; i < got && pick < 0; ++i) {
+    for (int want : {wide ? (fp8Out ? 30 : 29) : 0, first, first == 18 ? 20 : 0}) for (int i = 0; i < got && pick < 0; ++i) {
       uint32_t tile = 0, splitk = 1; size_t sz = 0;
       if (want && res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= FP8LT_WS &&
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
@@ -819,6 +830,14 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   if (batch <= 0) return;
 #endif
   if (tc8::contract(np, ldA, csA, ldC, csC, batch, alpha, a, b, p, L)) return;
+#if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
+  // Only batch planes are initialized. Contract and store the full np even
+  // when tc8 accepts a shorter logical L for a different consumer.
+  if (triprod8w::tryLaunchBf16(np, ldA, csA, ldC, csC, np, np, batch, C, alpha, a, b, p, STREAM)) {
+    CK(cudaGetLastError());
+    return;
+  }
+#endif
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
 #if !LF_MX8TRI_LIVE_SM12
   mx8tri12::warm();

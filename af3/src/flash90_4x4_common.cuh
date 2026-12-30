@@ -25,6 +25,28 @@ namespace fl90 {
 #ifndef LF_FL16_SEER_GROUPS
 #define LF_FL16_SEER_GROUPS 0
 #endif
+#ifndef LF_FL_SEER_JOINT
+#define LF_FL_SEER_JOINT 0
+#endif
+#ifndef LF_FL_SEER_WIDE_JOINT
+#define LF_FL_SEER_WIDE_JOINT 0
+#endif
+#if LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT
+// Joint per-item 64-bit tile masks (TAG=5), sharing the 64-word stride of spBuf64.
+// Quads 0..15 start at 4*i; triples 16..25 start at tiles-3-off (covering normal,
+// PAIR8=2, and SplitTail); PAIR8 shared 8-row pair lives at slot 26 (already combined
+// across both 4-row halves with row-diagonal pins folded in). Consumer reads one word.
+struct JointGroups {
+  static constexpr unsigned TAG = 5u;
+  static constexpr int TRIP = 16, PAIR = TRIP + 10;
+  __device__ static __forceinline__ int index(int tiles, int q, bool trip, bool pair) {
+    return pair ? PAIR : (trip ? TRIP + tiles - 3 - q : (q >> 2));
+  }
+  __device__ static __forceinline__ int start(int tiles, int i) {
+    return i == PAIR ? tiles - 2 : (i >= TRIP ? tiles - 3 - (i - TRIP) : 4 * i);
+  }
+};
+#endif
 #if LF_FL16_SEER_WIDE && LF_FL16_SEER_GROUPS
 // D32 gated selector only. Keep the same 64-word stride. One warp writes
 // all possible query groups once, before the host chooses the launch shape.

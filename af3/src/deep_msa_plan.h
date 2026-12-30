@@ -26,6 +26,9 @@
 #ifndef LF_OPM_H16_SM12
 #define LF_OPM_H16_SM12 0
 #endif
+#ifndef LF_OPM_FUSED_WIDE_SM12
+#define LF_OPM_FUSED_WIDE_SM12 0
+#endif
 
 // chai-1's rows a pass: its whole alignment, to chai-lab's FULL_DEPTH (data/dataset/msas/preprocess.py)
 constexpr int CHAI_MSA_DEPTH = 16384;
@@ -35,6 +38,19 @@ constexpr double DEEP_MSA_TIMES = 6, MOL1_DEEP_MSA_TIMES = 11;
 constexpr size_t OPM_OUT80_SMEM = (size_t)3 * ((size_t)128 * 32 + (size_t)32 * 128) * 2;
 constexpr size_t OPM12_MX_SMEM = 84048;
 constexpr size_t OPM12_H16_SMEM = 99920;
+#if LF_OPM_FUSED_WIDE_SM12
+constexpr size_t OPM12_MX_WIDE_SMEM = 91744;
+
+struct WideOpmScratch {
+  size_t lrBytes, sfElems;
+  size_t bytes() const { return lrBytes + sfElems * sizeof(uint32_t); }
+};
+inline WideOpmScratch wideOpmScratch(int n, int S) {
+  const size_t rows = ((size_t(n) + 15) / 16) * 512 + ((size_t(n) + 3) / 4) * 128;
+  const size_t blocks = (size_t(S) + 127) / 128;
+  return {rows * blocks * 128, rows * blocks};
+}
+#endif
 
 // Mirrors the draw-count computation in cpp/featurise/msa_draw.h lf::msaNativeRows().
 // Drift-guarded by af3/test_deep_msa_plan.cpp against lf::msaNativeRows(...).size().
@@ -167,9 +183,15 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
       contractWork = 2.0 * (double)biMin * per * elem + (double)biMin * in.n * in.C * 4.0;
     }
 
-    // GeForce Blackwell (sm_120) single-kernel opm12 replaces opm.Pt/opm.Pp/opm.X when eligible.
-    if (in.fast && S > OPM_SHALLOW && !plainOpm8 && in.cc == 120 && outerCh == 32 && in.C == 128 &&
-        (in.opm12Mx8 || in.opm12H16)) {
+    // GeForce Blackwell (sm_120/sm_121) single-kernel opm12 replaces opm.Pt/opm.Pp/opm.X when eligible.
+    const bool opm12Eligible = in.fast && S > OPM_SHALLOW && !plainOpm8 && outerCh == 32;
+#if LF_OPM_FUSED_WIDE_SM12
+    // runWide always packs both operands. Reserve the larger of that allocation and
+    // the chunked fallback, which can still run if the device or weight probe declines.
+    if (opm12Eligible && (in.cc == 120 || in.cc == 121) && validOutC && in.C != 128 && in.opm12Mx8)
+      contractWork = std::max(contractWork, (double)wideOpmScratch(in.n, S).bytes());
+#endif
+    if (opm12Eligible && in.cc == 120 && in.C == 128 && (in.opm12Mx8 || in.opm12H16)) {
       const size_t nRows = ((size_t)(in.n + 15) / 16) * 512 + ((size_t)(in.n + 3) / 4) * 128;
       const size_t sp12 = (size_t)((S + 127) & ~127);
       const double opm12Extra = in.opm12Mx8

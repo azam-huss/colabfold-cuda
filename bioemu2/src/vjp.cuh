@@ -603,6 +603,9 @@ struct VjpResult { std::vector<float> den, gx; double gs = 0; size_t bytes = 0; 
 using SeedOf = std::function<std::vector<float>(const std::vector<float>&)>;
 inline VjpResult denoiseVjp(const Denoiser& d, const float* xDev, double sigma, const float* wDev, const float* condDev = nullptr,
                             const SeedOf& seedOf = nullptr) {
+  if (d.layers <= 0 || d.layers > 16) lfFailJob("BioEmu2: invalid denoiser layer count " + std::to_string(d.layers));
+  validateJobInputs(d.T, d.N);
+  validateS2QMixerWeights(SM + "layers/coupling/s_to_q_mixer/", -1, d.layers - 1);
   ARENA.reset();
   PedanticGuard mathGuard;
   const int T = d.T, N = d.N, Ca = 128, Dt = 768, Dc = Dt + Ca;

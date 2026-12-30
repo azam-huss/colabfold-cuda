@@ -36,14 +36,44 @@ inline const float* Popt(const std::string& n) { return hasP(n) ? P(n) : nullptr
 // 6MRR (f16 stops at 65,504, and the fold came back NaN), so fc3 takes bf16 - f32's range, 8 bits of mantissa
 // (`wide`).
 inline bool GEMM_HALF = false;
+struct WPoolState { char* chunk = nullptr; size_t used = 0, have = 0; };
+template <class T> inline WPoolState& wpoolState() { static WPoolState st; return st; }
 template <class T> inline T* wpool(size_t n) {
-  static char* chunk = nullptr; static size_t used = 0, have = 0;
-  size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
-  if (used + bytes > have) {
-    have = std::max<size_t>(bytes, (size_t)256 << 20);
-    CK(devMalloc(&chunk, have)); used = 0;
+  if (n > (SIZE_MAX - 255) / sizeof(T)) lfFailJob("BioEmu2: weight pool allocation size overflow");
+  auto& st = wpoolState<T>();
+  const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
+  if (st.used > st.have || bytes > st.have - st.used) {
+    const size_t want = std::max<size_t>(bytes, (size_t)256 << 20);
+    char* next = nullptr;
+    const cudaError_t err = devMalloc(&next, want);
+    if (err != cudaSuccess) {
+      if (err == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        lfFailJob("BioEmu2: out of device memory allocating weight pool (" + std::to_string(want >> 20) + " MiB)");
+      }
+      CK(err);
+    }
+    st.chunk = next;
+    st.have = want;
+    st.used = 0;
   }
-  T* p = (T*)(chunk + used); used += bytes; return p;
+  T* p = (T*)(st.chunk + st.used); st.used += bytes; return p;
+}
+template <class T> inline size_t wpoolAllocBytes(std::initializer_list<size_t> counts) {
+  const auto& st = wpoolState<T>();
+  size_t used = st.used, have = st.have, alloc = 0;
+  for (size_t n : counts) {
+    if (n == 0) continue;
+    if (n > (SIZE_MAX - 255) / sizeof(T)) return SIZE_MAX;
+    const size_t bytes = ((n * sizeof(T) + 255) / 256) * 256;
+    if (used > have || bytes > have - used) {
+      have = std::max<size_t>(bytes, (size_t)256 << 20);
+      alloc = alloc > SIZE_MAX - have ? SIZE_MAX : alloc + have;
+      used = 0;
+    }
+    used += bytes;
+  }
+  return alloc;
 }
 template <class TH> inline std::map<const float*, TH*>& mirrors() { static std::map<const float*, TH*> m; return m; }
 __global__ void be2ToHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
@@ -226,8 +256,9 @@ inline void linearBatch(const float* X, long long strideX, const float* Wt, long
                                Wt, in, strideW, X, in, strideX, &beta, Y, out, strideY, batch));
 }
 // two torch-layout weights stacked as one: [W1; W2] (rows), its mirror - fc1|fc2 or proj_qkv|proj_g as one GEMM
+template <class TH> inline std::map<const float*, TH*>& stackedMirrors2() { static std::map<const float*, TH*> m; return m; }
 template <class TH> inline const TH* stackedMirror2(const float* w1, size_t n1, const float* w2, size_t n2) {
-  static std::map<const float*, TH*> m;
+  auto& m = stackedMirrors2<TH>();
   auto it = m.find(w1);
   if (it != m.end()) return it->second;
   TH* h = wpool<TH>(n1 + n2);
@@ -249,7 +280,7 @@ template <class TH> __device__ __forceinline__ TH toH(float v) {
   if constexpr (std::is_same_v<TH, half>) return __float2half(fminf(fmaxf(v, -65504.f), 65504.f));
   else return __float2bfloat16(v);
 }
-template <class TY> __device__ __forceinline__ void storeVec4(TY* dst, int c4, float o0, float o1, float o2, float o3) {
+template <class TY> __device__ __forceinline__ void storeVec4(TY* dst, size_t c4, float o0, float o1, float o2, float o3) {
   if constexpr (std::is_same_v<TY, float>) {
     reinterpret_cast<float4*>(dst)[c4] = make_float4(o0, o1, o2, o3);
   } else if constexpr (std::is_same_v<TY, half>) {
@@ -436,8 +467,9 @@ __global__ void interleave4ToHalfK(const float* __restrict__ w1, const float* __
   u.y = *reinterpret_cast<const unsigned*>(&h1);
   reinterpret_cast<uint2*>(out)[idx] = u;
 }
+inline std::map<const float*, half*>& interleavedSwigluMirrors() { static std::map<const float*, half*> m; return m; }
 inline const half* interleavedSwigluMirror(const float* w1, const float* w2, int I, int C) {
-  static std::map<const float*, half*> m;
+  auto& m = interleavedSwigluMirrors();
   auto it = m.find(w1);
   if (it != m.end()) return it->second;
   size_t n = (size_t)I * C;
@@ -560,7 +592,7 @@ __global__ void sigmoidMulToK(const float* __restrict__ h, const float* __restri
     if (t < n4) {
       float4 hv = __ldg(reinterpret_cast<const float4*>(h) + t);
       float4 gv = __ldg(reinterpret_cast<const float4*>(g) + t);
-      storeVec4<half>(y, (int)t,
+      storeVec4<half>(y, t,
                       hv.x / (1.f + expf(-gv.x)), hv.y / (1.f + expf(-gv.y)),
                       hv.z / (1.f + expf(-gv.z)), hv.w / (1.f + expf(-gv.w)));
     }
@@ -830,6 +862,17 @@ inline void adaLnGatedAdd(float* x, const float* h, const float* gate, TY* y, si
   adaLn<TY>(x, y, rows, C, alpha, beta, ldc, 0, 1.f, map);
 }
 // Fused q += gateA * tAtom (in place) + [tokensToAtoms(a) | q] (768 + 128 = 896) + adaLN directly into y (f32 or f16)
+__device__ __forceinline__ void divModRow(size_t r, int d, size_t& q, size_t& rem) {
+  if (r <= UINT32_MAX) {
+    unsigned ur = (unsigned)r, ud = (unsigned)d;
+    unsigned uq = ur / ud;
+    q = uq;
+    rem = ur - uq * ud;
+  } else {
+    q = r / (size_t)d;
+    rem = r - q * (size_t)d;
+  }
+}
 template <class TY>
 __global__ void __launch_bounds__(128, 4)
 adaLnS2QK(const float* __restrict__ a, float* __restrict__ q,
@@ -842,8 +885,8 @@ adaLnS2QK(const float* __restrict__ a, float* __restrict__ q,
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
   constexpr int K4 = 7, C = 896;
-  unsigned urow = (unsigned)row, uN = (unsigned)N;
-  int s = (int)(urow / uN), al = (int)(urow - (unsigned)s * uN);
+  size_t s, al;
+  divModRow(row, N, s, al);
   int pad = __ldg(atomPad + al);
   int tokIdx = pad ? __ldg(atomTok + al) : 0;
   const size_t cr = map ? (size_t)__ldg(map + row) : row;
@@ -908,13 +951,14 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
           const float* __restrict__ s2qAlpha = nullptr, const float* __restrict__ s2qBeta = nullptr, int ldcS2Q = 0) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
-  size_t rMax = uvb ? (rows + (size_t)(2 * (T + 1))) : rows;
+  size_t t1 = (size_t)T + 1;
+  size_t rMax = uvb ? (rows + 2 * t1) : rows;
   if (row >= rMax) return;
   if (uvb && row >= rows) {
     half* yr = uvb + row * 768;
-    int extra = (int)(row - rows);
-    if (extra < T + 1) {
-      const float4* alr4 = reinterpret_cast<const float4*>(s2qAlpha + (size_t)extra * ldcS2Q);
+    size_t extra = row - rows;
+    if (extra < t1) {
+      const float4* alr4 = reinterpret_cast<const float4*>(s2qAlpha + extra * (size_t)ldcS2Q);
       #pragma unroll
       for (int k = 0; k < 6; ++k) {
         int c4 = k * 32 + lane;
@@ -922,8 +966,8 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
         storeVec4<half>(yr, c4, 1.f + av.x, 1.f + av.y, 1.f + av.z, 1.f + av.w);
       }
     } else {
-      int cr = extra - (T + 1);
-      const float4* ber4 = reinterpret_cast<const float4*>(s2qBeta + (size_t)cr * ldcS2Q);
+      size_t cr = extra - t1;
+      const float4* ber4 = reinterpret_cast<const float4*>(s2qBeta + cr * (size_t)ldcS2Q);
       #pragma unroll
       for (int k = 0; k < 6; ++k) {
         int c4 = k * 32 + lane;
@@ -934,12 +978,12 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
     return;
   }
   constexpr int K4 = 7, C = 896;
-  unsigned urow = (unsigned)row, uT = (unsigned)T;
-  int s = (int)(urow / uT), il = (int)(urow - (unsigned)s * uT);
+  size_t s, il;
+  divModRow(row, T, s, il);
   int caIdx = __ldg(centre + il);
   size_t caRow = (size_t)s * N + caIdx;
   int caTok = __ldg(atomTok + caIdx);
-  size_t caCr = caTok >= 0 ? (size_t)caTok : (size_t)T;
+  size_t caCr = (caTok >= 0 && caTok < T) ? (size_t)caTok : (size_t)T;
   const size_t cr = map ? (size_t)__ldg(map + row) : row;
   const float4* qr4 = reinterpret_cast<const float4*>(q + caRow * 128);
   const float4* tar4 = reinterpret_cast<const float4*>(tAtom + caRow * 128);
@@ -1084,8 +1128,9 @@ __global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restr
   const int h = tile * (glu80::BN / 2) + wcol * 32 + (r % 32);
   wt[t] = __float2half_rn((r < 32 ? w1 : w2)[(size_t)h * C + k]);
 }
+inline std::map<const float*, half*>& be2PlainWeights() { static std::map<const float*, half*> m; return m; }
 inline const half* be2PlainWeight(const float* w1, const float* w2, int C, int I) {
-  static std::map<const float*, half*> m;
+  auto& m = be2PlainWeights();
   auto it = m.find(w1);
   if (it != m.end()) return it->second;
   half* h = wpool<half>((size_t)2 * I * C);
@@ -1151,17 +1196,18 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
 // while the 128 atom columns are projected on [RN, 128], and combined in swigluS2QInterleaved8K.
 __global__ void __launch_bounds__(128, 4)
 prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restrict__ tokStats,
-            int RT, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc) {
-  int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+            size_t RT, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc) {
+  size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
-  int Rtok = RT + 2 * (T + 1);
+  size_t t1 = (size_t)T + 1;
+  size_t Rtok = RT + 2 * t1;
   if (row >= Rtok) return;
   constexpr int K4 = 6, C = 768;
-  half* yr = uvb + (size_t)row * C;
+  half* yr = uvb + row * C;
   if (row < RT) {
-    unsigned urow = (unsigned)row, uT = (unsigned)T;
-    int s = (int)(urow / uT), t = (int)(urow - (unsigned)s * uT);
-    const float4* ar4 = reinterpret_cast<const float4*>(a + (size_t)row * C);
+    size_t s, t;
+    divModRow(row, T, s, t);
+    const float4* ar4 = reinterpret_cast<const float4*>(a + row * C);
     float4 xv[K4];
     float sum = 0.f;
     #pragma unroll
@@ -1182,7 +1228,7 @@ prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restr
     for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
     float inv = rsqrtf(var * (1.f / 896.f) + 1e-5f);
     if (lane == 0) tokStats[row] = make_float4(mean, var, inv, 0.f);
-    const float4* alr4 = reinterpret_cast<const float4*>(alpha + (size_t)t * ldc);
+    const float4* alr4 = reinterpret_cast<const float4*>(alpha + t * (size_t)ldc);
     #pragma unroll
     for (int k = 0; k < K4; ++k) {
       int c4 = k * 32 + lane;
@@ -1193,9 +1239,9 @@ prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restr
                       (xv[k].z - mean) * inv * (1.f + av.z),
                       (xv[k].w - mean) * inv * (1.f + av.w));
     }
-  } else if (row < RT + (T + 1)) {
-    int cr = row - RT;
-    const float4* alr4 = reinterpret_cast<const float4*>(alpha + (size_t)cr * ldc);
+  } else if (row < RT + t1) {
+    size_t cr = row - RT;
+    const float4* alr4 = reinterpret_cast<const float4*>(alpha + cr * (size_t)ldc);
     #pragma unroll
     for (int k = 0; k < K4; ++k) {
       int c4 = k * 32 + lane;
@@ -1203,8 +1249,8 @@ prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restr
       storeVec4<half>(yr, c4, 1.f + av.x, 1.f + av.y, 1.f + av.z, 1.f + av.w);
     }
   } else {
-    int cr = row - (RT + (T + 1));
-    const float4* ber4 = reinterpret_cast<const float4*>(beta + (size_t)cr * ldc);
+    size_t cr = row - (RT + t1);
+    const float4* ber4 = reinterpret_cast<const float4*>(beta + cr * (size_t)ldc);
     #pragma unroll
     for (int k = 0; k < K4; ++k) {
       int c4 = k * 32 + lane;
@@ -1222,8 +1268,8 @@ prepS2QAtomK(float* __restrict__ q, const float* __restrict__ tAtom, const float
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
-  unsigned urow = (unsigned)row, uN = (unsigned)N;
-  int s = (int)(urow / uN), al = (int)(urow - (unsigned)s * uN);
+  size_t s, al;
+  divModRow(row, N, s, al);
   int pad = __ldg(atomPad + al);
   int tokIdx = pad ? __ldg(atomTok + al) : 0;
   const size_t cr = map ? (size_t)__ldg(map + row) : row;
@@ -1259,40 +1305,50 @@ prepS2QAtomK(float* __restrict__ q, const float* __restrict__ tAtom, const float
                   dw * inv * (1.f + av.w) + bv.w);
 }
 __global__ void __launch_bounds__(256, 3)
-swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restrict__ h12Tok,
+swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restrict__ h12U,
+                       const uint4* __restrict__ h12Vb,
                        const float2* __restrict__ atomScale, const int* __restrict__ atomTok,
                        const int* __restrict__ atomPad, uint4* __restrict__ g,
-                       int S, int N, int T, int RT, int i8) {
-  unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-  unsigned nBase = (unsigned)N * (unsigned)i8;
+                       int s0, int sc, int al0, int alCount, int N, int T, int i8) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t nBase = (size_t)alCount * (size_t)i8;
   if (t >= nBase) return;
-  unsigned al, c8;
-  if (i8 == 448) { al = t / 448u; c8 = t - al * 448u; }
-  else { unsigned ui = (unsigned)i8; al = t / ui; c8 = t - al * ui; }
+  unsigned alRel, c8;
+  if (i8 == 448 && nBase <= UINT32_MAX) {
+    unsigned ut = (unsigned)t;
+    alRel = ut / 448u;
+    c8 = ut - alRel * 448u;
+  } else {
+    size_t q = t / (size_t)i8;
+    alRel = (unsigned)q;
+    c8 = (unsigned)(t - q * (size_t)i8);
+  }
+  unsigned al = (unsigned)al0 + alRel;
   int pad = __ldg(atomPad + al);
   int tokIdx = pad ? __ldg(atomTok + al) : 0;
   int cr = pad ? tokIdx : T;
-  size_t vOff = (size_t)(RT + cr) * i8 + c8;
-  size_t bOff = (size_t)(RT + (T + 1) + cr) * i8 + c8;
-  uint4 v0 = __ldg(h12Tok + 2 * vOff), v1 = __ldg(h12Tok + 2 * vOff + 1);
-  uint4 b0 = __ldg(h12Tok + 2 * bOff), b1 = __ldg(h12Tok + 2 * bOff + 1);
+  size_t vOff = (size_t)cr * (size_t)i8 + c8;
+  size_t bOff = (((size_t)T + 1) + (size_t)cr) * (size_t)i8 + c8;
+  uint4 v0 = __ldg(h12Vb + 2 * vOff), v1 = __ldg(h12Vb + 2 * vOff + 1);
+  uint4 b0 = __ldg(h12Vb + 2 * bOff), b1 = __ldg(h12Vb + 2 * bOff + 1);
   auto h2f = [](unsigned x) -> float2 { return __half22float2(*reinterpret_cast<const __half2*>(&x)); };
   float2 vf0 = h2f(v0.x), vf1 = h2f(v0.y), vf2 = h2f(v0.z), vf3 = h2f(v0.w);
   float2 vf4 = h2f(v1.x), vf5 = h2f(v1.y), vf6 = h2f(v1.z), vf7 = h2f(v1.w);
   float2 bf0 = h2f(b0.x), bf1 = h2f(b0.y), bf2 = h2f(b0.z), bf3 = h2f(b0.w);
   float2 bf4 = h2f(b1.x), bf5 = h2f(b1.y), bf6 = h2f(b1.z), bf7 = h2f(b1.w);
-  for (int s = 0; s < S; ++s) {
-    size_t r = (size_t)s * N + al;
-    size_t idx = r * i8 + c8;
+  for (int ds = 0; ds < sc; ++ds) {
+    int s = s0 + ds;
+    size_t r = (size_t)s * (size_t)N + al;
+    size_t idx = ((size_t)ds * (size_t)alCount + alRel) * (size_t)i8 + c8;
     float2 k12 = __ldg(atomScale + r);
     float k1 = k12.x, k2 = k12.y;
     uint4 a0 = __ldg(h12Atom + 2 * idx);
     uint4 a1 = __ldg(h12Atom + 2 * idx + 1);
     uint4 u0 = make_uint4(0, 0, 0, 0), u1 = make_uint4(0, 0, 0, 0);
     if (pad) {
-      size_t uOff = (size_t)(s * T + tokIdx) * i8 + c8;
-      u0 = __ldg(h12Tok + 2 * uOff);
-      u1 = __ldg(h12Tok + 2 * uOff + 1);
+      size_t uOff = ((size_t)ds * (size_t)T + (size_t)tokIdx) * (size_t)i8 + c8;
+      u0 = __ldg(h12U + 2 * uOff);
+      u1 = __ldg(h12U + 2 * uOff + 1);
     }
     auto comb = [&](unsigned ax, unsigned ux, float2 vf, float2 bf) -> float2 {
       float2 af = h2f(ax), uf = h2f(ux);
@@ -1324,9 +1380,10 @@ swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restric
 constexpr int S2Q_LDS = 128 + 8;
 constexpr size_t S2Q_SMEM = (size_t)2 * 128 * S2Q_LDS * 2;
 __global__ void __launch_bounds__(256, 2)
-s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const half* __restrict__ h12Tok,
+s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12,
+               const half* __restrict__ h12U, const half* __restrict__ h12Vb,
                const float2* __restrict__ atomScale, const int* __restrict__ atomTok, const int* __restrict__ atomPad,
-               half* __restrict__ g, int RN, int N, int T, int RT, int I) {
+               half* __restrict__ g, size_t rBase, int rCount, int sBase, int N, int T, int I) {
   extern __shared__ __align__(16) unsigned char s2qSmem[];
   half* As = reinterpret_cast<half*>(s2qSmem);
   half* Ws = As + 128 * S2Q_LDS;
@@ -1338,17 +1395,20 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
   struct alignas(16) Row { float2 scale; int u, cr; };
   static_assert(sizeof(Row) == (S2Q_LDS - 128) * sizeof(half));
   auto meta = [&](int i) { return reinterpret_cast<Row*>(As + i * S2Q_LDS + 128); };
-  if (tid < 128 && r0 + tid < RN) {
-    const unsigned r = r0 + tid, s = r / (unsigned)N, al = r - s * N;
+  if (tid < 128 && r0 + tid < rCount) {
+    const size_t r = rBase + (size_t)(r0 + tid);
+    size_t s, al;
+    divModRow(r, N, s, al);
     const bool live = __ldg(atomPad + al) != 0;
     const int cr = live ? __ldg(atomTok + al) : T;
-    *meta(tid) = Row{__ldg(atomScale + r), live ? (int)s * T + cr : -1, cr};
+    const int uIdx = live ? (int)((s - (size_t)sBase) * (size_t)T + (size_t)cr) : -1;
+    *meta(tid) = Row{__ldg(atomScale + r), uIdx, cr};
   }
 #endif
   for (int p = tid; p < 128 * 16; p += 256) {
     const int row = p >> 4, c = (p & 15) * 8;
     uint4 v = make_uint4(0, 0, 0, 0);
-    if (r0 + row < RN) v = *reinterpret_cast<const uint4*>(xa + (size_t)(r0 + row) * 128 + c);
+    if (r0 + row < rCount) v = *reinterpret_cast<const uint4*>(xa + (size_t)(r0 + row) * 128 + c);
     *reinterpret_cast<uint4*>(As + row * S2Q_LDS + c) = v;
     // Swap the two-bit lane and column-pair fields within each 32 columns of W. Four n8 fragments
     // now give one lane all eight entries of a gate/value group, in order. K is unchanged.
@@ -1376,7 +1436,7 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
     }
   }
   const int gq = lane >> 2, tig = lane & 3;
-  const size_t W2 = (size_t)2 * I;
+  const size_t W2 = (size_t)2 * (size_t)I;
   constexpr float invS = 1.f / 64.f;
 #if LF_BE2_S2Q_PACKED
   // Adjacent lanes of a quad read four contiguous uint4s and write four contiguous uint2s.
@@ -1384,15 +1444,15 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
   for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-      const int i = wm * 32 + mt * 16 + gq + 8 * h, r = r0 + i;
-      if (r >= RN) continue;
+      const int i = wm * 32 + mt * 16 + gq + 8 * h, rl = r0 + i;
+      if (rl >= rCount) continue;
       const Row m = *meta(i);
 #pragma unroll
       for (int j = 0; j < 8; j += 4) {
         const int col = n0 + wn * 64 + j * 8 + tig * 8;
-        auto get = [&](int row) { return __ldg(reinterpret_cast<const uint4*>(h12Tok + (size_t)row * W2 + col)); };
-        const uint4 u = m.u >= 0 ? get(m.u) : make_uint4(0, 0, 0, 0);
-        const uint4 v = get(RT + m.cr), b = get(RT + T + 1 + m.cr);
+        const uint4 u = m.u >= 0 ? __ldg(reinterpret_cast<const uint4*>(h12U + (size_t)m.u * W2 + col)) : make_uint4(0, 0, 0, 0);
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(h12Vb + (size_t)m.cr * W2 + col));
+        const uint4 b = __ldg(reinterpret_cast<const uint4*>(h12Vb + (((size_t)T + 1) + (size_t)m.cr) * W2 + col));
         auto mix = [&](int k, unsigned ub, unsigned vb, unsigned bb) {
           const float2 uf = __half22float2(*reinterpret_cast<const __half2*>(&ub));
           const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(&vb));
@@ -1406,7 +1466,7 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
         };
         const unsigned lo = gate(mix(j, u.x, v.x, b.x), mix(j + 2, u.z, v.z, b.z));
         const unsigned hi = gate(mix(j + 1, u.y, v.y, b.y), mix(j + 3, u.w, v.w, b.w));
-        *reinterpret_cast<uint2*>(g + (size_t)r * I + col / 2) = make_uint2(lo, hi);
+        *reinterpret_cast<uint2*>(g + (size_t)rl * (size_t)I + col / 2) = make_uint2(lo, hi);
       }
     }
   }
@@ -1418,13 +1478,16 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       row[h] = r0 + wm * 32 + mt * 16 + gq + 8 * h;
-      const int r = row[h] < RN ? row[h] : RN - 1, s = r / N, al = r - s * N;
+      const int rl = row[h] < rCount ? row[h] : rCount - 1;
+      const size_t r = rBase + (size_t)rl;
+      size_t s, al;
+      divModRow(r, N, s, al);
       const int pad = __ldg(atomPad + al), tok = pad ? __ldg(atomTok + al) : 0, cr = pad ? tok : T;
       const float2 kk = __ldg(atomScale + r);
       k1[h] = kk.x; k2[h] = kk.y;
-      U[h] = pad ? h12Tok + (size_t)(s * T + tok) * W2 : nullptr;
-      V[h] = h12Tok + (size_t)(RT + cr) * W2;
-      B[h] = h12Tok + (size_t)(RT + (T + 1) + cr) * W2;
+      U[h] = pad ? h12U + ((s - (size_t)sBase) * (size_t)T + (size_t)tok) * W2 : nullptr;
+      V[h] = h12Vb + (size_t)cr * W2;
+      B[h] = h12Vb + (((size_t)T + 1) + (size_t)cr) * W2;
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -1444,31 +1507,325 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const 
       const float2 recv = make_float2(__shfl_xor_sync(~0u, send.x, 2), __shfl_xor_sync(~0u, send.y, 2));
       const float2 av = lo ? x[0] : recv, bv = lo ? recv : x[1];
       const int rr = lo ? row[0] : row[1];
-      if (rr < RN) {
+      if (rr < rCount) {
         const int hid = (n0 + wn * 64 + j * 8) / 2 + 2 * (tig & 1);
-        *reinterpret_cast<__half2*>(g + (size_t)rr * I + hid) =
+        *reinterpret_cast<__half2*>(g + (size_t)rr * (size_t)I + hid) =
             __floats2half2_rn(fastSiluF(av.x) * (bv.x * invS), fastSiluF(av.y) * (bv.y * invS));
       }
     }
   }
 #endif
 }
+// Read an integer scalar metadata entry safely without UB or process-fatal lfExit on missing/malformed entries.
+inline int metaIntSafe(const std::string& key, const char* ctx) {
+  auto it = M.index.find(key);
+  if (it == M.index.end() || it->second.kind != 'm')
+    lfFailJob(std::string(ctx) + ": missing or non-scalar metadata " + key);
+  const double v = it->second.value;
+  if (!std::isfinite(v) || v != std::trunc(v) || v < (double)INT_MIN || v > (double)INT_MAX)
+    lfFailJob(std::string(ctx) + ": invalid integer metadata " + key + "=" + std::to_string(v));
+  return (int)v;
+}
+
+// Validate s2qMixerHalf weight tensors (rank 2 when expectedLayers==0, rank 3 with matching layer counts otherwise).
+// Fails the job cleanly via lfFailJob so --serve stays alive on malformed checkpoints.
+inline int validateS2QMixerWeights(const std::string& p, int expectedLayers, int layer = -1) {
+  constexpr int C = 896, CoExpected = 128;
+  if (layer < -1) lfFailJob("s2qMixerHalf: invalid layer " + std::to_string(layer));
+  const bool stacked = (expectedLayers != 0) || (layer >= 0);
+  const int expectRank = stacked ? 3 : 2;
+  for (const char* leaf : {"fc1/weight", "fc2/weight", "fc3/weight"}) {
+    auto it = M.index.find(SCOPE + p + leaf);
+    if (it == M.index.end() || it->second.kind != 't')
+      lfFailJob("s2qMixerHalf: missing or non-tensor weight " + p + leaf);
+  }
+  const int r1 = metaIntSafe(SCOPE + p + "fc1/weight#r", "s2qMixerHalf");
+  const int r2 = metaIntSafe(SCOPE + p + "fc2/weight#r", "s2qMixerHalf");
+  const int r3 = metaIntSafe(SCOPE + p + "fc3/weight#r", "s2qMixerHalf");
+  if (r1 != expectRank || r2 != expectRank || r3 != expectRank) {
+    lfFailJob("s2qMixerHalf: invalid weight rank (expected " + std::to_string(expectRank) +
+              ", got fc1=" + std::to_string(r1) + " fc2=" + std::to_string(r2) + " fc3=" + std::to_string(r3) + ")");
+  }
+  auto dimSafe = [&](const char* leaf, int axis) {
+    return metaIntSafe(SCOPE + p + leaf + "#" + std::to_string(axis), "s2qMixerHalf");
+  };
+  int nL1 = 1, nL2 = 1, nL3 = 1;
+  if (stacked) {
+    nL1 = dimSafe("fc1/weight", 0);
+    nL2 = dimSafe("fc2/weight", 0);
+    nL3 = dimSafe("fc3/weight", 0);
+    if (nL1 <= 0 || nL1 != nL2 || nL2 != nL3) {
+      lfFailJob("s2qMixerHalf: inconsistent stacked layer counts (fc1=" + std::to_string(nL1) +
+                " fc2=" + std::to_string(nL2) + " fc3=" + std::to_string(nL3) + ")");
+    }
+    if (expectedLayers > 0 && nL1 != expectedLayers) {
+      lfFailJob("s2qMixerHalf: stacked layer count " + std::to_string(nL1) +
+                " disagrees with denoiser layers " + std::to_string(expectedLayers));
+    }
+    if (layer >= 0 && layer >= nL1) {
+      lfFailJob("s2qMixerHalf: layer " + std::to_string(layer) + " out of range [0, " + std::to_string(nL1) + ")");
+    }
+  }
+  const int wRow = stacked ? 1 : 0, wCol = stacked ? 2 : 1;
+  const int I  = dimSafe("fc1/weight", wRow);
+  const int C1 = dimSafe("fc1/weight", wCol);
+  const int I2 = dimSafe("fc2/weight", wRow);
+  const int C2 = dimSafe("fc2/weight", wCol);
+  const int Co = dimSafe("fc3/weight", wRow);
+  const int I3 = dimSafe("fc3/weight", wCol);
+  if (I <= 0 || Co != CoExpected || I > INT_MAX / 2 || C1 != C || C2 != C || I2 != I || I3 != I) {
+    lfFailJob("s2qMixerHalf: invalid weight dimensions (fc1=" + std::to_string(I) + "x" + std::to_string(C1) +
+              " fc2=" + std::to_string(I2) + "x" + std::to_string(C2) +
+              " fc3=" + std::to_string(Co) + "x" + std::to_string(I3) + ")");
+  }
+  const size_t layer12 = (size_t)I * (size_t)C, layer3 = (size_t)Co * (size_t)I;
+  if ((size_t)nL1 > SIZE_MAX / layer12 || (size_t)nL3 > SIZE_MAX / layer3) {
+    lfFailJob("s2qMixerHalf: weight element count overflow");
+  }
+  const size_t exp1 = (size_t)nL1 * layer12;
+  const size_t exp2 = (size_t)nL2 * layer12;
+  const size_t exp3 = (size_t)nL3 * layer3;
+  if (lenP(p + "fc1/weight") != exp1 || lenP(p + "fc2/weight") != exp2 || lenP(p + "fc3/weight") != exp3) {
+    lfFailJob("s2qMixerHalf: weight storage mismatch (fc1=" + std::to_string(lenP(p + "fc1/weight")) + "/" + std::to_string(exp1) +
+              " fc2=" + std::to_string(lenP(p + "fc2/weight")) + "/" + std::to_string(exp2) +
+              " fc3=" + std::to_string(lenP(p + "fc3/weight")) + "/" + std::to_string(exp3) + ")");
+  }
+  return I;
+}
+
+template <class T> inline T* s2qScratch(const char* name, size_t n) {
+  T* ptr = scratch<T>(name, n, false);
+  if (!ptr) {
+    lfFailJob(std::string("s2qMixerHalf: out of device memory allocating ") + name +
+              " (" + std::to_string((n * sizeof(T)) >> 20) + " MiB)");
+  }
+  return ptr;
+}
+
 inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const float* gateA, int ldgA,
                          const int* atomTok, const int* atomPad, float* dq, size_t RN, int N, int T, size_t RT,
                          const float* alpha, const float* beta, int ldc, const int* map,
                          const std::string& p, int layer,
-                         const half* preUvb = nullptr, const float4* preTokStats = nullptr) {
+                         const half* preUvb = nullptr, const float4* preTokStats = nullptr,
+                         bool canonicalMap = false) {
+  if (RN == 0 && RT == 0) return;
+  if (RN == 0 || N <= 0 || T <= 0 || RN % (size_t)N != 0 || RN / (size_t)N > (size_t)INT_MAX ||
+      (RN / (size_t)N) * (size_t)T != RT || (RN + 3) / 4 > (size_t)INT_MAX) {
+    lfFailJob("s2qMixerHalf: invalid batch geometry (RN=" + std::to_string(RN) + " N=" + std::to_string(N) +
+              " RT=" + std::to_string(RT) + " T=" + std::to_string(T) + ")");
+  }
+  constexpr int C = 896, Co = 128;
+  const int I = validateS2QMixerWeights(p, layer >= 0 ? -1 : 0, layer);
   auto w = [&](const std::string& n) { return layer < 0 ? P(p + n) : PL(p + n, layer); };
-  const int C = 896;
-  const int I = layer < 0 ? dimP(p + "fc1/weight", 0) : dimP(p + "fc1/weight", 1);
-  const int Co = layer < 0 ? dimP(p + "fc3/weight", 0) : dimP(p + "fc3/weight", 1);
-  size_t chunk = std::max<size_t>(1, ((size_t)128 << 20) / (4 * (size_t)I * 2));
-  // (the factored form holds its widened atom rows whole - RN x 2I f16 and the gated RN x I - which the 128 MB chunk above
-  // was capping: five samples of 5CAJ (10,560 atom rows) fell to the unfactored form, 896 columns a row where the factored
-  // projects 128. Where the card has room for them it is taken at any row count: A100, 5CAJ, 5 samples x 200 steps,
-  // the sampler 3,350 -> 2,910 ms)
-  if ((I & 7) != 0 || (RN > chunk && !roomFor(RN * (size_t)I * 2 * 3, { "be2.tr.h12", "be2.tr.g" }))) {
-    half* sqh = scratch<half>("be2.dn.sqh", RN * C);
+  const float* w1Ptr = w("fc1/weight");
+  const float* w3Ptr = w("fc3/weight");
+  constexpr size_t FUSED_MAX_ROWS = (size_t)65535 * 128;
+  const size_t chunk = std::min(FUSED_MAX_ROWS, std::max<size_t>(1, ((size_t)128 << 20) / (4 * (size_t)I * 2)));
+  const size_t tokCap = 2 * chunk;
+  const int S = (int)(RN / (size_t)N);
+  const size_t vbRows = 2 * ((size_t)T + 1);
+  const size_t Rtok = RT + vbRows;
+  // (the atom half and the SwiGLU in one kernel where its 68 KB of shared memory fit - not a T4's 64 - and 2I tiles by 128)
+  // (sm_80 on: mma16816 is empty below it, and a V100 has the shared memory - its fitsSmem alone would run it)
+  const bool useFused = (2 * I) % 128 == 0 && ccMajor() >= 8 && fitsSmem(S2Q_SMEM);
+  const bool needTokPrep = !preUvb || !preTokStats;
+  const size_t sqhAtomBytes = RN * 128 * sizeof(half);
+  const size_t asclBytes = RN * sizeof(float2);
+  const size_t uvbBytes = needTokPrep ? Rtok * 768 * sizeof(half) : 0;
+  const size_t tstatBytes = needTokPrep ? RT * sizeof(float4) : 0;
+  auto addSat = [](size_t x, size_t y) -> size_t { return x > SIZE_MAX - y ? SIZE_MAX : x + y; };
+  // Account for any cold weight-mirror wpool allocation alongside scratch growth so resident-reuse and
+  // fallback monotonicity reflect true incremental device allocation.
+  const size_t facW12Need = interleavedSwigluMirrors().count(w1Ptr) ? 0 : (size_t)2 * (size_t)I * (size_t)C;
+  const size_t facW3Need  = mirrors<half>().count(w3Ptr) ? 0 : (size_t)Co * (size_t)I;
+  const size_t facMirrorExtra = wpoolAllocBytes<half>({facW12Need, facW3Need});
+  const bool fbPlain = RN >= 16384 && glu80::usePlain(C, I);
+  const bool fbInterleaved8 = (I & 7) == 0;
+  const size_t fbW12Need = fbPlain
+      ? (be2PlainWeights().count(w1Ptr) ? 0 : (size_t)2 * (size_t)I * (size_t)C)
+      : (fbInterleaved8 ? (interleavedSwigluMirrors().count(w1Ptr) ? 0 : (size_t)2 * (size_t)I * (size_t)C)
+                        : (stackedMirrors2<half>().count(w1Ptr) ? 0 : (size_t)2 * (size_t)I * (size_t)C));
+  const bool fbUseHalfW3 = fbPlain || fbInterleaved8;
+  const size_t fbW3HalfNeed = fbUseHalfW3 && !mirrors<half>().count(w3Ptr) ? (size_t)Co * (size_t)I : 0;
+  const size_t fbW3Bf16Need = !fbUseHalfW3 && !mirrors<__nv_bfloat16>().count(w3Ptr) ? (size_t)Co * (size_t)I : 0;
+  const size_t fbMirrorExtra = addSat(wpoolAllocBytes<half>({fbW12Need, fbW3HalfNeed}),
+                                      wpoolAllocBytes<__nv_bfloat16>({fbW3Bf16Need}));
+  auto extraFor = [](const char* name, size_t bytes) -> size_t {
+    if (bytes == 0) return 0;
+    auto it = SCRATCH.find(heldAs(name));
+    const size_t held = (it != SCRATCH.end() && it->second.first != nullptr) ? it->second.second : 0;
+    return bytes > held ? bytes - held : 0;
+  };
+  auto factoredExtra = [&](size_t tokRows, size_t atomRows, size_t& extraOut) -> bool {
+    const size_t rowB = (size_t)I * sizeof(half);
+    if (tokRows > (SIZE_MAX / 8) / (2 * rowB) || atomRows > (SIZE_MAX / 8) / (3 * rowB)) return false;
+    const size_t tokB = tokRows * 2 * rowB;
+    const size_t gB = atomRows * rowB;
+    const size_t h12B = useFused ? 0 : atomRows * 2 * rowB;
+    size_t ex = extraFor("be2.s2q.h12t", tokB);
+    ex = addSat(ex, extraFor("be2.tr.g", gB));
+    if (!useFused) ex = addSat(ex, extraFor("be2.tr.h12", h12B));
+    ex = addSat(ex, extraFor("be2.s2q.sqha", sqhAtomBytes));
+    ex = addSat(ex, extraFor("be2.s2q.ascl", asclBytes));
+    ex = addSat(ex, extraFor("be2.s2q.uvb", uvbBytes));
+    ex = addSat(ex, extraFor("be2.s2q.tstat", tstatBytes));
+    ex = addSat(ex, facMirrorExtra);
+    if (ex == SIZE_MAX) return false;
+    extraOut = ex;
+    return true;
+  };
+  // Use bounded ScratchUse entries so oversized unrelated scratch buffers cannot credit growth in another buffer,
+  // and allow a zero-allocation bypass only when both required scratch AND weight mirrors are already resident.
+  auto factoredFits = [&](size_t tokRows, size_t atomRows) -> bool {
+    size_t extra = 0;
+    if (!factoredExtra(tokRows, atomRows, extra)) return false;
+    if (extra == 0) return true;
+    const size_t rowB = (size_t)I * sizeof(half);
+    const size_t tokB = tokRows * 2 * rowB;
+    const size_t gB = atomRows * rowB;
+    const size_t h12B = useFused ? 0 : atomRows * 2 * rowB;
+    size_t total = addSat(addSat(tokB, gB), h12B);
+    total = addSat(total, addSat(sqhAtomBytes, asclBytes));
+    total = addSat(total, addSat(uvbBytes, tstatBytes));
+    total = addSat(total, facMirrorExtra);
+    if (total == SIZE_MAX) return false;
+    if (useFused) {
+      return roomFor(total, {
+        { "be2.s2q.h12t", tokB }, { "be2.tr.g", gB },
+        { "be2.s2q.sqha", sqhAtomBytes }, { "be2.s2q.ascl", asclBytes },
+        { "be2.s2q.uvb", uvbBytes }, { "be2.s2q.tstat", tstatBytes }
+      });
+    }
+    return roomFor(total, {
+      { "be2.s2q.h12t", tokB }, { "be2.tr.g", gB }, { "be2.tr.h12", h12B },
+      { "be2.s2q.sqha", sqhAtomBytes }, { "be2.s2q.ascl", asclBytes },
+      { "be2.s2q.uvb", uvbBytes }, { "be2.s2q.tstat", tstatBytes }
+    });
+  };
+  const size_t fbChunk = std::min(RN, std::max<size_t>(1, ((size_t)128 << 20) / (4 * (size_t)I * 2)));
+  const size_t sqhBytes = (RN <= SIZE_MAX / ((size_t)C * sizeof(half))) ? RN * (size_t)C * sizeof(half) : SIZE_MAX;
+  size_t extraFallback = (sqhBytes == SIZE_MAX) ? SIZE_MAX : extraFor("be2.dn.sqh", sqhBytes);
+  extraFallback = addSat(extraFallback, extraFor("be2.tr.g", fbChunk * (size_t)I * sizeof(half)));
+  if (!fbPlain) extraFallback = addSat(extraFallback, extraFor("be2.tr.h12", fbChunk * 2 * (size_t)I * sizeof(half)));
+  extraFallback = addSat(extraFallback, fbMirrorExtra);
+  // Select the widest factored execution mode that fits in device memory (whole -> unsplit chunked -> split chunked,
+  // shrinking sample chunks and then single-sample atom chunks before abandoning factored execution), preserving the
+  // same factored numerics across VRAM budgets; fall back to unfactored only when canonical mapping is absent, I is
+  // unaligned, or unfactored fallback requires strictly less incremental memory than the smallest viable factored plan.
+  enum { MODE_FALLBACK = 0, MODE_WHOLE = 1, MODE_CHUNK_UNSPLIT = 2, MODE_CHUNK_SPLIT = 3 };
+  int mode = MODE_FALLBACK;
+  int sChunk = 1, maxAl = N;
+  if (map != nullptr && canonicalMap && (I & 7) == 0 && (Rtok + 3) / 4 <= (size_t)INT_MAX) {
+    const bool wholeLaunchOk = useFused ? (RN <= FUSED_MAX_ROWS) : (((size_t)N * (size_t)(I >> 3) + 255) / 256 <= (size_t)INT_MAX);
+    if (RN <= (size_t)INT_MAX && Rtok <= (size_t)INT_MAX && wholeLaunchOk && factoredFits(Rtok, RN)) {
+      mode = MODE_WHOLE;
+      sChunk = S;
+      maxAl = N;
+    } else {
+      const int sChunkAtom = (size_t)N <= chunk ? std::min(S, std::max(1, (int)(chunk / (size_t)N))) : 1;
+      const int maxAlChunk = (size_t)N <= chunk ? N : (int)chunk;
+      const int minAl = std::min(maxAlChunk, 128);
+      auto tryAlShrink = [&](size_t tokRows, int alStart, int& outAl) -> bool {
+        for (int al = alStart; ; ) {
+          if (factoredFits(tokRows, std::min(RN, (size_t)al))) { outAl = al; return true; }
+          if (al <= minAl) return false;
+          int nextAl = std::max(minAl, (al / 2) & ~127);
+          if (nextAl >= al) nextAl = minAl;
+          al = nextAl;
+        }
+      };
+      const bool unsplitValid = (Rtok <= (size_t)INT_MAX);
+      const bool splitValid = (vbRows <= (size_t)INT_MAX && (size_t)T <= (size_t)INT_MAX - vbRows);
+      const size_t minSplitTokRows = splitValid ? (vbRows + (size_t)T) : 0;
+      const bool unsplitTokRes = unsplitValid && (extraFor("be2.s2q.h12t", Rtok * 2 * (size_t)I * sizeof(half)) == 0);
+      if (unsplitValid && (Rtok <= tokCap || unsplitTokRes)) {
+        for (int sc = sChunkAtom; sc >= 1; ) {
+          if (sc > 1) {
+            if (factoredFits(Rtok, std::min(RN, (size_t)sc * (size_t)maxAlChunk))) {
+              mode = MODE_CHUNK_UNSPLIT; sChunk = sc; maxAl = maxAlChunk; break;
+            }
+            sc = std::max(1, sc / 2);
+          } else {
+            if (tryAlShrink(Rtok, maxAlChunk, maxAl)) { mode = MODE_CHUNK_UNSPLIT; sChunk = 1; }
+            break;
+          }
+        }
+      }
+      if (mode == MODE_FALLBACK && splitValid &&
+          (minSplitTokRows <= tokCap || extraFor("be2.s2q.h12t", minSplitTokRows * 2 * (size_t)I * sizeof(half)) == 0)) {
+        const int sChunkSplitMax = minSplitTokRows <= tokCap
+            ? std::min(sChunkAtom, std::max(1, (int)((tokCap - vbRows) / (size_t)T)))
+            : 1;
+        for (int sc = sChunkSplitMax; sc >= 1; ) {
+          const size_t tokRowsSplit = vbRows + (size_t)sc * (size_t)T;
+          if (sc > 1) {
+            if (factoredFits(tokRowsSplit, std::min(RN, (size_t)sc * (size_t)maxAlChunk))) {
+              mode = MODE_CHUNK_SPLIT; sChunk = sc; maxAl = maxAlChunk; break;
+            }
+            sc = std::max(1, sc / 2);
+          } else {
+            if (tryAlShrink(tokRowsSplit, maxAlChunk, maxAl)) { mode = MODE_CHUNK_SPLIT; sChunk = 1; }
+            break;
+          }
+        }
+      }
+      // Beyond nominal tokCap or under tight VRAM inside roomFor's reserve: try fitting the minimum-token factored
+      // plan directly, and never switch to an unfactored fallback that requires MORE incremental memory.
+      if (mode == MODE_FALLBACK && (splitValid || unsplitValid)) {
+        const bool useSplitMin = splitValid && (!unsplitValid || minSplitTokRows < Rtok);
+        const size_t minTokRows = useSplitMin ? minSplitTokRows : Rtok;
+        if (minTokRows > tokCap && tryAlShrink(minTokRows, maxAlChunk, maxAl)) {
+          mode = useSplitMin ? MODE_CHUNK_SPLIT : MODE_CHUNK_UNSPLIT;
+          sChunk = 1;
+        } else {
+          size_t extraMinFac = 0;
+          if (factoredExtra(minTokRows, std::min(RN, (size_t)minAl), extraMinFac) && extraMinFac <= extraFallback) {
+            mode = useSplitMin ? MODE_CHUNK_SPLIT : MODE_CHUNK_UNSPLIT;
+            sChunk = 1;
+            maxAl = minAl;
+          }
+        }
+      }
+    }
+  }
+  const bool splitTok = (mode == MODE_CHUNK_SPLIT);
+  const size_t maxAtomRows = (mode == MODE_WHOLE) ? RN : std::min(RN, (size_t)sChunk * (size_t)maxAl);
+  const size_t tokBufRows = splitTok ? (vbRows + (size_t)sChunk * (size_t)T) : Rtok;
+  // Pre-check raw free VRAM (after trimming idle pool/pages if tight) so extreme OOM fails the job cleanly
+  // via lfFailJob before mutating scratch or activations, keeping --serve alive.
+  size_t extraNeeded = 0;
+  if (mode == MODE_FALLBACK) {
+    extraNeeded = extraFallback;
+  } else if (!factoredExtra(tokBufRows, maxAtomRows, extraNeeded)) {
+    lfFailJob("s2qMixerHalf: scratch size overflow");
+  }
+  if (extraNeeded > 0) {
+    size_t freeB = 0, totalB = 0;
+    deviceMemInfo(&freeB, &totalB);
+    if (extraNeeded > freeB && !capturingNow()) {
+      trimPool();
+      pages::trim();
+      deviceMemInfo(&freeB, &totalB);
+    }
+    if (extraNeeded > freeB) {
+      lfFailJob("s2qMixerHalf: out of device memory (need " + std::to_string(extraNeeded >> 20) +
+                " MiB, free " + std::to_string(freeB >> 20) + " MiB)");
+    }
+  }
+  if (mode == MODE_FALLBACK) {
+    half* sqh = s2qScratch<half>("be2.dn.sqh", RN * C);
+    (void)s2qScratch<__nv_bfloat16>("be2.tr.g", fbChunk * (size_t)I);
+    if (!fbPlain) (void)s2qScratch<half>("be2.tr.h12", fbChunk * 2 * (size_t)I);
+    if (fbPlain) {
+      (void)be2PlainWeight(w("fc1/weight"), w("fc2/weight"), C, I);
+      (void)halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
+    } else if (fbInterleaved8) {
+      (void)interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C);
+      (void)halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
+    } else {
+      (void)stackedMirror<half>(w("fc1/weight"), w("fc2/weight"), (size_t)I * C);
+      (void)halfMirror<__nv_bfloat16>(w("fc3/weight"), (size_t)Co * I);
+    }
     adaLnS2QK<half><<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(a, q, tAtom, gateA, ldgA, atomTok, atomPad,
                                                                   sqh, RN, N, T, alpha, beta, ldc, map);
     transitionHalf(nullptr, sqh, dq, RN, C, p, layer, false, false, 0);
@@ -1476,41 +1833,64 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   }
   const half* w12 = interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C);
   const half* w3 = halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
-  const int Rtok = (int)RT + 2 * (T + 1);
+  half* uvbBuf = needTokPrep ? s2qScratch<half>("be2.s2q.uvb", Rtok * 768) : nullptr;
+  float4* tsBuf = needTokPrep ? s2qScratch<float4>("be2.s2q.tstat", RT) : nullptr;
+  half* sqhAtom = s2qScratch<half>("be2.s2q.sqha", RN * 128);
+  float2* atomScale = s2qScratch<float2>("be2.s2q.ascl", RN);
+  // Single token scratch buffer: [U | V | B] unsplit or [V | B | U_chunk] (<= 128 MiB) when split.
+  half* h12Tok = s2qScratch<half>("be2.s2q.h12t", tokBufRows * 2 * (size_t)I);
+  half* g = s2qScratch<half>("be2.tr.g", maxAtomRows * (size_t)I);
+  half* h12Atom = useFused ? nullptr : s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
   const half* uvb = preUvb;
   const float4* tokStats = preTokStats;
-  if (!uvb || !tokStats) {
-    half* uvbBuf = scratch<half>("be2.s2q.uvb", (size_t)Rtok * 768);
-    float4* tsBuf = scratch<float4>("be2.s2q.tstat", RT);
-    prepS2QTokK<<<(unsigned)((Rtok + 3) / 4), 128, 0, STREAM>>>(a, uvbBuf, tsBuf, (int)RT, T, alpha, beta, ldc);
+  if (needTokPrep) {
+    prepS2QTokK<<<(unsigned)((Rtok + 3) / 4), 128, 0, STREAM>>>(a, uvbBuf, tsBuf, RT, T, alpha, beta, ldc);
     uvb = uvbBuf;
     tokStats = tsBuf;
   }
-  half* sqhAtom = scratch<half>("be2.s2q.sqha", RN * 128);
-  float2* atomScale = scratch<float2>("be2.s2q.ascl", RN);
   prepS2QAtomK<<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(q, tAtom, gateA, ldgA, atomTok, atomPad,
                                                              tokStats, sqhAtom, atomScale, RN, N, T, alpha, beta, ldc, map);
-  half* h12Tok = scratch<half>("be2.s2q.h12t", (size_t)Rtok * 2 * I);
-  half* g = scratch<half>("be2.tr.g", RN * I);
+  half* h12Vb = splitTok ? h12Tok : (h12Tok + RT * 2 * (size_t)I);
+  half* h12UBuf = splitTok ? (h12Tok + vbRows * 2 * (size_t)I) : nullptr;
   const float one = 1.f, zero = 0.f;
-  gemmTN(w12, uvb, CUDA_R_16F, h12Tok, CUDA_R_16F, (size_t)Rtok, 768, 2 * I, one, zero, 2 * I, C, 768);
-  // (the atom half and the SwiGLU in one kernel where its 68 KB of shared memory fit - not a T4's 64 - and 2I tiles by 128)
-  // (sm_80 on: mma16816 is empty below it, and a V100 has the shared memory - its fitsSmem alone would run it)
-  if ((2 * I) % 128 == 0 && ccMajor() >= 8 && fitsSmem(S2Q_SMEM)) {
+  if (!splitTok) {
+    gemmTN(w12, uvb, CUDA_R_16F, h12Tok, CUDA_R_16F, Rtok, 768, 2 * I, one, zero, 2 * I, C, 768);
+  } else {
+    gemmTN(w12, uvb + RT * 768, CUDA_R_16F, h12Vb, CUDA_R_16F, vbRows, 768, 2 * I, one, zero, 2 * I, C, 768);
+  }
+  if (useFused) {
     static bool attr = false;
     if (!attr) { smemAttr(s2qAtomSwigluK, S2Q_SMEM); attr = true; }
-    s2qAtomSwigluK<<<dim3((unsigned)(2 * I / 128), (unsigned)((RN + 127) / 128)), 256, S2Q_SMEM, STREAM>>>(
-        sqhAtom, w12, h12Tok, atomScale, atomTok, atomPad, g, (int)RN, N, T, (int)RT, I);
-  } else {
-    half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
-    gemmTN(w12 + 768, sqhAtom, CUDA_R_16F, h12Atom, CUDA_R_16F, RN, 128, 2 * I, one, zero, 2 * I, C, 128);
-    size_t nBase = (size_t)N * (size_t)(I >> 3);
-    swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
-                                                              reinterpret_cast<const uint4*>(h12Tok),
-                                                              atomScale, atomTok, atomPad,
-                                                              reinterpret_cast<uint4*>(g), (int)(RN / N), N, T, (int)RT, I >> 3);
   }
-  linearPre<half>(g, w3, dq, RN, I, Co, 0.f, 0, 64.f);
+  for (int s0 = 0; s0 < S; ) {
+    const int sc = std::min(sChunk, S - s0);
+    const size_t scT = (size_t)sc * (size_t)T;
+    const half* h12U = splitTok ? h12UBuf : (h12Tok + (size_t)s0 * (size_t)T * 2 * (size_t)I);
+    if (splitTok) {
+      gemmTN(w12, uvb + (size_t)s0 * (size_t)T * 768, CUDA_R_16F, h12UBuf, CUDA_R_16F, scT, 768, 2 * I, one, zero, 2 * I, C, 768);
+    }
+    for (int al0 = 0; al0 < N; ) {
+      const int alCount = std::min(maxAl, N - al0);
+      const size_t r0 = (size_t)s0 * (size_t)N + (size_t)al0;
+      const size_t r = (size_t)sc * (size_t)alCount;
+      if (useFused) {
+        s2qAtomSwigluK<<<dim3((unsigned)(2 * I / 128), (unsigned)((r + 127) / 128)), 256, S2Q_SMEM, STREAM>>>(
+            sqhAtom + r0 * 128, w12, h12U, h12Vb, atomScale, atomTok, atomPad, g, r0, (int)r, s0, N, T, I);
+      } else {
+        gemmTN(w12 + 768, sqhAtom + r0 * 128, CUDA_R_16F, h12Atom, CUDA_R_16F, r, 128, 2 * I, one, zero, 2 * I, C, 128);
+        const size_t nBase = (size_t)alCount * (size_t)(I >> 3);
+        swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
+                                                                  reinterpret_cast<const uint4*>(h12U),
+                                                                  reinterpret_cast<const uint4*>(h12Vb),
+                                                                  atomScale, atomTok, atomPad,
+                                                                  reinterpret_cast<uint4*>(g),
+                                                                  s0, sc, al0, alCount, N, T, I >> 3);
+      }
+      linearPre<half>(g, w3, dq + r0 * (size_t)Co, r, I, Co, 0.f, 0, 64.f);
+      al0 += alCount;
+    }
+    s0 += sc;
+  }
 }
 inline void transition(const float* x, float* out, size_t rows, int C, const std::string& p, int layer = -1,
                        bool residual = true, bool norm = true, int ldx = 0) {

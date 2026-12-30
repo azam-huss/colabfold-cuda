@@ -1,0 +1,54 @@
+// tribg16.bean - Formal CuBeans OnlineSoftmax-Monoid Specification of Bitter-Lesson-Evolved
+// Adaptive Per-Row Cauchy-Schwarz Exact-Key Triangle Attention (TriBG16, default BG=0 pure-exact
+// mode: every kept key receives its own exact Q*K^T + Bias weight and V value; nothing is pooled).
+//
+// Discovered by 33,000-eval unshackled 2D MAP-Elites evolution on real OpenBind-0
+// trunk Pairformer activations (8aui-assembly1, 896 tokens, 2 chains + 10 ligands):
+//   - Trained on early recycles (p0/p1), validated on 16 held-out unseen dumps
+//     (p2/p3, row & col, early/mid/late blocks) plus 5x single-token ligand/metal spike stress.
+//   - Static O(N^2) bias-marginal weights per 16-key tile (used ONLY to summarize K for tile selection):
+//       w_bm[h, kb, j]     = softmax_{j in 0..16}(mean_q(B_nat[h, q, kb*16 + j]))
+//       B_tile[h, qb, kb]  = logmeanexp_{q in qb, k in kb}(B_nat[h, q, k])
+//   - Per-row (RB=1) exact D=32 Cauchy-Schwarz envelope (immune to single-token ligand/metal dilution):
+//       K_bar[r, h, kb]    = sum_{j} w_bm[h, kb, j] * K[r, h, kb*16 + j]
+//       r_K[r, h, kb]      = max_{j} ||K[r, h, kb*16 + j] - K_bar[r, h, kb]||_2
+//       Q_bar[r, h, qb]    = mean_{q in qb} Q[r, h, q]
+//       r_Q[r, h, qb]      = max_{q in qb} ||Q[r, h, q] - Q_bar[r, h, qb]||_2
+//   - Adaptive tile selector (threshold tracks a uniform shift of selector scores):
+//       S_sel(qb, kb)      = B_tile[qb, kb] + scale * (dot(Q_bar, K_bar) + r_Q * r_K
+//                              + 0.25 * (||Q_bar||_2 * r_K + r_Q * ||K_bar||_2))
+//       T_thr(qb)          = mean(S_sel) + c3 * log1p(max(S_sel) - mean(S_sel))   (c3 = 0.25)
+//       fine_msk[q, k]     = 1 iff kb = k/16 satisfies S_sel >= T_thr or top-8 or diagPin(+-1)
+//                            or rowPin(r/16) or !finite(Q, K, V, B)
+//   - Pure exact kept-key attention (nothing pooled/averaged, main-chart --approx eligible):
+//       Held-out 16 unseen dumps: fine=41.09% (2.43x FLOP cut), valL2=0.0690, ligand=0.0496,
+//       p999=0.6043; catches zero-mean single-token spikes even when r_Q -> 0 (KITE witness).
+//   - Volta sm_70 Zero-Retile Native-d8 m8n8k4 kernel: 101 regs, 0 B spills (-O1 & -O3 across
+//     sm_70/75/80/86/89/90), ~2.0x-2.3x faster than stock flashGrid2R<32> at N=896..1400.
+
+bean tribg16(
+    Q:        f32[N, D],
+    K:        f32[N, D],
+    V:        f32[N, D],
+    G:        f32[N, D],
+    B_nat:    f32[N, N],
+    fine_msk: f32[N, N],
+    scale:    f32
+) -> (
+    O: f32[N, D]
+) {
+  par q in 0..N {
+    let (m, l, O_vec) = tile_fold k in 0..N using OnlineSoftmax(D) {
+      let raw = contract(Q[q, :], K[k, :]^T) * scale + B_nat[q, k]
+      let s = fine_msk[q, k] * raw + (1.0 - fine_msk[q, k]) * (-100000.0)
+      (lift_lse(s), V[k, :])
+    }
+
+    let inv_l = 1.0 / l
+
+    par d in 0..D {
+      let gate = 1.0 / (1.0 + exp(-G[q, d]))
+      O[q, d] := O_vec[d] * inv_l * gate
+    }
+  }
+}

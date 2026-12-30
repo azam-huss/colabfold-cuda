@@ -187,14 +187,14 @@ constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups 
 // PH: 1 the candidate groups only (into gcand / gnc), 2 the atoms only (from them). Two kernels, not one: in one, each
 // warp's phase-1 latency (binary searches, box loads) and phase-2 latency (the candidates' atoms) were served in series at
 // half occupancy (~245 us on ApoA1, where phase 1 alone is ~34).
-template <int PH>
+template <int PH, bool DUAL = false>
 __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int ngroups, int ncx, int ncy, float colwx, float colwy, float reach, float rc,
                            const float* shalf, const unsigned* driftBits, const unsigned* maxHz,
                            const float* sortZ, const int* zbin, const GBox* gb,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const float4* brec, const int* slotAtom, const int* inv,
                            const int* exStart, const int* exSlot, const int2* exGroup, const unsigned long long* exBloom,
                            int* list, Mask* lexcl, int* llen, int* overflow, bool half,
-                           const int* when, unsigned long long* counter, int* work, int* govf = nullptr) {
+                           const int* when, unsigned long long* counter, int* work, int* govf = nullptr, const float2* slj = nullptr) {
     // (govf: a group whose candidates or list overflowed its room - its pairs computed directly, groupForcesT - with the
     // list of them after the groups (govf[ngroups] the count, then the groups) and the room it wanted (govf[2 ngroups + 1]:
     // the host grows the list at a check). Cleared at each build: groupBoxes)
@@ -203,9 +203,11 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     if (PH == 2 && counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
     const float slack = __uint_as_float(*driftBits);
-    __shared__ float4 gp[BW][GS];   // the group's atoms, w: the cutoff and the atom's half skin
+    __shared__ float4 gp[BW][GS];   // the group's atoms, w: the cutoff and the atom's half skin (DUAL: half skin alone)
+    __shared__ unsigned gLJMask[DUAL ? BW : 1];
     __shared__ int rEnd[BW][32], rS0[BW][32], rN0[BW][32], rS1[BW][32];   // phase 1: each lane's runs, packed
     __shared__ float4 cbuf[PH == 2 ? BW : 1][64]; __shared__ int cent[PH == 2 ? BW : 1][64];   // phase 2: the atoms past the box test, waiting for a whole warp of them
+    __shared__ unsigned char cjl[DUAL && PH == 2 ? BW : 1][64];
     // the candidate groups live in global memory (gcand), written by phase 1 and read by phase 2: in shared memory they
     // were 16 KB a block and held the build's occupancy down
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
@@ -223,9 +225,20 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     int* candG = gcand + (size_t)g * GCAP;
     float4 c = gb[g].c, h = gb[g].h;
     if (c.w < 0) { if (l == 0) { llen[g] = 0; gnc[g] = 0; } continue; }
-    if (l < GS) { const float4 b = brec[g * GS + l]; gp[wl][l] = b.w >= 0.f ? make_float4(b.x, b.y, b.z, rc + b.w) : make_float4(1e30f, 1e30f, 1e30f, 0.f); }
+    if constexpr (DUAL) {
+        const float4 b = (l < GS) ? brec[g * GS + l] : make_float4(0.f, 0.f, 0.f, -1.f);
+        const bool hasL = (l < GS && b.w >= 0.f) && (slj[g * GS + l].y != 0.f);
+        const unsigned lm = __ballot_sync(0xffffffffu, hasL);
+        if (l == 0) gLJMask[wl] = lm;
+        if (l < GS) gp[wl][l] = b.w >= 0.f ? make_float4(b.x, b.y, b.z, b.w) : make_float4(1e30f, 1e30f, 1e30f, 0.f);
+    } else {
+        if (l < GS) { const float4 b = brec[g * GS + l]; gp[wl][l] = b.w >= 0.f ? make_float4(b.x, b.y, b.z, rc + b.w) : make_float4(1e30f, 1e30f, 1e30f, 0.f); }
+    }
     __syncwarp();
     const float r2max = reach * reach;
+    const float rC_pad = PC.rc + (reach - PC.rcL) + 1e-6f;
+    const float r2maxC = DUAL ? rC_pad * rC_pad : r2max;
+    const unsigned iLJMask = DUAL ? gLJMask[wl] : 0u;
     int nc = 0;
     if (PH == 1) {
     // the box's reach in fractional x and y: the sphere's, and the group box's corners (a triclinic box's f_x moves with
@@ -347,9 +360,10 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     unsigned sN = (unsigned)__ldg(candG + min(gq, nc - 1)) * GS + sub;
     int cN = __ldg(candG + min(GPP + gq, nc - 1));
     float4 pN = __ldg(brec + sN); unsigned long long bN = __ldg(exBloom + sN);
+    bool jLN = DUAL ? (__ldg(slj + sN).y != 0.f) : false;
     // (two sets of registers, a pass loading into the one it is not reading: with one, the compiler moved the record just
     // asked for into the current pass's registers at once, and the warp waited there - 16% of the kernel's samples)
-    unsigned sM = 0; float4 pM = pN; unsigned long long bM = 0;
+    unsigned sM = 0; float4 pM = pN; unsigned long long bM = 0; bool jLM = false;
     // two stages, the atoms that pass the first packed into whole warps for the second (cbuf, cent: 4 in 10 candidate atoms
     // are out of reach of the group's box, and a warp ran the 8 tests and what follows for the lanes that were not):
     // (1) the atom's image and the box test, into the buffer; (2) from the buffer, 32 at a time, the 8 tests, the
@@ -362,7 +376,9 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     auto stage2 = [&](const int nv) {
         bool keep = false; uint32_t im = 0; int ent = 0;
         if (l < nv) {
-            const float4 p = cbuf[wl][(head + l) & 63]; ent = cent[wl][(head + l) & 63];
+            const int bi = (head + l) & 63;
+            const float4 p = cbuf[wl][bi]; ent = cent[wl][bi];
+            const bool jLJ = DUAL ? (cjl[wl][bi] != 0) : false;
             const float hj = fabsf(p.w);
             const unsigned s = (unsigned)ent >> 7;
             const bool mayEx = __float_as_uint(p.w) >> 31;   // (the filter: a partner's group might be this one)
@@ -372,7 +388,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
             for (int a = 0; a < GS; a++) {
                 float4 q = gp[wl][a];
                 float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
-                const float rr = q.w + hj;                 // the pair's reach: the cutoff and both half skins
+                const float rr = DUAL ? ((((iLJMask >> a) & 1u) && jLJ ? PC.rcL : PC.rc) + q.w + hj) : (q.w + hj);
                 if (dx * dx + dy * dy + dz * dz < rr * rr) im |= 1u << a;
             }
             if (im) {
@@ -403,8 +419,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         }
         count += __popc(b);
     };
-    auto pass = [&](const int k0, const unsigned s, float4 p, const unsigned long long bl, unsigned& sX, float4& pX, unsigned long long& bX) {
-        sX = (unsigned)cN * GS + sub; pX = __ldg(brec + sX); bX = __ldg(exBloom + sX);
+    auto pass = [&](const int k0, const unsigned s, float4 p, const unsigned long long bl, const bool jLJ, unsigned& sX, float4& pX, unsigned long long& bX, bool& jLX) {
+        sX = (unsigned)cN * GS + sub; pX = __ldg(brec + sX); bX = __ldg(exBloom + sX); if constexpr (DUAL) jLX = (__ldg(slj + sX).y != 0.f);
         cN = __ldg(candG + min(k0 + 2 * GPP + gq, nc - 1));
         const float hj = p.w; bool in = false; int code = 52;   // (52: no shift)
         if (k0 + gq < nc && hj >= 0.f) {
@@ -422,21 +438,23 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
             }
             // against the group's box (one test)
             const float bx_ = fmaxf(0.f, fabsf(p.x - c.x) - h.x), by_ = fmaxf(0.f, fabsf(p.y - c.y) - h.y), bz_ = fmaxf(0.f, fabsf(p.z - c.z) - h.z);
-            in = bx_ * bx_ + by_ * by_ + bz_ * bz_ < r2max;
+            const float r2lim = (DUAL && !(jLJ && iLJMask != 0u)) ? r2maxC : r2max;
+            in = bx_ * bx_ + by_ * by_ + bz_ * bz_ < r2lim;
         }
         const unsigned b = __ballot_sync(0xffffffffu, in);
         if (in) {
             const int at = (head + fill + __popc(b & ((1u << l) - 1))) & 63;   // (a ring: nothing moves when a warp of them is taken)
             cbuf[wl][at] = make_float4(p.x, p.y, p.z, __uint_as_float(__float_as_uint(hj) | ((bl & gbit) ? 0x80000000u : 0u)));   // (the sign: the exception filter's bit)
             cent[wl][at] = (int)(s << 7) | code;
+            if constexpr (DUAL) cjl[wl][at] = jLJ ? 1u : 0u;
         }
         fill += __popc(b);
         __syncwarp();
         if (fill >= 32) { stage2(32); head += 32; fill -= 32; __syncwarp(); }
     };
     for (int k0 = 0; k0 < nc; k0 += 2 * GPP) {
-        pass(k0, sN, pN, bN, sM, pM, bM);
-        if (k0 + GPP < nc) pass(k0 + GPP, sM, pM, bM, sN, pN, bN);
+        pass(k0, sN, pN, bN, jLN, sM, pM, bM, jLM);
+        if (k0 + GPP < nc) pass(k0 + GPP, sM, pM, bM, jLM, sN, pN, bN, jLN);
     }
     if (fill) stage2(fill);
     if (l == 0) { llen[g] = min(count, PC.lcap);
@@ -473,7 +491,7 @@ struct DirectArgs {
 template <class R> __device__ __forceinline__ typename V4<R>::t posOf(const DirectArgs& A, int s);
 template <> __device__ __forceinline__ float4 posOf<float>(const DirectArgs& A, int s) { return A.spos[s]; }
 template <> __device__ __forceinline__ double4 posOf<double>(const DirectArgs& A, int s) { return A.sposD[s]; }
-template <bool ENERGY, int MODE, class R = float>
+template <bool ENERGY, int MODE, class R = float, bool DUAL = false>
 __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*rS0)[32], int (*rN0)[32], int (*rS1)[32], typename V4<R>::t* force, double& e,
                             const float2* tab = nullptr, const int* scls = nullptr, int ncls = 0) {   // (tab: the Lennard-Jones term by the classes' table - groupForcesT's TAB)
     using V = typename V4<R>::t; const auto& CC = Cst<R>::c(); constexpr int NG = Cst<R>::NG, N6 = Cst<R>::N6;
@@ -483,7 +501,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
     const R sgi = R(fabsf(li.x)); const R ci6 = A.sc6 ? R(A.sc6[si]) : R(0);   // (sigma's sign is the overflow mark)
     const int e0 = A.exStart[i], e1 = A.exStart[i + 1], g = si / GS, cli = tab ? scls[si] : 0;
     const unsigned long long exb = A.exBloom[si];
-    const float slack = __uint_as_float(*A.driftBits), rc = PC.rc;
+    const float slack = __uint_as_float(*A.driftBits), rc = (DUAL && li.y != 0.f) ? PC.rcL : PC.rc;
     const float rfx = (rc + slack) * PC.gfx, rfy = (rc + slack) * PC.gfy;
     const int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;
     float3 fc = fractional(c.x, c.y, c.z); fc.x -= floorf(fc.x); fc.y -= floorf(fc.y);
@@ -505,7 +523,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
             if (!PC.tric) {
                 const float dx = fmaxf(0.f, fabsf(wrap((cx + 0.5f) * colwx - c.x, 0)) - 0.5f * colwx - slack),
                             dy = fmaxf(0.f, fabsf(wrap((cy + 0.5f) * colwy - c.y, 1)) - 0.5f * colwy - slack);
-                near = dx * dx + dy * dy < PC.rc2;
+                near = dx * dx + dy * dy < rc * rc;
             } else {
                 const float ux = (cx + 0.5f) / ncx - fc.x, uy = (cy + 0.5f) / ncy - fc.y;
                 near = fabsf(ux - rintf(ux)) - 0.5f / ncx < rfx && fabsf(uy - rintf(uy)) - 0.5f / ncy < rfy;
@@ -554,13 +572,16 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
             if (__float_as_uint(lj.x) >> 31) { if (MODE == 1 || j < i) return; }   // (an overflow atom's: its own)
             R dx = cr.x - pj.x, dy = cr.y - pj.y, dz = cr.z - pj.z; wrap3T<R>(dx, dy, dz);
             const R r2 = dx * dx + dy * dy + dz * dz;
-            if (r2 >= CC.rc2) return;
+            const bool onC = r2 < CC.rc2;
+            const bool bothLJ = (li.y != 0.f && lj.y != 0.f);
+            if constexpr (DUAL) { if (!onC && !(bothLJ && r2 < R(PC.rcL2))) return; }
+            else { if (!onC) return; }
             if ((exb >> ((sl / GS) & 63)) & 1ull) {   // (a partner's group, perhaps: the partners walked)
                 bool ex = false;
                 for (int q = e0; q < e1; q++) ex |= A.exList[q] == j;
                 if (ex) return;
             }
-            const R ir = rsq<R>(r2), ir2 = ir * ir, u = r2 * CC.inv_rc2, qq = qi * pj.w;
+            const R ir = rsq<R>(r2), ir2 = ir * ir, u = onC ? (r2 * CC.inv_rc2) : R(0), qq = onC ? (qi * pj.w) : R(0);
             R fr = qq * (ir * ir2 + hornerT<NG - 1>(CC.dpgs, u));
             if (ENERGY) e += (double)(qq * (ir - hornerT<NG>(CC.pg, u) * CC.inv_rc));
             if (tab) {
@@ -595,7 +616,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
     for (int o = 16; o; o >>= 1) { fx += __shfl_xor_sync(0xffffffffu, fx, o); fy += __shfl_xor_sync(0xffffffffu, fy, o); fz += __shfl_xor_sync(0xffffffffu, fz, o); }
     if (l == 0) { atomicAdd(&force[si].x, fx); atomicAdd(&force[si].y, fy); atomicAdd(&force[si].z, fz); }
 }
-template <class R = float>
+template <class R = float, bool DUAL = false>
 __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, DirectArgs A, const int* inv, typename V4<R>::t* force, const int* skip, int* work,
                                                       const float2* tab = nullptr, const int* scls = nullptr, int ncls = 0) {
     if (skip && *skip) return;   // (the pairs are the all-pairs fallback's this evaluation: allpairs.cuh)
@@ -609,7 +630,7 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
     for (;;) {
         int w = 0; if ((threadIdx.x & 31) == 0) w = atomicAdd(work, 1); w = __shfl_sync(0xffffffffu, w, 0);
         if (w >= count) break;
-        directPairs<false, 0, R>(A, inv[flags[2 + w]], rEnd, rS0, rN0, rS1, force, e, tab, scls, ncls);
+        directPairs<false, 0, R, DUAL>(A, inv[flags[2 + w]], rEnd, rS0, rN0, rS1, force, e, tab, scls, ncls);
         __syncwarp();
     }
 }
@@ -661,7 +682,7 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // TAB: the Lennard-Jones term from a table by the two atoms' classes (tab: A, B of A / r^12 - B / r^6, ncls a side;
 // scls: each slot's class, 0 an atom with none) in place of the Lorentz-Berthelot one - a caller's own pair term of
 // that form (CHARMM's NBFIX as a CustomNonbondedForce) with this one's, in this one pass over the list
-template <bool ENERGY, bool FB = false, bool LJP = false, class R = float, bool TAB = false>
+template <bool ENERGY, bool FB = false, bool LJP = false, class R = float, bool TAB = false, bool DUAL = false>
 // (the hot variant - float, forces only - held to 64 registers, 8 blocks an SM: occupancy 44 -> 50%, Cellulose 1329 ->
 // 1312 us a step, DHFR unchanged, no spills; the double, energy, LJPME and fallback variants spill under it, 12-1160 bytes)
 __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY && !FB && !LJP) ? 8 : 1) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
@@ -713,7 +734,7 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
             for (int a = 0; a < GS; a++) {
                 const int si = g * GS + a;
                 if (slotAtom[si] < 0 || (__float_as_uint(slj[si].x) >> 31)) continue;   // (an overflow atom: overflowForces')
-                directPairs<ENERGY, 1, R>(*da, si, rE, rS0, rN0, rS1, force, ed, TAB ? tab : nullptr, scls, ncls);
+                directPairs<ENERGY, 1, R, DUAL>(*da, si, rE, rS0, rN0, rS1, force, ed, TAB ? tab : nullptr, scls, ncls);
             }
             if (ENERGY) { for (int o = 16; o; o >>= 1) ed += __shfl_xor_sync(0xffffffffu, ed, o); if (l == 0) atomicAdd(energy, ed); }
         }
@@ -741,33 +762,36 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
             const V pi = ip[wl][a];
             const R dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
             const R r2 = dx * dx + dy * dy + dz * dz;
-            const bool on = ((ex >> a) & 1u) && r2 < C.rc2;
-            const R rs = on ? r2 : C.rc2;                       // a safe argument where off
-            const R ir = rsq<R>(rs), ir2 = ir * ir, u = rs * C.inv_rc2;
-            const R qq = on ? pi.w * pj.w : R(0);
+            const float2 li = il[wl][a];
+            const bool exOn = (ex >> a) & 1u;
+            const bool onC = exOn && r2 < C.rc2;
+            const bool onL = DUAL ? (exOn && r2 < R(PC.rcL2)) : onC;
+            const R rs = (DUAL ? onL : onC) ? r2 : C.rc2;        // a safe argument where off
+            const R ir = rsq<R>(rs), ir2 = ir * ir;
+            const R u = (DUAL ? onC : true) ? (rs * C.inv_rc2) : R(0);
+            const R qq = onC ? pi.w * pj.w : R(0);
             R fr = qq * (ir * ir2 + hornerT<NG - 1>(C.dpgs, u));     // dpgs: dPg/du with 2/rc^3 folded in
             if (ENERGY) e += qq * (ir - hornerT<NG>(C.pg, u) * C.inv_rc);
             if constexpr (TAB) {
                 const int ci = icl[wl][a];
                 if (ci != 0) {                                 // uniform: the group's atom has a class (not a water hydrogen)
                     const float2 ab = __ldg(tab + ci * ncls + cl);
-                    const R ir6 = ir2 * ir2 * ir2, A_ = on ? R(ab.x) : R(0), B_ = on ? R(ab.y) : R(0);
+                    const R ir6 = ir2 * ir2 * ir2, A_ = onL ? R(ab.x) : R(0), B_ = onL ? R(ab.y) : R(0);
                     R elj = (A_ * ir6 - B_) * ir6, frlj = (R(12) * A_ * ir6 - R(6) * B_) * ir6 * ir2;
                     ljSwitchT<R>(rs, ir, elj, frlj);
                     if (ENERGY) e += elj;
                     fr += frlj;
                 }
             } else {
-            const float2 li = il[wl][a];
             if (li.y != 0.f) {                                 // uniform: the group's atom has LJ (not a water hydrogen)
-                const R ep24 = on ? R(li.y) * R(lj.y) : R(0);  // 24 eps (each atom holds sqrt(24 eps))
+                const R ep24 = onL ? R(li.y) * R(lj.y) : R(0); // 24 eps (each atom holds sqrt(24 eps))
                 const R sg = R(li.x) + R(lj.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
                 R elj = (R(1) / R(6)) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (R(2) * sr6 - R(1)) * ir2;
                 ljSwitchT<R>(rs, ir, elj, frlj);
                 if (ENERGY) e += elj;
                 fr += frlj;
                 if (LJP) {
-                    const R c6 = on ? R(ic6[wl][a]) * R(cj) : R(0);
+                    const R c6 = onL ? R(ic6[wl][a]) * R(cj) : R(0);
                     fr += c6 * hornerT<N6 - 1>(C.dp6s, u);
                     if (ENERGY) { const R sc2 = sg * sg * C.inv_rc2, s6 = sc2 * sc2 * sc2; e += c6 * (hornerT<N6>(C.p6, u) - C.inv_rc6) - (R(1) / R(6)) * ep24 * (s6 * s6 - s6); }
                 }

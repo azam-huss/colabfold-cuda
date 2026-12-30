@@ -17,10 +17,20 @@ SPEC.loader.exec_module(cm)
 
 class CheckMultiGpuTest(unittest.TestCase):
     def test_empty_cuda_visible_devices_returns_zero(self):
-        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False), \
-             mock.patch.object(cm.subprocess, "run") as smi:
-            self.assertEqual(cm.gpu_count(), 0)
-            smi.assert_not_called()
+        for val, expected in (
+            ("", 0),
+            ("-1", 0),
+            ("NoDevFiles", 0),
+            ("0,-1", 1),
+            ("0,1", 2),
+            ("GPU-1234abcd-5678,MIG-abcd-1234", 2),
+            ("0, ,1", 1),
+        ):
+            with self.subTest(val=val), \
+                 mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": val}, clear=False), \
+                 mock.patch.object(cm.subprocess, "run") as smi:
+                self.assertEqual(cm.gpu_count(), expected)
+                smi.assert_not_called()
 
     def test_fold_removes_stale_output_and_rejects_empty_file(self):
         with tempfile.TemporaryDirectory() as td:
@@ -141,6 +151,16 @@ class CheckMultiGpuTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 1)
                 report = json.loads((Path(td) / "multigpu-report.json").read_text(encoding="utf-8"))
                 self.assertEqual(len(report["correctness"]), 2)
+
+    def test_main_rejects_nonpositive_sizes_and_negative_big(self):
+        for bad_flags in (["--sizes=0"], ["--sizes=4,-2"], ["--sizes=abc"], ["--big=-4"]):
+            with self.subTest(flags=bad_flags), \
+                 mock.patch.object(sys, "argv", ["check-multigpu.py", "--skip-build", "--gpus=1", *bad_flags]), \
+                 mock.patch.object(cm, "fold") as fold_mock:
+                with self.assertRaises(SystemExit) as ctx:
+                    cm.main()
+                self.assertEqual(ctx.exception.code, 2)
+                fold_mock.assert_not_called()
 
 
 if __name__ == "__main__":

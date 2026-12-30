@@ -253,6 +253,75 @@ class ScratchProofTests(Files):
                 self.assertIsNone(outs)
                 self.assertIn(expected, err)
 
+    def test_strict_cli_rejects_unknown_flags_and_handles_help_and_port_space(self):
+        m = self.subject()
+        for bad_args in (
+            ("--mode=0,1",),
+            ("--no-builds",),
+            ("--port=bogus",),
+            ("--port",),
+            ("--tmp=",),
+            ("--skip-models=,",),
+            ("stray",),
+        ):
+            with self.subTest(bad_args=bad_args), contextlib.redirect_stderr(io.StringIO()):
+                code, _ = cli(m, *bad_args)
+                self.assertNotEqual(code, 0)
+
+        code, out = cli(m, "--help")
+        self.assertEqual(code, 0)
+        self.assertIn("usage:", out)
+
+        baseline_stub = SimpleNamespace(cuda_baseline=lambda *a, **kw: str(self.tmp / "baseline.json"))
+        with patch.object(sys, "path", sys.path[:]), patch.dict(sys.modules, {"gate_baseline": baseline_stub}):
+            m.configure(["--port", "af2", "--no-build", f"--tmp={self.tmp}"])
+            self.assertEqual(m.PORT, "af2")
+            m.configure(["--port", "af3", "--no-build", f"--tmp={self.tmp}"])
+            self.assertEqual(m.PORT, "af3")
+            self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / "af3/gate.py").resolve())
+            self.assertTrue(hasattr(m.gate, "cases"))
+            m.configure(["--port", "af2", "--no-build", f"--tmp={self.tmp}"])
+            self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / "af2/gate.py").resolve())
+
+    def test_space_separated_tmp_flag_imports_real_port_gates(self):
+        baseline_stub = SimpleNamespace(cuda_baseline=lambda *a, **kw: str(self.tmp / "baseline.json"))
+        spec = importlib.util.spec_from_file_location("scratch_proof_tmp_space", ROOT / "dev/scratch_proof.py")
+        m = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "argv", ["pytest"]):
+            spec.loader.exec_module(m)
+        for port in ("af2", "af3", "ef2"):
+            with self.subTest(port=port), \
+                    patch.object(sys, "path", sys.path[:]), \
+                    patch.dict(sys.modules, {"gate_baseline": baseline_stub}), \
+                    patch.object(sys, "argv", ["dev/scratch_proof.py", "--port", port, "--tmp", str(self.tmp), "--no-build"]):
+                m.configure(["--port", port, "--tmp", str(self.tmp), "--no-build"])
+                self.assertEqual(m.PORT, port)
+                self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / f"{port}/gate.py").resolve())
+                self.assertEqual(m.gate.TMP, str(self.tmp.resolve()))
+
+    def test_explicit_empty_argv_resets_prior_configuration(self):
+        m = self.subject("--modes=0,1")
+        with patch.object(sys, "path", sys.path[:]), patch.dict(sys.modules, {"gate": m.gate}), \
+                patch.object(m, "fold_cases", return_value=[]):
+            with self.assertRaises(SystemExit):
+                m.main([])
+        self.assertEqual(m.PORT, "af2")
+        self.assertEqual(m.MODES, ["0", "1", "2", "ship"])
+        self.assertTrue(m.BUILD)
+
+    def test_unknown_skip_models_fails_loudly(self):
+        code, out = self.run_proof("--modes=0,1", "--skip-models=nonexistent_model")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("all identical", out)
+
+    def test_import_with_foreign_argv_has_no_side_effects(self):
+        spec = importlib.util.spec_from_file_location("scratch_proof_clean", ROOT / "dev/scratch_proof.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "argv", ["pytest", "--unknown-foreign-flag"]):
+            spec.loader.exec_module(module)
+        self.assertFalse(module._configured)
+        self.assertIsNone(module.gate)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

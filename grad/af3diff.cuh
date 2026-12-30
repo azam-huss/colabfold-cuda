@@ -1196,7 +1196,7 @@ struct DiffRun {
   LnSave pln;
   int n = 0, S = 1;     // tokens, and samples batched
   size_t capRows = 0, capNn = 0;
-  bool keep = false;
+  bool keep = false, streamPl = false;
   std::vector<DiffBlockSave> saves;
   size_t keptBytes = 0;
   cudaEvent_t* timed = nullptr;
@@ -1216,26 +1216,38 @@ inline void releaseRun(DiffRun& r) {
   cudaMemPool_t pool; GK(cudaDeviceGetDefaultMemPool(&pool, dev));
   GK(cudaMemPoolTrimTo(pool, 0));
 }
+#ifndef LF_GRAD_DIFF_STREAM_PL
+#define LF_GRAD_DIFF_STREAM_PL 0
+#endif
+inline bool gradDiffStreamPlOn() {
+  return LF_GRAD_DIFF_STREAM_PL != 0;
+}
 inline void transformerForward(DiffTransformer& t, DiffRun& r, const real* act, const real* cond, const real* mask,
                                const real* pairCond, real* out, int n, int S = 1, bool logitsKept = false) {
   const Arena::Mark m0 = ARENA.mark();
   const size_t nn = (size_t)n * n, rows = (size_t)n * S;
   const int nb = (int)t.blocks.size();
-  if (r.n != n) logitsKept = false;
-  if (r.acts.empty() || rows > r.capRows || nn > r.capNn) {
+  const bool wantStream = gradDiffStreamPlOn() && t.perSuper > 0 && nb > t.perSuper;
+  if (r.n != n || wantStream != r.streamPl) logitsKept = false;
+  if (r.acts.empty() || rows > r.capRows || nn > r.capNn || wantStream != r.streamPl) {
     logitsKept = false;
     const size_t capRows = std::max(rows, r.capRows), capNn = std::max(nn, r.capNn);
     freeRun(r);
+    r.streamPl = wantStream;
     r.acts.assign(nb + 1, nullptr);
     for (auto& p : r.acts) GK(cudaMallocAsync(&p, capRows * t.C * sizeof(real), STREAM));
     GK(cudaMallocAsync(&r.pn, capNn * t.Cz * sizeof(real), STREAM));
-    GK(cudaMallocAsync(&r.pl, (size_t)nb * t.H * capNn * sizeof(real), STREAM));
+    const int plBlocks = wantStream ? t.perSuper : nb;
+    GK(cudaMallocAsync(&r.pl, (size_t)plBlocks * t.H * capNn * sizeof(real), STREAM));
     r.capRows = capRows; r.capNn = capNn;
   }
   r.n = n; r.S = S;
   r.saves.clear();
   ARENA.rewind(m0);
-  if (!logitsKept) {
+  if (r.streamPl) {
+    real* mean = ARENA.get(nn); real* rstd = ARENA.get(nn);
+    lnFwdK<<<blocks(nn, 8), 256, 0, STREAM>>>(pairCond, t.pairNorm.g.w, nullptr, r.pn, mean, rstd, nn, t.Cz, t.pairNorm.eps);
+  } else if (!logitsKept) {
     real* mean = ARENA.get(nn); real* rstd = ARENA.get(nn);
     lnFwdK<<<blocks(nn, 8), 256, 0, STREAM>>>(pairCond, t.pairNorm.g.w, nullptr, r.pn, mean, rstd, nn, t.Cz, t.pairNorm.eps);
     real* flat = ARENA.get(nn * t.perSuper * t.H);
@@ -1267,12 +1279,22 @@ inline void transformerForward(DiffTransformer& t, DiffRun& r, const real* act, 
   }
   const Arena::Mark mLoop = ARENA.mark();
   if (r.timed) GK(cudaEventRecord(r.timed[0], STREAM));
+  real* sbFlatF = r.streamPl ? ARENA.get(nn * t.perSuper * t.H) : nullptr;
+  const Arena::Mark mLoop2 = ARENA.mark();
   for (int b = 0; b < nb; ++b) {
-    if (!r.keep) ARENA.rewind(mLoop);
-    DiffBlockSave sv = diffBlockForward(t, t.blocks[b], r.acts[b], cond, mask, r.pl + (size_t)b * t.H * nn,
+    if (!r.keep) ARENA.rewind(mLoop2);
+    const int sb = r.streamPl ? (b / t.perSuper) : 0;
+    const int b0 = r.streamPl ? (sb * t.perSuper) : 0;
+    if (r.streamPl && b == b0) {
+      const int cnt = std::min(t.perSuper, nb - b0);
+      t.superProj[sb].forward(r.pn, sbFlatF, nn);
+      superBiasAllK<<<blocks((size_t)cnt * t.H * nn), 256, 0, STREAM>>>(sbFlatF, r.pl, n, t.H, t.perSuper, cnt, false);
+    }
+    DiffBlockSave sv = diffBlockForward(t, t.blocks[b], r.acts[b], cond, mask, r.pl + (size_t)(b - b0) * t.H * nn,
                                         r.acts[b + 1], n, S, tmpC, tmpW, condHat, tmpCn, condBf);
     if (r.keep) r.saves.push_back(sv);
   }
+  (void)mLoop;
   if (r.timed) GK(cudaEventRecord(r.timed[1], STREAM));
   if (r.keep) r.keptBytes = ARENA.used - used0;
   else ARENA.rewind(m0);
@@ -1287,10 +1309,11 @@ inline void transformerBackward(DiffTransformer& t, DiffRun& r, const real* cond
   if (!r.dx) {
     GK(cudaMallocAsync(&r.dx, r.capRows * t.C * sizeof(real), STREAM));
     GK(cudaMallocAsync(&r.tmp, r.capRows * t.C * sizeof(real), STREAM));
-    GK(cudaMallocAsync(&r.dpl, (size_t)nb * t.H * r.capNn * sizeof(real), STREAM));
+    const int dplBlocks = r.streamPl ? t.perSuper : nb;
+    GK(cudaMallocAsync(&r.dpl, (size_t)dplBlocks * t.H * r.capNn * sizeof(real), STREAM));
   }
   real *dx = r.dx, *dpl = r.dpl, *tmp = r.tmp;
-  GK(cudaMemsetAsync(dpl, 0, (size_t)nb * t.H * nn * sizeof(real), STREAM));
+  if (!r.streamPl) GK(cudaMemsetAsync(dpl, 0, (size_t)nb * t.H * nn * sizeof(real), STREAM));
   GK(cudaMemcpyAsync(dx, dout, rows * t.C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
   real *condHat = nullptr, *condRstd = nullptr, *dcondHat = nullptr;
   const void* condBf = nullptr;
@@ -1303,20 +1326,40 @@ inline void transformerBackward(DiffTransformer& t, DiffRun& r, const real* cond
   const bool wantBf = nb && (((int)r.saves.size() == nb && r.saves[0].bf) || diffBfOk(t.C, t.Cc, t.D, t.C * t.factor));
   if (wantBf) condBf = toBf(cond, rows * t.Cc);
 #endif
+  real* sbFlatB = r.streamPl ? ARENA.get(nn * t.perSuper * t.H) : nullptr;
+  real* dpnStream = r.streamPl ? ARENA.zeros(nn * t.Cz) : nullptr;
   const Arena::Mark mLoop = ARENA.mark();
   for (int b = nb; b-- > 0;) {
     ARENA.rewind(mLoop);
-    const real* pl = r.pl + (size_t)b * t.H * nn;
+    const int sb = r.streamPl ? (b / t.perSuper) : 0;
+    const int b0 = r.streamPl ? (sb * t.perSuper) : 0;
+    const int cnt = r.streamPl ? std::min(t.perSuper, nb - b0) : nb;
+    if (r.streamPl && b == b0 + cnt - 1) {
+      t.superProj[sb].forward(r.pn, sbFlatB, nn);
+      superBiasAllK<<<blocks((size_t)cnt * t.H * nn), 256, 0, STREAM>>>(sbFlatB, r.pl, n, t.H, t.perSuper, cnt, false);
+      GK(cudaMemsetAsync(dpl, 0, (size_t)cnt * t.H * nn * sizeof(real), STREAM));
+    }
+    const real* pl = r.pl + (size_t)(b - b0) * t.H * nn;
     const DiffBlockSave s = (int)r.saves.size() == nb ? r.saves[b]
         : diffBlockForward(t, t.blocks[b], r.acts[b], cond, mask, pl, tmp, n, S, nullptr, nullptr, condHat, nullptr, condBf);
-    diffBlockBackward(t, t.blocks[b], s, r.acts[b], cond, mask, pl, dx, dx, dcond, dpl + (size_t)b * t.H * nn, n, S,
+    diffBlockBackward(t, t.blocks[b], s, r.acts[b], cond, mask, pl, dx, dx, dcond, dpl + (size_t)(b - b0) * t.H * nn, n, S,
                       condHat, dcondHat, condBf);
+    if (r.streamPl && b == b0) {
+      superBiasAllK<<<blocks(nn * t.perSuper * t.H), 256, 0, STREAM>>>(sbFlatB, dpl, n, t.H, t.perSuper, cnt, true);
+      t.superProj[sb].backward(r.pn, sbFlatB, dpnStream, nn, true);
+    }
   }
   if (dcondHat)
     xNormBwdK<<<(unsigned)std::min<size_t>(blocks(rows, 8), 1024), 256, 0, STREAM>>>(condHat, condRstd, dcondHat, dcond,
                                                                                      rows, t.Cc, true);
-  ARENA.rewind(m0);
-  {
+  if (r.streamPl) {
+    real *mean = ARENA.get(nn), *rstd = ARENA.get(nn), *y = ARENA.get(nn * t.Cz);
+    lnFwdK<<<blocks(nn, 8), 256, 0, STREAM>>>(pairCond, t.pairNorm.g.w, nullptr, y, mean, rstd, nn, t.Cz, t.pairNorm.eps);
+    LnSave ls{pairCond, mean, rstd};
+    diffLnBackward(t.pairNorm, ls, dpnStream, dpairCond, nn, true);
+    ARENA.rewind(m0);
+  } else {
+    ARENA.rewind(m0);
     real* dflat = ARENA.get(nn * t.perSuper * t.H);
     real* dpn = ARENA.zeros(nn * t.Cz);
     for (int sb = 0; sb * t.perSuper < nb; ++sb) {

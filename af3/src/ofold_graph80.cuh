@@ -979,6 +979,11 @@ inline void msaTrunkV2T(const Ctx& c, const MsaPass& mp, PT* z, const float* emb
   msaEmbedK<<<blocks(R * (size_t)Cm), 256, 0, STREAM>>>(m, p("msa_projection/weight"), mp.tok, mp.del, query, S, T, Cm, Wd);
   const L g = p.sub("row_gate");
   const int Hg = rowGateWidth(g);
+#if LF_OFOLD_MSA_ROWCHUNK
+  float* score = work.score;
+  float* root = work.root;
+  msaRowGate(c, g, query, m, mp.tok, mp.del, S, T, Cm, Hg, score, root, false);
+#else
   float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
   float* score = work.score;
   float* root = work.root;
@@ -986,6 +991,7 @@ inline void msaTrunkV2T(const Ctx& c, const MsaPass& mp, PT* z, const float* emb
                                   g("score_projection/weight"), g("score_projection/bias"), score);
   rowWeightsK<<<1, 256, 0, STREAM>>>(score, root, S, c.anyPolymer ? 1 : 0);
   fr(hid);
+#endif
   float* mm = work.mm;
   float* count = work.count;
   outerMaskK<<<blocks(R), 256, 0, STREAM>>>(mm, root, c.tokMask, S, T);

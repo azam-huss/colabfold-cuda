@@ -13,16 +13,28 @@
 #ifndef LF_TRI_WIDE_ADA
 #define LF_TRI_WIDE_ADA 0
 #endif
+#ifndef LF_TRIWA_OUT_ONLY_SM89
+#define LF_TRIWA_OUT_ONLY_SM89 0
+#endif
+// LF_TRI_WIDE_ADA_HALFGATE=1: triInGemmAdaK writes the gate t2 in FP16 instead of E4M3, and the output
+// side reads it with triOutAdaK<..., T2E8=false>, which already exists. Default 0: today's E4M3 gate.
+#ifndef LF_TRI_WIDE_ADA_HALFGATE
+#define LF_TRI_WIDE_ADA_HALFGATE 0
+#endif
 
 #if LF_TRI_WIDE_ADA
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <type_traits>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 
 namespace triwa {
+
+using T2In = std::conditional_t<LF_TRI_WIDE_ADA_HALFGATE != 0, half, __nv_fp8_e4m3>;   // the gate triIn writes
 
 struct RectDesc {
   int i0 = 0;
@@ -40,6 +52,17 @@ struct RectDesc {
 // while the output stayed byte-identical and triInGemmAdaK launches halved at 1,000 tokens.
 // Keep 16 MB unless a card says otherwise.
 constexpr size_t CHUNK_X8_BYTES = 16ull << 20;
+
+// Rows of x8 one chunk holds at this width, and the padded row count behind tri.adax / tri.adari.
+// One definition, used by the launch (triwide_ada_host.cuh) and by the scratch lever
+// (pairtrack.cuh), so the bytes reserved and the bytes allocated cannot drift apart.
+inline int chunkRows(int C) {
+  return std::max(128, (int)((CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
+}
+inline size_t chunkPadRows(int C, size_t cs) {
+  return ((size_t)std::min<size_t>((size_t)chunkRows(C), cs) + 127) & ~(size_t)127;
+}
+
 constexpr uint32_t IN_A_BYTES = 128u * 64u;     // 8,192 B
 constexpr uint32_t IN_B_BYTES = 128u * 64u;     // 8,192 B
 constexpr uint32_t IN_STG_BYTES = IN_A_BYTES + IN_B_BYTES;  // 16,384 B
@@ -67,7 +90,7 @@ bool launchTriIn(bool pair16, bool tr, int C,
                  const float* lnScale, const float* lnOffset,
                  const uint8_t* w8, const float* colInv,
                  uint8_t* x8, float* rowInv, int rChunk,
-                 __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, __nv_fp8_e4m3* t2,
+                 __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, T2In* t2,
                  int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream);
 
 // One-time weight packer for triOut:

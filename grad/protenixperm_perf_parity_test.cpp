@@ -716,6 +716,111 @@ int main(int argc, char** argv) {
       assertExactParity("mixed_entity_asym_contig", pMix, keepSub, xpSub, 2222, false);
       assertExactParity("mixed_entity_asym_spatial", pMix, keepSub, xpSub, 2223, true);
     }
+
+    // Exact centroid ties, 1e-11 near-ties (certified bound fallback), and negative-asym ties
+    {
+      of3::PermInput pTie;
+      std::vector<int> kTie;
+      std::vector<double> xTie;
+      buildComplex({{{8, 12, 10, false}}, 96, false, false}, 31415, pTie, kTie, xTie);
+      const int D = pTie.dense;
+      for (int r = 0; r < 12; ++r) {
+        for (int s = 0; s < D; ++s) {
+          for (int q = 0; q < 3; ++q) {
+            pTie.xt[((3 * 12 + r) * D + s) * 3 + q] = pTie.xt[((2 * 12 + r) * D + s) * 3 + q];
+            pTie.xt[((5 * 12 + r) * D + s) * 3 + q] = pTie.xt[((4 * 12 + r) * D + s) * 3 + q] + (q == 0 ? 1e-11 : 0.0);
+          }
+        }
+      }
+      assertExactParity("exact_and_near_tie_8copy", pTie, kTie, xTie, 31415, false);
+      for (int& a : pTie.asym) a = -100 - a;
+      assertExactParity("neg_asym_tie_8copy", pTie, kTie, xTie, 31416, false);
+    }
+
+    // Large 40-atom symmetric ligand (>32 atoms, long atom names >8 chars)
+    {
+      of3::PermInput pLig;
+      const int D = 4;
+      pLig.n = 48;
+      pLig.dense = D;
+      pLig.ent.resize(pLig.n);
+      pLig.sym.assign(pLig.n, 0);
+      pLig.asym.resize(pLig.n);
+      pLig.keyAsym.resize(pLig.n);
+      pLig.molTok.resize(pLig.n);
+      pLig.ri.resize(pLig.n);
+      pLig.ligand.resize(pLig.n);
+      pLig.centre.resize(pLig.n);
+      pLig.name.assign((size_t)pLig.n * D, "");
+      pLig.xt.assign((size_t)pLig.n * D * 3, 0.0);
+      pLig.gm.assign((size_t)pLig.n * D, 0.0);
+      std::vector<double> xLig((size_t)pLig.n * D * 3, 0.0);
+      std::mt19937_64 rng(9876);
+      std::normal_distribution<double> N(0, 1);
+      for (int t = 0; t < 8; ++t) {
+        pLig.ent[t] = 0; pLig.asym[t] = 1; pLig.keyAsym[t] = 1; pLig.molTok[t] = t; pLig.ri[t] = t + 1;
+        pLig.ligand[t] = 0; pLig.centre[t] = t * D; pLig.name[t * D] = "CA"; pLig.gm[t * D] = 1.0;
+        for (int q = 0; q < 3; ++q) {
+          pLig.xt[t * D * 3 + q] = (t + 1) * (q + 2) + N(rng);
+          xLig[t * D * 3 + q] = pLig.xt[t * D * 3 + q];
+        }
+      }
+      std::vector<std::string> baseNames(40);
+      for (int i = 0; i < 40; ++i) {
+        const int t = 8 + i;
+        pLig.ent[t] = 1; pLig.asym[t] = 2; pLig.keyAsym[t] = 2; pLig.molTok[t] = i; pLig.ri[t] = 1;
+        pLig.ligand[t] = 1; pLig.centre[t] = t * D;
+        baseNames[i] = "ATOM_LONG_" + std::to_string(i);
+        pLig.name[t * D] = baseNames[i];
+        pLig.gm[t * D] = 1.0;
+        pLig.xt[t * D * 3 + 0] = 20.0 + 3.0 * std::cos(i * 0.3);
+        pLig.xt[t * D * 3 + 1] = 3.0 * std::sin(i * 0.3);
+        pLig.xt[t * D * 3 + 2] = 0.5 * (i % 5);
+      }
+      std::vector<std::vector<std::string>> rows;
+      rows.push_back(baseNames);
+      for (int rot = 1; rot <= 11; ++rot) {
+        std::vector<std::string> r = baseNames;
+        std::rotate(r.begin(), r.begin() + rot, r.end());
+        rows.push_back(std::move(r));
+      }
+      pLig.perms[{2, 1}] = std::move(rows);
+      for (int i = 0; i < 40; ++i) {
+        const int t = 8 + i, ts = 8 + ((i + 5) % 40);
+        for (int q = 0; q < 3; ++q) xLig[t * D * 3 + q] = pLig.xt[ts * D * 3 + q] + 0.05 * N(rng);
+      }
+      std::vector<int> kLig(pLig.n);
+      for (int i = 0; i < pLig.n; ++i) kLig[i] = i;
+      assertExactParity("large_40atom_ligand", pLig, kLig, xLig, 9876, false);
+    }
+
+    // Spatial crop where uncropped copy 0 shares layout with cropped copy 2 (differing from cropped copy 1)
+    {
+      of3::PermInput pSp;
+      std::vector<int> kSp;
+      std::vector<double> xSp;
+      buildComplex({{{3, 12, 10, false}}, 36, false, false}, 5555, pSp, kSp, xSp);
+      pSp.name[(1 * 12 + 0) * pSp.dense + 9] = "ALT";
+      std::vector<int> keep12;
+      std::vector<double> xp12;
+      for (int k = 12; k < 36; ++k) {
+        keep12.push_back(k);
+        xp12.insert(xp12.end(), xSp.begin() + (size_t)k * pSp.dense * 3, xSp.begin() + (size_t)(k + 1) * pSp.dense * 3);
+      }
+      assertExactParity("spatial_uncropped_kind_ord", pSp, keep12, xp12, 5555, true);
+    }
+
+    // 50%-unresolved bonded 16-copy protein+ligand complex (partial-mask fallback + O(deg) bond matching)
+    {
+      of3::PermInput pHalf;
+      std::vector<int> kHalf;
+      std::vector<double> xHalf;
+      buildComplex({{{16, 10, 10, false}, {16, 1, 4, true}}, 176, false, true}, 8888, pHalf, kHalf, xHalf);
+      std::mt19937_64 rng(8888);
+      for (size_t i = 0; i < pHalf.gm.size(); ++i) if (rng() % 2 == 0) pHalf.gm[i] = 0.0;
+      assertExactParity("half_unresolved_bonded_16", pHalf, kHalf, xHalf, 8888, false);
+      assertExactParity("half_unresolved_bonded_16_sp", pHalf, kHalf, xHalf, 8889, true);
+    }
   }
 
   // 2. Randomized 0-ULP fuzzing across contiguous and spatial multi-chain complexes

@@ -128,16 +128,21 @@ inline bool can1P256(size_t prs) {
 }
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
-// 1-CTA/SM BN=128 single-pass wide gridIn for sm_120 (C in {320, 384, 512}):
+// 1-CTA/SM BN=128 single-pass wide gridIn for sm_120 (C in {320, 384, 512}, plus C=448 & sm_121 under 1PBIG_EXT):
 // Require >= 3 full 1-CTA/SM waves so short 2-wave grids stay on 2-pass:
 //   C=320, 384 (BM=192): n >= 329 on 188 SMs (ceil(329^2/192) = 564 == 3*188).
-//   C=512      (BM=128): n >= 269 on 188 SMs (ceil(269^2/128) = 566 >= 3*188).
+//   C=448, 512 (BM=128): n >= 269 on 188 SMs (ceil(269^2/128) = 566 >= 3*188).
 inline bool can1PBig(size_t prs, int C) {
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+  if (ccOf() != 120 && ccOf() != 121) return false;
+  if (C != 320 && C != 384 && C != 448 && C != 512) return false;
+#else
   if (ccOf() != 120) return false;
   if (C != 320 && C != 384 && C != 512) return false;
+#endif
   const int sms = gemm16Sms();
   if (sms <= 0 || !fitsSmem(smem1PBig(C))) return false;
-  const size_t bm = (C == 512) ? 128u : 192u;
+  const size_t bm = (C == 448 || C == 512) ? 128u : 192u;
   return ((prs + bm - 1u) / bm) >= (size_t)sms * 3u;
 }
 #endif
@@ -194,7 +199,11 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   }
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+  if ((C == 320 || C == 384 || C == 448 || C == 512) && can1PBig(prs, C)) {
+#else
   if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C)) {
+#endif
     CK(cudaGetLastError());
     if (launchGridInPair1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
@@ -374,7 +383,13 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   }
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+  const bool extHeadOk = (C == 384) ? (heads <= 12) : (heads <= 16);
+  const bool extLenOk = (heads <= 8) || (C == 448 || C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
+  if ((C == 320 || C == 384 || C == 448 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C)) {
+#else
   if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C)) {
+#endif
     CK(cudaGetLastError());
     if (launchGridInPairBias1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,

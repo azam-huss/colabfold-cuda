@@ -3292,7 +3292,9 @@ sparseFlash80K(
   static_assert((size_t)4 * 16 * (D + 8) * 2 <= STAGE, "output staging fits in idle stage");
 
   extern __shared__ __align__(16) unsigned char smem[];
+#if !LF_SPARSE_GRID80_SBLK_REG
   __shared__ int sBlk[NK_KEEP_T];
+#endif
 
   const int tid = (int)threadIdx.x;
   const int rg = tid >> 6;         // 0 or 1 (row in RR=2 pair)
@@ -3311,10 +3313,18 @@ sparseFlash80K(
 
   const int g = (int)(bRow / WIDE_RB);  // both rows of the pair use the same list
   const int nqBlk = (int)gridDim.x;
+#if LF_SPARSE_GRID80_SBLK_REG
+  const int myBlk = (lane < NK_KEEP_T)
+      ? BlkIdx[(((size_t)g * heads + h) * nqBlk + qb) * NK_KEEP_T + lane]
+      : 0;
+  auto loadBlk = [&](int idx) -> int { return __shfl_sync(0xffffffffu, myBlk, idx); };
+#else
   if (tid < NK_KEEP_T) {
     sBlk[tid] = BlkIdx[(((size_t)g * heads + h) * nqBlk + qb) * NK_KEEP_T + tid];
   }
   __syncthreads();
+  auto loadBlk = [&](int idx) -> int { return sBlk[idx]; };
+#endif
 
   uint32_t rl = bRow + (uint32_t)rg;
   if ((size_t)rl >= rowsTotal) rl = (uint32_t)(rowsTotal - 1);
@@ -3338,14 +3348,14 @@ sparseFlash80K(
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const int row = kvRow0 + k * 16;
-      const int phys = sBlk[slab * 8 + (row >> 3)] * 8 + (row & 7);
+      const int phys = loadBlk(slab * 8 + (row >> 3)) * 8 + (row & 7);
       const bool ok = phys < n;
       const half* p = base + (size_t)(ok ? phys : 0) * posStride + Wd + kvCol0;
       const uint32_t dstK = kvBase + (uint32_t)(sgKvSwizzle(row, kvCol0) * 2);
       sgCp16z(dstK, p, ok);
       sgCp16z(dstK + (uint32_t)(BK_SLAB * D * 2), p + Wd, ok);
     }
-    const int physK0 = sBlk[slab * 8 + bKb] * 8;
+    const int physK0 = loadBlk(slab * 8 + bKb) * 8;
     const uint32_t bSm0 = smBase + stOff + (uint32_t)KV_BYTES + (uint32_t)((bQi0 * 64 + ((bKb ^ (bQi0 & 7)) << 3)) * 2);
     sgCp16z(bSm0, bHead + (size_t)(bOk0 ? (q0 + bQi0) : 0) * biasStride + physK0, bOk0);
     sgCp16z(bSm0 + (uint32_t)(16 * 64 * 2), bHead + (size_t)(bOk1 ? (q0 + bQi0 + 16) : 0) * biasStride + physK0, bOk1);
@@ -3407,7 +3417,7 @@ sparseFlash80K(
     if ((n & 7) != 0) {
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
-        const int phys0 = sBlk[slab * 8 + nt] * 8 + tig * 2;
+        const int phys0 = loadBlk(slab * 8 + nt) * 8 + tig * 2;
         if (phys0 >= n) {
           sh[nt][0] = 0xFC00FC00u; sh[nt][1] = 0xFC00FC00u;
         } else if (phys0 + 1 >= n) {
@@ -3577,7 +3587,7 @@ sparseFlash80K(
 template <class OT, int NK_KEEP_T>
 inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* out,
                            int n, int heads, size_t rows, float scale, bool trOut,
-                           void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
+                           void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse) {
   if (!bias || !metaBuf || heads < 4 || heads > 16 || rows == 0 || (stride & 7) != 0) return false;
 #if LF_SPARSE_GRID80_WIDE_S32
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out | (uintptr_t)metaBuf) & 15) != 0) return false;
@@ -3598,7 +3608,10 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
 
   const int B = (int)rows;
   const int G = (B + WIDE_RB - 1) / WIDE_RB;
-  const MetaLayout m = layoutWideFor(n, rows, heads, NK_KEEP_T);
+  const bool retained = LF_SPARSE_GRID80_WIDE_REUSE_BIAS &&
+                        reuse && reuse->storage == metaBuf && reuse->capacity >= rows;
+  const size_t metaRows = retained ? reuse->capacity : rows;
+  const MetaLayout m = layoutWideFor(n, metaRows, heads, NK_KEEP_T);
   char* base = static_cast<char*>(metaBuf);
   float* Q_blk = reinterpret_cast<float*>(base + m.offQblk);
   float* q_rad = reinterpret_cast<float*>(base + m.offQrad);
@@ -3616,8 +3629,10 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
   wide_pool_qk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
       qkvg, Q_blk, q_rad, K_blk, k_rad, B, n, heads, nqBlk, nkBlk);
 #endif
-  wide_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
-      bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
+  if (!retained || !reuse->ready) {
+    wide_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
+        bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
+  }
 #if LF_SPARSE_GRID80_WIDE_S32
   if (!sparsegrid80_s32::launchTopK(
           Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, G, NK_KEEP_T, scale, stream)) {
@@ -4347,7 +4362,9 @@ sparseFlash80AdaptK(
   static_assert(2 * STAGE == WIDE_SMEM_BYTES, "exact 40 KB dynamic SMEM (3 CTAs/SM on 164 KB sm_80 with 1 KB/CTA runtime reservation)");
 
   extern __shared__ __align__(16) unsigned char smem[];
+#if !LF_SPARSE_GRID80_SBLK_REG
   __shared__ int sBlk[WIDE_ADAPT_MAX_NK];
+#endif
 
   const int tid = (int)threadIdx.x;
   const int rg = tid >> 6;
@@ -4373,10 +4390,19 @@ sparseFlash80AdaptK(
   const int nkBlk = (n + 7) >> 3;
   const int nSlabs = isDense ? ((nkBlk + 7) >> 3) : (nBlk >> 3);
 
+#if LF_SPARSE_GRID80_SBLK_REG
+  static_assert(WIDE_ADAPT_MAX_NK <= 32, "The register block table needs one warp lane per block");
+  const int myBlk = (!isDense && lane < nBlk)
+      ? BlkIdx[ghq * WIDE_ADAPT_MAX_NK + lane]
+      : 0;
+  auto loadBlk = [&](int idx) -> int { return __shfl_sync(0xffffffffu, myBlk, idx); };
+#else
   if (!isDense && tid < nBlk) {
     sBlk[tid] = BlkIdx[ghq * WIDE_ADAPT_MAX_NK + tid];
   }
   __syncthreads();
+  auto loadBlk = [&](int idx) -> int { return sBlk[idx]; };
+#endif
 
   uint32_t rl = bRow + (uint32_t)rg;
   if ((size_t)rl >= rowsTotal) rl = (uint32_t)(rowsTotal - 1);
@@ -4401,7 +4427,7 @@ sparseFlash80AdaptK(
     for (int k = 0; k < 4; ++k) {
       const int row = kvRow0 + k * 16;
       const int idx = slab * 8 + (row >> 3);
-      const int kb = isDense ? idx : sBlk[idx];
+      const int kb = isDense ? idx : loadBlk(idx);
       const int phys = kb * 8 + (row & 7);
       const bool ok = phys < n;
       const half* p = base + (size_t)(ok ? phys : 0) * posStride + Wd + kvCol0;
@@ -4410,7 +4436,7 @@ sparseFlash80AdaptK(
       sgCp16z(dstK + (uint32_t)(BK_SLAB * D * 2), p + Wd, ok);
     }
     const int bIdx = slab * 8 + bKb;
-    const int kbB = isDense ? bIdx : sBlk[bIdx];
+    const int kbB = isDense ? bIdx : loadBlk(bIdx);
     const int physK0 = kbB * 8;
     const bool kbOk = (physK0 < n);
     const uint32_t bSm0 = smBase + stOff + (uint32_t)KV_BYTES + (uint32_t)((bQi0 * 64 + ((bKb ^ (bQi0 & 7)) << 3)) * 2);
@@ -4474,7 +4500,7 @@ sparseFlash80AdaptK(
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         const int idx = slab * 8 + nt;
-        const int kb = isDense ? idx : sBlk[idx];
+        const int kb = isDense ? idx : loadBlk(idx);
         const int phys0 = kb * 8 + tig * 2;
         if (phys0 >= n) {
           sh[nt][0] = 0xFC00FC00u; sh[nt][1] = 0xFC00FC00u;
@@ -4644,7 +4670,7 @@ sparseFlash80AdaptK(
 template <class OT>
 inline bool launchWideAdaptImpl(const half* qkvg, const half* bias, int stride, OT* out,
                                 int n, int heads, size_t rows, float scale, bool trOut,
-                                void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
+                                void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse) {
   if (!bias || !metaBuf || n <= 0 || heads < 4 || heads > 16 || rows == 0 || (stride & 7) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out | (uintptr_t)metaBuf) & 15) != 0) return false;
   const int nqBlk = (n + WIDE_QB - 1) / WIDE_QB;
@@ -4660,7 +4686,10 @@ inline bool launchWideAdaptImpl(const half* qkvg, const half* bias, int stride, 
 
   const int B = (int)rows;
   const int G = (B + WIDE_RB - 1) / WIDE_RB;
-  const MetaLayout m = layoutWideAdapt(n, rows, heads);
+  const bool retained = LF_SPARSE_GRID80_WIDE_REUSE_BIAS &&
+                        reuse && reuse->storage == metaBuf && reuse->capacity >= rows;
+  const size_t metaRows = retained ? reuse->capacity : rows;
+  const MetaLayout m = layoutWideAdapt(n, metaRows, heads);
   char* base = static_cast<char*>(metaBuf);
   half* Q_env = reinterpret_cast<half*>(base + m.offQblk);
   uint8_t* q_bad = reinterpret_cast<uint8_t*>(base + m.offQrad);
@@ -4673,8 +4702,10 @@ inline bool launchWideAdaptImpl(const half* qkvg, const half* bias, int stride, 
 
   wide_adapt_pool_qk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
       qkvg, Q_env, q_bad, K_env, k_bad, B, n, heads, nqBlk, nkBlk);
-  wide_adapt_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
-      bias, b_qavg, b_qmax, n, stride, nqBlk, nkBlk);
+  if (!retained || !reuse->ready) {
+    wide_adapt_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
+        bias, b_qavg, b_qmax, n, stride, nqBlk, nkBlk);
+  }
   wide_adapt_topk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
       Q_env, q_bad, K_env, k_bad, b_qavg, b_qmax, BlkIdx, BlkCnt, heads, nqBlk, nkBlk, scale);
 #if LF_SPARSE_GRID80_ADAPT_HIST
@@ -4709,18 +4740,18 @@ inline bool launchWideAdaptImpl(const half* qkvg, const half* bias, int stride, 
 template <class OT>
 inline bool launchWideImpl(const half* qkvg, const half* bias, int stride, OT* out,
                            int n, int heads, size_t rows, float scale, bool trOut,
-                           void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
+                           void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse) {
 #if LF_SPARSE_GRID80_ADAPTIVE
   if (WIDE_ADAPT_ON) {
-    return launchWideAdaptImpl<OT>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
+    return launchWideAdaptImpl<OT>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
   }
 #endif
   if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
     if (n >= WIDE_LONG_MIN_N) {
-      return launchWideForK<OT, WIDE_NK_LONG>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
+      return launchWideForK<OT, WIDE_NK_LONG>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
     }
   }
-  return launchWideForK<OT, WIDE_NK_KEEP>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
+  return launchWideForK<OT, WIDE_NK_KEEP>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
 }
 
 }  // namespace
@@ -4904,24 +4935,24 @@ bool wideAdaptReady() {
 
 bool launchWideF16(const half* qkvg, const half* bias, int stride, half* out,
                    int n, int heads, size_t rows, float scale, bool trOut,
-                   void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
+                   void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse) {
 #if LF_SPARSE_GRID80_WIDE_SM80
-  return launchWideImpl<half>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
+  return launchWideImpl<half>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
 #else
   (void)qkvg; (void)bias; (void)stride; (void)out; (void)n; (void)heads; (void)rows;
-  (void)scale; (void)trOut; (void)metaBuf; (void)pvOvf; (void)stream;
+  (void)scale; (void)trOut; (void)metaBuf; (void)pvOvf; (void)stream; (void)reuse;
   return false;
 #endif
 }
 
 bool launchWideBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
                     int n, int heads, size_t rows, float scale, bool trOut,
-                    void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
+                    void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse) {
 #if LF_SPARSE_GRID80_WIDE_SM80
-  return launchWideImpl<__nv_bfloat16>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
+  return launchWideImpl<__nv_bfloat16>(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
 #else
   (void)qkvg; (void)bias; (void)stride; (void)out; (void)n; (void)heads; (void)rows;
-  (void)scale; (void)trOut; (void)metaBuf; (void)pvOvf; (void)stream;
+  (void)scale; (void)trOut; (void)metaBuf; (void)pvOvf; (void)stream; (void)reuse;
   return false;
 #endif
 }

@@ -1672,6 +1672,12 @@ inline void streamRows16(const Params& p, int sms) {
   if (s16Peaks) go(std::true_type{});
   else          go(std::false_type{});
 }
+// LF_FL_SEER_L2, a bit mask: what the level-2 cache fetches beside the lines asked for. A sparse call skips the neighbours it would
+// have fetched. 1: a sparse call's bias tiles alone at up to 1,024 tokens (from 1,025 they always are). 2: the 8-bit wide models'
+// queries alone in a sparse call. 4: the same in their dense calls. 8: the 16-bit wide models' queries alone in dense calls.
+#ifndef LF_FL_SEER_L2
+#define LF_FL_SEER_L2 0
+#endif
 inline CUtensorMapL2promotion l2pEnum(int v) {
   return (v <= 0) ? CU_TENSOR_MAP_L2_PROMOTION_NONE
        : (v == 1) ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B
@@ -2077,9 +2083,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
                 if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8tPack && p.outSc >= 16.f &&
                     !PV_HACC_OFF && !PV_HACC_HOLD && p.rows == p.n && !qBias && !p.gate8 &&
+#if LF_FL_SEER_JOINT
+                    seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM)) {
+#else
                     seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM)) {
+#endif
                   p.spBuf = seer::metaDev16().spBuf64;
                   p.spPrebuilt = true;
+                  if ((LF_FL_SEER_L2 & 1) && n <= 1024)
+                    p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                 { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
                 }
 #if LF_FL16_4X2_BS
                 if (p.spBuf || !launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
@@ -2341,7 +2354,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     if (GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                         p.rows == p.n && p.n >= LF_FL8_SEER_4K_MIN_N && p.n <= seer::MAX_N16 && p.heads == 4 &&
                         !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
+#if LF_FL_SEER_JOINT
+                        seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, LF_FL8_SEER_4K_MIN_N)) {
+#else
                         seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K)) {
+#endif
                       p.spBuf = meanMask;
                       p.spPrebuilt = true;
                     }
@@ -2374,6 +2391,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
 #endif
 #endif
+                  if ((LF_FL_SEER_L2 & 1) && p.spBuf && n <= 1024)
+                    p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                 { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
                   launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3, PV8_E5_MODEL && p.n >= PV8_E5_FROM);
                 } else {
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
@@ -3047,31 +3067,22 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 // an SM were level or behind at every length: 512 0.367-0.391, 1,024 2.33-2.49; a ring of two at four rows 0.391 / 2.40.)
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
 // Gated f16 Q, K, V and G at more than four heads (Mol-1, OpenDDE), V at GATE_OUT.vScale: the 4 x 4 kernel, bf16 out through the gates.
+// Sparse gated attention. Bit 0 uses 64 B K/V promotion, bit 1 disables Q
+// promotion, bit 2 selects head-major order, and bit 3 widens the trial to
+// every row-major sparse call. Bit 4 limits the order change to 22 tiles.
+// Mode 31 keeps mode 11's order at all other sizes. In particular SplitTail
+// assigns its triples by group number, so reordering can change mask unions.
+#ifndef LF_FL16_SEER_MAP22
+#define LF_FL16_SEER_MAP22 0
+#endif
 inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops) {
   const bool qBytes = Q_BYTES; Q_BYTES = false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (stride % 8 || rows > (size_t)1 << 20) { fprintf(stderr, "flash90: gated 4 x 4: bias stride %d, %zu rows\n", stride, rows); lfExit(1); }
   GATE_OUT.att = true;
   const size_t W = (size_t)heads * 32;
-  const bool rowHeads = (sms >= 132 && n <= 1400) || n <= 1280;
-  const auto l2 = l2pEnum(rowHeads ? 3 : 1), qL2 = l2pEnum(rowHeads ? 3 : 0);
   Params p{};
-  const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, rows}, pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
-  const cuuint32_t box[] = {32, BK, 2, 4}, step[] = {1, 1, 1, 1};
-  const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(qkvg), shape, pitch, box, step,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 gated K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
-  if (qBytes) {
-    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg), { (uint64_t)8 * W, (uint64_t)n, rows },
-                    { (uint64_t)8 * W, (uint64_t)n * 8 * W }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
-    p.qPre = true;
-    p.qBytes = true;
-  } else {
-    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
-                    { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2);
-  }
-  p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
-                 { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 ? 0 : 3));
+  if (qBytes) { p.qPre = true; p.qBytes = true; }
   p.out = out; p.outRowStride = ors; p.outPosStride = ops;
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.outSc = 1.f / GATE_OUT.vScale; p.approx = approxExpAllowed();
   p.gate8 = reinterpret_cast<const uint8_t*>(qkvg);
@@ -3086,6 +3097,34 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
     p.spPrebuilt = true;
   }
 #endif
+  const bool rowDefault = (sms >= 132 && n <= 1400) || n <= 1280;
+  int mode = 0;
+#if LF_FL16_SEER_MAP22 && LF_FL_SP_PASSES && LF_FL_SP_SEER && LF_FL16_SEER_WIDE
+  const bool at22 = (n + BK - 1) / BK == 22;
+  if (p.spBuf && rowDefault && ((LF_FL16_SEER_MAP22 & 8) ||
+      (heads == 8 && at22 && rows >= 5 && (((rows + 3) / 4) & 1) == 0))) {
+    mode = LF_FL16_SEER_MAP22;
+    if ((mode & 16) && !at22) mode &= ~4;
+  }
+#endif
+  const bool rowHeads = rowDefault && !(mode & 4);
+  const auto l2 = l2pEnum(rowDefault && !(mode & 1) ? 3 : 1);
+  const bool sparseCall = p.spBuf != nullptr;
+  const auto qL2 = l2pEnum(rowDefault && !(mode & 2) && !(!sparseCall && (LF_FL_SEER_L2 & 8)) ? 3 : 0);
+  const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, rows}, pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
+  const cuuint32_t box[] = {32, BK, 2, 4}, step[] = {1, 1, 1, 1};
+  const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(qkvg), shape, pitch, box, step,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 gated K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+  if (qBytes) {
+    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg), { (uint64_t)8 * W, (uint64_t)n, rows },
+                    { (uint64_t)8 * W, (uint64_t)n * 8 * W }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+  } else {
+    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)4 * W, (uint64_t)n, rows }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
+                    { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2);
+  }
+  p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
+                 { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 || (sparseCall && (LF_FL_SEER_L2 & 1)) ? 0 : 3));
   launchStreamRows16_4x4TU(p, sms, (n - 1) % BK + 1, rowHeads, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
 }
 #endif
@@ -3166,7 +3205,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
 #if LF_FL_SP_PASSES != 0
         const bool sparse = SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack &&
                             p.outSc >= 16.f && r == (size_t)n && qt1 >= 4;
-#if LF_FL8_SEER_WIDE
+#if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
         // Avoid allocating #886's separate scratch before replacing it with
         // the wide masks. An unselected stack in a wide job stays dense.
         if (auto& wide = seer::metaWide(); wide.n) {
@@ -3183,6 +3222,16 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           p.spBuf = (sparse && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 <= 32) ? spBufDev() : nullptr;
         }
 #endif
+        if ((LF_FL_SEER_L2 & 1) && p.spBuf && n <= 1024)
+          p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                 { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
+        if ((LF_FL_SEER_L2 & (p.spBuf ? 2 : 4)) && useRh) {
+          if (GATE_OUT.kvPack)
+            p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg, { (uint64_t)2 * W, (uint64_t)n, r }, { (uint64_t)2 * W, (uint64_t)n * 2 * W }, { 32, 64, 4 },
+                            CU_TENSOR_MAP_SWIZZLE_32B, l2pEnum(0));
+          else
+            p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, l2pEnum(0));
+        }
         launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0, PV8_E5_MODEL && p.n >= PV8_E5_FROM);
         continue;
       }

@@ -37,6 +37,7 @@ struct PairConsts {
                                                   // pair (0: a reaction field - Pg is its polynomial, and an exception is its own term alone)
     int excPBC;                                   // an exception's own term at the nearest image (OpenMM's
                                                   // setExceptionsUsePeriodicBoundaryConditions); 0: at the atoms' own positions
+    float rcL, rcL2;                              // dual-reach: physical LJ cutoff and its square (equals rc, rc2 unless dual)
 };
 __constant__ PairConsts PC;
 

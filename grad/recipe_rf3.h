@@ -39,6 +39,8 @@
 #include "recipe_of3.h"
 #include "rf3loss.h"
 #include "rf3sym.h"
+#include <cstdint>
+#include <unordered_map>
 
 struct Rf3Recipe : Of3Recipe {
   static constexpr const char* prog = "train-rf3";
@@ -155,6 +157,29 @@ struct Rf3Recipe : Of3Recipe {
     return mirrorP;
   }
   bool atomizes(const Example&) const { return true; }
+  static void appendInt(std::string& dst, int64_t v) {
+    char buf[24];
+    int n = 0;
+    uint64_t u = v < 0 ? static_cast<uint64_t>(-(v + 1)) + 1 : static_cast<uint64_t>(v);
+    do {
+      buf[n++] = static_cast<char>('0' + (u % 10));
+      u /= 10;
+    } while (u != 0);
+    if (v < 0) buf[n++] = '-';
+    const size_t old = dst.size();
+    dst.resize(old + static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) dst[old + static_cast<size_t>(i)] = buf[n - 1 - i];
+  }
+  static bool isFrameAtom(const int* q4, bool nucleic) {
+    char buf[4];
+    int len = 0;
+    for (int q = 0; q < 4; ++q) {
+      const int ch = q4[q];
+      if (ch > 0) buf[len++] = static_cast<char>(ch + 32);
+    }
+    if (nucleic) return len == 3 && buf[0] == 'C' && buf[2] == '\'' && (buf[1] == '1' || buf[1] == '3' || buf[1] == '4');
+    return (len == 1 && (buf[0] == 'N' || buf[0] == 'C')) || (len == 2 && buf[0] == 'C' && buf[1] == 'A');
+  }
   std::string atomizeDraw(const Example& e, std::mt19937_64& gen) const {
     std::uniform_real_distribution<double> U(0, 1);
     std::string spec;
@@ -162,7 +187,10 @@ struct Rf3Recipe : Of3Recipe {
       const int a = e.aatype[t];
       const bool standard = !e.isLigand[t] && !e.isMod[t] && ((a >= 0 && a < 20) || (a >= 22 && a <= 29));
       if (!standard || !(U(gen) < atomizeP)) continue;
-      spec += (spec.empty() ? "" : ",") + std::to_string(e.ri[t]) + "@" + std::to_string(e.keyAsym[t] - 1);
+      if (!spec.empty()) spec.push_back(',');
+      appendInt(spec, static_cast<int64_t>(e.ri[t]));
+      spec.push_back('@');
+      appendInt(spec, static_cast<int64_t>(e.keyAsym[t]) - 1);
     }
     return spec;
   }
@@ -177,18 +205,76 @@ struct Rf3Recipe : Of3Recipe {
       exit(1);
     }
     const int D = e.dense;
-    if (e.set == "monomer") for (size_t i = 0; i < e.atoms(); ++i) if (e.gm[i] > 0 && e.bf[i] < 70.0) e.gm[i] = 0;
-    std::map<int, std::set<int>> resolvedRes; std::map<int, bool> polymer, anyAtom;
+    if (e.set == "monomer") {
+      double* gm = e.gm.data();
+      const double* bf = e.bf.data();
+      const size_t nA = e.atoms();
+      for (size_t i = 0; i < nA; ++i) if (gm[i] > 0 && bf[i] < 70.0) gm[i] = 0;
+    }
+    struct ChainState {
+      int chain = 0;
+      bool polymer = false;
+      bool anyAtom = false;
+      int nDistinct = 0;
+      int first4[4] = {0, 0, 0, 0};
+      void addResolvedRi(int ri) {
+        for (int j = 0; j < nDistinct; ++j) if (first4[j] == ri) return;
+        if (nDistinct < 4) first4[nDistinct++] = ri;
+      }
+    };
+    std::vector<ChainState> chains;
+    std::unordered_map<int, size_t> chainMap;
+    chains.reserve(16);
+    bool hasLastChain = false;
+    int lastChain = 0;
+    size_t lastChainIdx = 0;
     for (int t = 0; t < e.n; ++t) {
       const int c = e.keyAsym[t];
-      polymer[c] = polymer[c] || !e.isLigand[t];
-      bool any = false; for (int k = 0; k < D; ++k) any = any || e.gm[(size_t)t * D + k] > 0;
-      anyAtom[c] = anyAtom[c] || any;
-      if (any) resolvedRes[c].insert(e.ri[t]);
+      size_t ci = 0;
+      if (hasLastChain && c == lastChain) {
+        ci = lastChainIdx;
+      } else {
+        if (!chainMap.empty()) {
+          auto it = chainMap.find(c);
+          if (it != chainMap.end()) ci = it->second;
+          else {
+            ci = chains.size();
+            ChainState cs; cs.chain = c;
+            chains.push_back(cs);
+            chainMap.emplace(c, ci);
+          }
+        } else {
+          bool found = false;
+          for (size_t j = 0; j < chains.size(); ++j) {
+            if (chains[j].chain == c) { ci = j; found = true; break; }
+          }
+          if (!found) {
+            ci = chains.size();
+            ChainState cs; cs.chain = c;
+            chains.push_back(cs);
+            if (chains.size() > 16) {
+              chainMap.reserve(chains.size() * 2);
+              for (size_t j = 0; j < chains.size(); ++j) chainMap.emplace(chains[j].chain, j);
+            }
+          }
+        }
+        hasLastChain = true;
+        lastChain = c;
+        lastChainIdx = ci;
+      }
+      ChainState& cs = chains[ci];
+      cs.polymer = cs.polymer || !e.isLigand[t];
+      const double* gmRow = e.gm.data() + (size_t)t * D;
+      bool any = false;
+      for (int k = 0; k < D; ++k) { if (gmRow[k] > 0) { any = true; break; } }
+      if (any) {
+        cs.anyAtom = true;
+        cs.addResolvedRi(e.ri[t]);
+      }
     }
     int gone = 0;
-    for (auto& [c, p] : polymer) gone += !anyAtom[c] || (p && resolvedRes[c].size() < 4);
-    if (gone == (int)polymer.size()) {
+    for (const ChainState& cs : chains) gone += !cs.anyAtom || (cs.polymer && cs.nDistinct < 4);
+    if (gone == (int)chains.size()) {
       printf("%s: left out - RF3 removes each of its %d chains (nothing resolved, or a polymer under 4 residues resolved%s)\n",
              e.input.c_str(), gone, e.set == "monomer" ? ", pLDDT 70 and up" : "");
       return false;
@@ -198,21 +284,62 @@ struct Rf3Recipe : Of3Recipe {
               e.input.c_str(), gone);
       exit(1);
     }
-    std::map<std::pair<int, int>, std::vector<size_t>> residue;   // (chain, residue) -> its atoms, polymer tokens'
+    // Single-pass residue frame check with flat state bytes (bit0: init, bit1: nucleic, bit2: bad) and no std::map/std::string.
+    std::vector<int> tokRes((size_t)e.n, -1);
+    std::vector<unsigned char> resState;
+    resState.reserve((size_t)e.n);
+    std::unordered_map<uint64_t, int> resMap;
+    resMap.reserve((size_t)e.n);
+    bool hasLastRes = false, anyBad = false;
+    uint64_t lastKey = 0;
+    int lastResIdx = -1;
+    const double* gm = e.gm.data();
+    const float* pm = e.predMask.data();
+    const int* idn = e.idNames.data();
     for (int t = 0; t < e.n; ++t) {
       if (e.isLigand[t]) continue;
-      for (int k = 0; k < D; ++k) if (e.predMask[(size_t)t * D + k] > 0) residue[{e.keyAsym[t], e.ri[t]}].push_back((size_t)t * D + k);
-    }
-    for (auto& [key, atoms] : residue) {
-      const int t0 = (int)(atoms[0] / D);
-      const bool nucleic = e.isDna[t0] || e.isRna[t0];
-      bool bad = false;
-      for (size_t i : atoms) {
-        std::string nm; for (int q = 0; q < 4; ++q) { const int ch = e.idNames[i * 4 + q]; if (ch > 0) nm += (char)(ch + 32); }
-        const bool frame = nucleic ? (nm == "C1'" || nm == "C3'" || nm == "C4'") : (nm == "N" || nm == "CA" || nm == "C");
-        bad = bad || (frame && !(e.gm[i] > 0));
+      const size_t base = (size_t)t * D;
+      int firstK = -1;
+      for (int k = 0; k < D; ++k) { if (pm[base + k] > 0) { firstK = k; break; } }
+      if (firstK < 0) continue;
+      const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(e.keyAsym[t])) << 32) |
+                           static_cast<uint32_t>(e.ri[t]);
+      int resIdx = -1;
+      if (hasLastRes && key == lastKey) {
+        resIdx = lastResIdx;
+      } else {
+        auto [it, inserted] = resMap.emplace(key, (int)resState.size());
+        if (inserted) resState.push_back(0);
+        resIdx = it->second;
+        hasLastRes = true;
+        lastKey = key;
+        lastResIdx = resIdx;
       }
-      if (bad) for (size_t i : atoms) e.gm[i] = 0;
+      tokRes[t] = resIdx;
+      unsigned char st = resState[resIdx];
+      if (!(st & 1)) {
+        st = static_cast<unsigned char>(1 | ((e.isDna[t] || e.isRna[t]) ? 2 : 0));
+        resState[resIdx] = st;
+      }
+      if (st & 4) continue;
+      const bool nucleic = (st & 2) != 0;
+      for (int k = firstK; k < D; ++k) {
+        const size_t i = base + (size_t)k;
+        if (pm[i] > 0 && !(gm[i] > 0) && isFrameAtom(idn + i * 4, nucleic)) {
+          resState[resIdx] = static_cast<unsigned char>(st | 4);
+          anyBad = true;
+          break;
+        }
+      }
+    }
+    if (anyBad) {
+      double* gmMut = e.gm.data();
+      for (int t = 0; t < e.n; ++t) {
+        const int ri = tokRes[t];
+        if (ri < 0 || !(resState[ri] & 4)) continue;
+        const size_t base = (size_t)t * D;
+        for (int k = 0; k < D; ++k) if (pm[base + k] > 0) gmMut[base + k] = 0;
+      }
     }
     e.perm.gm = e.gm;
     return true;

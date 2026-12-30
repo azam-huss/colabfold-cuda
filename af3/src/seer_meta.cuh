@@ -77,7 +77,69 @@
 #ifndef LF_FL64_SEER_STRIDE
 #define LF_FL64_SEER_STRIDE 4
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0)
+#ifndef LF_FL8_SP_SEER_SM100
+#define LF_FL8_SP_SEER_SM100 0  // #1355, B200
+#endif
+#ifndef LF_FL8_SP_SEER_SM12
+#define LF_FL8_SP_SEER_SM12 0   // #1359, RTX Blackwell. 2 also opts in to the other C=128 models.
+#endif
+#ifndef LF_FL_SEER_JOINT
+#define LF_FL_SEER_JOINT 0      // 1: fresh-every-call joint per-item softmax-mass selector (F/T policy, --approx=2 only)
+#endif
+#ifndef LF_FL8_SEER_JOINT_F
+#define LF_FL8_SEER_JOINT_F 70  // 8-bit cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL8_SEER_JOINT_T
+#define LF_FL8_SEER_JOINT_T 75  // 8-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL16_SEER_JOINT_F
+#define LF_FL16_SEER_JOINT_F 70 // 16-bit cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL16_SEER_JOINT_T
+#define LF_FL16_SEER_JOINT_T 60 // 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL_SEER_JOINT_MIN_K
+#define LF_FL_SEER_JOINT_MIN_K 3
+#endif
+#ifndef LF_FL8_SEER_JOINT_MAX_K
+#define LF_FL8_SEER_JOINT_MAX_K 64 // max tiles per item (64 = uncapped WARP F/T policy)
+#endif
+#ifndef LF_FL16_SEER_JOINT_MAX_K
+#define LF_FL16_SEER_JOINT_MAX_K 64 // max tiles per item (64 = uncapped WARP F/T policy)
+#endif
+// Own-row 64-key tile forcing for 4-head LF_FL_SEER_JOINT (default 3 = both 8-bit & 16-bit own-row pinned,
+// matching existing spDiag=2u / WARP C364 OWN=1; bit 0 = 8-bit, bit 1 = 16-bit; 0 disables own-row forcing).
+#ifndef LF_FL_SEER_JOINT_OWN
+#define LF_FL_SEER_JOINT_OWN 3
+#endif
+#ifndef LF_FL_SEER_WIDE_JOINT
+#define LF_FL_SEER_WIDE_JOINT 0      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
+#endif
+#ifndef LF_FL8_SEER_WIDE_JOINT_F
+#define LF_FL8_SEER_WIDE_JOINT_F 70  // wide 8-bit cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL8_SEER_WIDE_JOINT_T
+#define LF_FL8_SEER_WIDE_JOINT_T 75  // wide 8-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL8_SEER_WIDE_JOINT_MAX_K
+#define LF_FL8_SEER_WIDE_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL16_SEER_WIDE_JOINT_F
+#define LF_FL16_SEER_WIDE_JOINT_F 70 // wide 16-bit cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL16_SEER_WIDE_JOINT_T
+#define LF_FL16_SEER_WIDE_JOINT_T 60 // wide 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL16_SEER_WIDE_JOINT_MAX_K
+#define LF_FL16_SEER_WIDE_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL_SEER_WIDE_JOINT_MIN_K
+#define LF_FL_SEER_WIDE_JOINT_MIN_K 3
+#endif
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
+#if (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT) && !LF_FL_SEER_MEAN64
+#error "LF_FL_SEER_JOINT / LF_FL_SEER_WIDE_JOINT require LF_FL_SEER_MEAN64"
+#endif
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -367,6 +429,12 @@ inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
                           half* qMean, const half* kMean, float* bMax,
                           uint32_t* spBuf, cudaStream_t stream);
+#if LF_FL_SEER_JOINT
+void launchJointMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
+                               uint32_t spDiag, int massFloorPct, int thrPct, int minKeep, int maxKeep, bool pinLast,
+                               uint64_t chainFloor, half* qMean, const half* kMean,
+                               float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #if LF_FL16_SEER_WIDE != 0
 void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                 int stride, int heads, int topK, uint64_t chainFloor,
@@ -422,6 +490,12 @@ struct MetaBuf16 {
   float*    bMax    = nullptr; // [4][MAX_TILES16][MAX_TILES16] FP32 (64 KiB)
   uint32_t* spBuf64 = nullptr; // 16 u32 header + [MAX_RG4_16][4][64] u64 (2.1 MiB)
 };
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+bool meanSelectorBlackwellReady(int cc);
+void launchMeanSelectorBlackwellTU(const half* bias, int n, int rows, int stride, int topK, uint64_t chainFloor,
+                                    bool computeBias, half* qMean, const half* kMean, float* bMax,
+                                    uint32_t* spBuf, cudaStream_t stream);
+#endif
 inline MetaBuf16& metaDev16() {
   static LF_TLS MetaBuf16 m{};
   return m;
@@ -456,6 +530,26 @@ inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, 
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
+#if LF_FL_SEER_JOINT
+inline bool launchJointMeanSelector(const half* bias, bool biasT, int n, int stride, int heads,
+                                    bool is8, cudaStream_t stream,
+                                    int minN = LF_FL16_SEER_MIN_N) {
+  auto& m = metaDev16();
+  if (!m.spBuf64 || !bias || heads != SELECTOR_HEADS || n < minN || n > MAX_N16 ||
+      stride < n || (n + 63) / 64 < 4) return false;
+  const int massFloorPct = is8 ? LF_FL8_SEER_JOINT_F : LF_FL16_SEER_JOINT_F;
+  const int thrPct       = is8 ? LF_FL8_SEER_JOINT_T : LF_FL16_SEER_JOINT_T;
+  const int maxKeep      = is8 ? LF_FL8_SEER_JOINT_MAX_K : LF_FL16_SEER_JOINT_MAX_K;
+  const int last         = ((n - 1) & 63) + 1;
+  const uint32_t spDiag  = ((LF_FL_SEER_JOINT_OWN & (is8 ? 1 : 2)) != 0) ? 2u : 0u;
+  // Match consumer tail-tile pinning: 8-bit pins tiles-1 for LAST<64 (last<=48); 16-bit pins when n%64!=0.
+  const bool pinLast     = is8 ? (last <= 48) : ((n & 63) != 0);
+  launchJointMeanSelectorTU(bias, biasT, n, stride, heads, spDiag, massFloorPct, thrPct,
+                            LF_FL_SEER_JOINT_MIN_K, maxKeep, pinLast, FL16_CHAIN_FLOOR_MASK,
+                            m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
+  return true;
+}
+#endif
 #if LF_FL16_SEER_WIDE || LF_FL64_SEER
 // The host launchers live in the D32 and D16/64 units. Only AF3 owns
 // the allocator. Other programs leave the callback empty and run dense.

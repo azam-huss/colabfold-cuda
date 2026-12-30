@@ -19,6 +19,12 @@
 #ifndef LF_CHAI1_CONF_DEFER
 #define LF_CHAI1_CONF_DEFER 1
 #endif
+#ifndef LF_CONF_FUSE
+#define LF_CONF_FUSE 0
+#endif
+#if LF_CONF_FUSE
+#include "paefused.cuh"
+#endif
 
 inline bool confidenceGpuTm(int n) { return LF_CONF_TM_GPU && n > 0 && n <= 16384; }
 // The host deferred layout carries only the global and chain terms. Chai's
@@ -1189,9 +1195,37 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   } else {
   static const bool confDirectInit = true;
   const bool useDirect128 = confDirectInit && !inPlace && !trunkPairRead && p16 && C == 128 && !M.flag("trunk.dialect.confidenceGlobalNorm");
+#if LF_CONF_FUSE
+  const bool useDirectWide = !useDirect128 && !inPlace && !trunkPairRead && (C & 3) == 0 && !M.flag("trunk.dialect.confidenceGlobalNorm");
+  const bool useDirectAny = useDirect128 || useDirectWide;
+  const bool hasInSingleNorm = hasW(P + ".inputSingleNormScale");
+  const bool holdSn = hasInSingleNorm && confHold("conf.singleNorm", (size_t)n * Cs * sizeof(float));
+  struct SnCache {
+    uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0, Cs = 0;
+    const float* ts = nullptr; float* dev = nullptr;
+  };
+  static LF_TLS SnCache snc;
+  static LF_TLS bool sncHooked = false;
+  if (!sncHooked) { FORGET_HOOKS.push_back([] { snc = {}; }); sncHooked = true; }
+  float* snCachedPtr = nullptr;
+  bool snReused = false;
+  if (hasInSingleNorm && holdSn && CONF_HELD) {
+    float* sn = scratch<float>("conf.singleNorm", (size_t)n * Cs);
+    if (snc.atomGen == (uint64_t)SCORE_ATOMS_GEN && snc.scratchRel == SCRATCH_RELEASES &&
+        snc.n == n && snc.Cs == Cs && snc.ts == trunkSingle && snc.dev == sn) {
+      snCachedPtr = sn;
+      snReused = true;
+    }
+  }
+  if (!inPlace && !useDirectAny) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
+  if (!inPlace && !useDirectAny && trunkPairRead) trunkPairRead();
+  if (snReused) CK(cudaMemcpyAsync(single, snCachedPtr, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
+  else CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
+#else
   if (!inPlace && !useDirect128) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
   if (!inPlace && !useDirect128 && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
+#endif
   if (M.flag("trunk.dialect.confidenceGlobalNorm")) {
     // rf3 normalises every detached trunk input over the whole tensor first (target_feat over the
     // vendor's 449 columns, two wider than ours)
@@ -1246,6 +1280,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     confidencePairInitDirect128K<<<blocks(pairs * 32), 256, 0, STREAM>>>(pair, trunkPair, left, right, binOf, sqOf,
       pairMask, W(P + ".distogramFeatProject"), Wopt(P + ".distanceFeatProject"), n, caDgram, chai);
     if (trunkPairRead) trunkPairRead();
+#if LF_CONF_FUSE
+  } else if (useDirectWide) {
+    if (p16) paefused::pairInitDirectK<P16><<<blocks(pairs * 32), 256, 0, STREAM>>>(pair, trunkPair, left, right, binOf, sqOf,
+      pairMask, W(P + ".distogramFeatProject"), Wopt(P + ".distanceFeatProject"), n, C, caDgram, chai);
+    else paefused::pairInitDirectK<float><<<blocks(pairs * 32), 256, 0, STREAM>>>(pair, trunkPair, left, right, binOf, sqOf,
+      pairMask, W(P + ".distogramFeatProject"), Wopt(P + ".distanceFeatProject"), n, C, caDgram, chai);
+#endif
   } else {
     size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
     if (p16) confidencePairInitK<P16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
@@ -1254,11 +1295,25 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
   }
   if (hasW(P + ".inputSingleNormScale")) {
+#if LF_CONF_FUSE
+    if (!snReused) {
+      clampK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, 512.f, (size_t)n * Cs);
+      float* sn = scratch<float>("conf.singleNorm", (size_t)n * Cs);
+      layerNorm2<float, float>(single, sn, n, Cs, P + ".inputSingleNormScale", P + ".inputSingleNormOffset");
+      CK(cudaMemcpyAsync(single, sn, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
+      if (holdSn) {
+        snc = { (uint64_t)SCORE_ATOMS_GEN, SCRATCH_RELEASES, n, Cs, trunkSingle, sn };
+      } else {
+        snc = {};
+      }
+    }
+#else
     // the trunk single clamped to +-512 and LayerNormed before any use (protenix2)
     clampK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, 512.f, (size_t)n * Cs);
     float* sn = scratch<float>("conf.singleNorm", (size_t)n * Cs);
     layerNorm2<float, float>(single, sn, n, Cs, P + ".inputSingleNormScale", P + ".inputSingleNormOffset");
     CK(cudaMemcpyAsync(single, sn, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
+#endif
   }
   }
   foldDualOutputs();
@@ -1290,6 +1345,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   gridwa::Conf16Scope gridwaConf16Scope;
+#endif
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+  pairh16_sm86_host::Conf16Scope pairh16Conf16Scope;
 #endif
   int k = 0;
 #if LF_CHAI1_CONF_FAST
@@ -1340,8 +1398,23 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #else
   const bool canPaeInterFused = false;
 #endif
+#if LF_CONF_FUSE
+  const int paeTf32Sms = F32_TF32 && CONF_HALF && (C >= 32) && ((C & 31) == 0) && NB == 64 &&
+                         lenW(P + ".paeLogits") == (size_t)C * NB && paefused::paeTf32Ready() ? gemm16Sms() : 0;
+  const bool paeHasLnScale = hasW(P + ".paeLogitsLnScale"), paeHasLnOff = hasW(P + ".paeLogitsLnOffset");
+  const bool canPaeTf32 = paeTf32Sms > 0 && !hasW(P + ".paeInterLogits") && (paeHasLnScale == paeHasLnOff) &&
+                          (!hasW(P + ".paeLogitsBias") || lenW(P + ".paeLogitsBias") == (size_t)NB);
+  const bool canPaeInterTf32 = paeTf32Sms > 0 && !paeHasLnScale && !paeHasLnOff &&
+                               hasW(P + ".paeInterLogits") && !hasW(P + ".paeLogitsBias") &&
+                               !hasW(P + ".paeInterLogitsBias") && lenW(P + ".paeInterLogits") == (size_t)C * NB;
+  const bool fusedOnly = !needPde && (
+      ((canPaeFused || canPaeInterFused) && !M.flag("trunk.dialect.chaiConfidence") && !M.flag("trunk.dialect.rnaPtm")) ||
+      (canPaeTf32 && !(M.flag("trunk.dialect.chaiConfidence") && M.flag("trunk.dialect.rnaPtm"))) ||
+      (canPaeInterTf32 && !M.flag("trunk.dialect.chaiConfidence") && !M.flag("trunk.dialect.rnaPtm")));
+#else
   const bool fusedOnly = !needPde && (canPaeFused || canPaeInterFused) &&
                          !M.flag("trunk.dialect.chaiConfidence") && !M.flag("trunk.dialect.rnaPtm");
+#endif
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together
   // (and where the pair is not short of room but the heads' whole forms do not fit beside the stack's scratch: Mol-1's
@@ -1350,10 +1423,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   const bool headsTight = !shortPair(pairs, C) && [&] {
     if (fusedOnly) {
       size_t missing = 0;
-      for (auto name : {"conf.pae", "conf.tmTerm", "conf.tmChain"}) {
+      auto checkPair = [&](const char* name) {
         auto it = SCRATCH.find(name);
         if (it == SCRATCH.end() || !it->second.first || it->second.second < pairs * sizeof(float)) ++missing;
-      }
+      };
+      for (auto name : {"conf.pae", "conf.tmTerm", "conf.tmChain"}) checkPair(name);
+      if (M.flag("trunk.dialect.chaiConfidence")) checkPair("conf.tmOthers");
+      if (M.flag("trunk.dialect.rnaPtm")) checkPair("conf.tmRna");
       if (!missing) return false;
       size_t f, tt; deviceMemInfo(&f, &tt);
       return f < pairs * (missing + 2) * sizeof(float) + spareKept(tt, 20);
@@ -1547,6 +1623,28 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
                                        dCentres, dPerBin, asymDev, ct.chainOf, ct.tables,
                                        pae, tmTerm, tmChain, pairs, n, ct.nc, paeSm90Sms, STREAM);
 #endif
+#if LF_CONF_FUSE
+    } else if (canPaeTf32 && !(tmOthers && tmRna)) {
+      paefused::PaeTf32P pp{
+        pair, W(P + ".paeLogits"), Wopt(P + ".paeLogitsBias"),
+        paeHasLnScale ? W(P + ".paeLogitsLnScale") : nullptr,
+        paeHasLnOff ? W(P + ".paeLogitsLnOffset") : nullptr,
+        pairMask, dCentres, dPerBin, ct.chainOf, ct.tables, pae, tmTerm, tmChain,
+        tmOthers ? co.chainOf : (tmRna ? cr.chainOf : nullptr),
+        tmOthers ? co.tables  : (tmRna ? cr.tables  : nullptr),
+        tmOthers ? tmOthers   : tmRna,
+        pairs, n, ct.nc, tmOthers ? co.nc : (tmRna ? cr.nc : 0), C
+      };
+      if (p16) paefused::launchPaeFusedTf32<P16>(pp, paeHasLnScale, paeTf32Sms, STREAM);
+      else paefused::launchPaeFusedTf32<float>(pp, paeHasLnScale, paeTf32Sms, STREAM);
+    } else if (canPaeInterTf32 && !tmOthers && !tmRna) {
+      paefused::PaeInterTf32P ip{
+        pair, W(P + ".paeLogits"), W(P + ".paeInterLogits"), pairMask, dCentres, dPerBin,
+        asymDev, ct.chainOf, ct.tables, pae, tmTerm, tmChain, pairs, n, ct.nc, C
+      };
+      if (p16) paefused::launchPaeInterFusedTf32<P16>(ip, paeTf32Sms, STREAM);
+      else paefused::launchPaeInterFusedTf32<float>(ip, paeTf32Sms, STREAM);
+#endif
     } else for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       const float* xn = confidencePaeRows(pair, p16, r0, ln, cnt, C, P);
@@ -1573,6 +1671,38 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       project(headNorm(src, ln, pairs, C, "logitsLn"), "leftHalfDistanceLogits", "interHalfDistanceLogits");
       expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pde, pairMask, pairs, NB, dCentres, preSym ? 0 : n, 1.f);
     }
+#if LF_CONF_FUSE
+    if (canPaeTf32 && !(tmOthers && tmRna)) {
+      paefused::PaeTf32P pp{
+        pair, W(P + ".paeLogits"), Wopt(P + ".paeLogitsBias"),
+        paeHasLnScale ? W(P + ".paeLogitsLnScale") : nullptr,
+        paeHasLnOff ? W(P + ".paeLogitsLnOffset") : nullptr,
+        pairMask, dCentres, dPerBin, ct.chainOf, ct.tables, pae, tmTerm, tmChain,
+        tmOthers ? co.chainOf : (tmRna ? cr.chainOf : nullptr),
+        tmOthers ? co.tables  : (tmRna ? cr.tables  : nullptr),
+        tmOthers ? tmOthers   : tmRna,
+        pairs, n, ct.nc, tmOthers ? co.nc : (tmRna ? cr.nc : 0), C
+      };
+      paefused::launchPaeFusedTf32<float>(pp, paeHasLnScale, paeTf32Sms, STREAM);
+    } else if (canPaeInterTf32 && !tmOthers && !tmRna) {
+      paefused::PaeInterTf32P ip{
+        pair, W(P + ".paeLogits"), W(P + ".paeInterLogits"), pairMask, dCentres, dPerBin,
+        asymDev, ct.chainOf, ct.tables, pae, tmTerm, tmChain, pairs, n, ct.nc, C
+      };
+      paefused::launchPaeInterFusedTf32<float>(ip, paeTf32Sms, STREAM);
+    } else {
+      project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
+      if (confOptOn && NB == 64) {
+        expectationTmChain64K<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, 0, n,
+          dCentres, tmTerm, dPerBin, tmChain, ct.chainOf, ct.nc, ct.tables);
+      } else {
+        expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
+        tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
+      }
+      if (tmOthers) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmOthers, pairs, 0, n, NB, co.chainOf, co.nc, co.tables);
+      if (tmRna) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmRna, pairs, 0, n, NB, cr.chainOf, cr.nc, cr.tables);
+    }
+#else
     project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
     if (confOptOn && NB == 64) {
       expectationTmChain64K<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, 0, n,
@@ -1583,6 +1713,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     }
     if (tmOthers) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmOthers, pairs, 0, n, NB, co.chainOf, co.nc, co.tables);
     if (tmRna) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmRna, pairs, 0, n, NB, cr.chainOf, cr.nc, cr.tables);
+#endif
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.

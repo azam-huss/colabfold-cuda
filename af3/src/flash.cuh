@@ -15,6 +15,10 @@
 #include "fg2rl2.h"
 #include "fg2r86.h"
 #include "f8l128.h"
+#if defined(LF_AF3_MAIN_TU)
+#include "diffnative48.h"
+#include "trinative32.h"
+#endif
 #if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L128Sm12Ready() {
   if (ccOf() != 120 || !fitsSmem(f8l128::SMEM)) return false;
@@ -403,7 +407,7 @@ __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
 // D 64 - the head widths this tree builds and the profile still finds on the emulation. Off:
 // every instantiation compiles exactly as before. dev/af3.md has the B-operand analysis.
 #ifndef LF_FLASHGRID_M8
-#define LF_FLASHGRID_M8 0
+#define LF_FLASHGRID_M8 1
 #endif
 #if LF_M8N8K4
 __device__ __forceinline__ void mmaM8N8K4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
@@ -3591,6 +3595,9 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
 #ifndef LF_FLASH8H_SM12
 #define LF_FLASH8H_SM12 1
 #endif
+#ifndef LF_FL8_SP_SEER_SM12
+#define LF_FL8_SP_SEER_SM12 0
+#endif
 // flash8hSm12K's last key tile apart from the loop, and its padding not computed (sm_89, sm_120), as flash8's
 // (LF_F8_LAST): the same bytes. -DLF_F8H_LAST=0 / -DLF_F8H_LAST_SM89=0: as before
 #ifndef LF_F8H_LAST
@@ -3626,11 +3633,17 @@ template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2, bool Q8 = false, bool 
 #if LF_GRID_QG_PACK
           , bool QG_PACK = false
 #endif
+#if LF_FL8_SP_SEER_SM12 != 0
+          , bool SPARSE = false
+#endif
           >     // (NOGATE: go12's, O / l ungated)
 #else
 template <int WARPS, int MT, int RR, int P_SHIFT_INT = 2, bool Q8 = false
 #if LF_GRID_QG_PACK
           , bool QG_PACK = false
+#endif
+#if LF_FL8_SP_SEER_SM12 != 0
+          , bool SPARSE = false
 #endif
           >
 #endif
@@ -3640,6 +3653,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     unsigned* __restrict__ pvOvf
 #if LF_VSMOOTH_SM89
     , const float* __restrict__ vCorr = nullptr
+#endif
+#if LF_FL8_SP_SEER_SM12 != 0
+    , const uint32_t* __restrict__ spBuf = nullptr, int spRowBase = 0
 #endif
     ) {   // Q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
@@ -3735,7 +3751,41 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     }
     cpCommit();
   };
+#if LF_FL8_SP_SEER_SM12 != 0
+  uint64_t spMask = 0ull;
+  int curJ0 = 0;
+  auto popNextJ0 = [&]() -> int {
+    const int kt = __ffsll((long long)spMask) - 1;
+    spMask &= spMask - 1ull;
+    return kt * BK;
+  };
+  if constexpr (SPARSE) {
+    static_assert(BQ == 64 && BK == 64 && RR == 4, "sparse flash8hSm12K matches #1190 4-row x 64-token tile geometry");
+    const int nTiles = (n + BK - 1) / BK;
+    const uint32_t spDiag = spBuf[1];
+    const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(spBuf + 16);
+    const size_t gIdx = b % (unsigned)perHead;
+    spMask = buf64[(gIdx * (size_t)heads + (size_t)h) * 64u + (size_t)qt];
+    if (spDiag & 2u) {
+      const int rt = (spRowBase + (int)row0) >> 6;
+      if (rt < nTiles) spMask |= (1ull << rt);
+      if (spDiag & 8u) {
+        if (rt > 0) spMask |= (1ull << (rt - 1));
+        if (rt + 1 < nTiles) spMask |= (1ull << (rt + 1));
+      }
+    }
+    const uint64_t fullM = (nTiles >= 64) ? ~0ull : ((1ull << nTiles) - 1ull);
+    spMask &= fullM;
+    if (__popcll(spMask) < 3) spMask = (spMask | 7ull) & fullM;
+    curJ0 = popNextJ0();
+    load(curJ0, f8hSm);
+  } else {
+    (void)spBuf; (void)spRowBase; (void)popNextJ0;
+    load(0, f8hSm);
+  }
+#else
   load(0, f8hSm);
+#endif
 
   uint32_t qa[MT][4], o[MT][4][2], lh[MT][2];
   __half2 mx[MT];
@@ -3780,16 +3830,36 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
   }
 
 #if F8H_LAST
-  auto body = [&](const int jb, const int j0, const bool last) {
+  auto body = [&](const int jb, const int j0, const bool last
+#if LF_FL8_SP_SEER_SM12 != 0
+                  , const int nextJ0 = 0
+#endif
+                  ) {
+#else
+#if LF_FL8_SP_SEER_SM12 != 0
+  int nextJ0 = 0;
+  for (int jb = 0, j0 = (SPARSE ? curJ0 : 0); SPARSE ? (j0 >= 0) : (j0 < n); ++jb, j0 = (SPARSE ? nextJ0 : j0 + BK)) {
+    if constexpr (SPARSE) { nextJ0 = spMask ? popNextJ0() : -1; }
+    else { nextJ0 = j0 + BK; }
+    const bool last = SPARSE ? (nextJ0 < 0) : (j0 + BK >= n);
 #else
   for (int jb = 0, j0 = 0; j0 < n; ++jb, j0 += BK) {
     const bool last = j0 + BK >= n;
+#endif
 #endif
     const int liveK = n - j0;                                          // (the last tile's real keys)
     uint8_t* S = f8hSm + (jb & 1) * SB;
     cpWait<0>();
     __syncthreads();
+#if LF_FL8_SP_SEER_SM12 != 0
+    if constexpr (SPARSE) {
+      if (!last) load(nextJ0, f8hSm + ((jb + 1) & 1) * SB);
+    } else {
+      if (F8H_HOIST ? !last : j0 + BK < n) load(j0 + BK, f8hSm + ((jb + 1) & 1) * SB);
+    }
+#else
     if (F8H_HOIST ? !last : j0 + BK < n) load(j0 + BK, f8hSm + ((jb + 1) & 1) * SB);
+#endif
     if (!warpLive) F8H_NEXT;
     const uint8_t* Bs = S;
     const int kLane = (((mi >> 1) * 8 + l7) << 5) + (((mi & 1) ^ (l7 >> 2)) << 4);
@@ -3882,7 +3952,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     }
     // Active post-tile FP16 overflow guard (after s & pa are dead -> 0 peak reg overhead): if lh > 512 or max|o| > 8192
     // on any lane of a row, uniformly shift mx += 2 and scale lh & o by 0.25x across all 4 lanes of that row.
+#if LF_FL8_SP_SEER_SM12 != 0
+    if (SPARSE ? !last : (j0 + BK < n)) {
+#else
     if (j0 + BK < n) {
+#endif
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
         uint32_t om0 = o[m][0][0] & 0x7FFF7FFFu, om1 = o[m][0][1] & 0x7FFF7FFFu;
@@ -3911,7 +3985,24 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     }
 #if F8H_LAST
   };
+#if LF_FL8_SP_SEER_SM12 != 0
+  if constexpr (SPARSE) {
+    int jb = 0;
+    while (spMask != 0ull) {
+      const int nxt = popNextJ0();
+      body(jb, curJ0, false, nxt);
+      curJ0 = nxt;
+      ++jb;
+    }
+    body(jb, curJ0, true, 0);
+  } else {
+    int jb = 0, j0 = 0;
+    for (; j0 + BK < n; ++jb, j0 += BK) body(jb, j0, false);
+    body(jb, j0, true);
+  }
+#else
   { int jb = 0, j0 = 0; for (; j0 + BK < n; ++jb, j0 += BK) body(jb, j0, false); body(jb, j0, true); }
+#endif
 #else
   }
 #endif
@@ -3989,9 +4080,20 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 #if LF_VSMOOTH_SM89
                                 , const float* vCorr = nullptr
 #endif
+#if LF_FL8_SP_SEER_SM12 != 0
+                                , int spRowBase = -1
+#endif
                                 );
 #endif
 #include "flash_tc5.cuh"
+#if LF_FL8_SP_SEER_SM100 != 0
+inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+                            half* out, int n, int heads, size_t rows, float scale, const float* qBias
+#if LF_VSMOOTH_SM100
+                            , const float* vCorr100 = nullptr
+#endif
+                            , int spRowBase = -1);
+#endif
 #ifndef LF_TC5_FP16
 #define LF_TC5_FP16 1
 #endif
@@ -4154,7 +4256,11 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_VSMOOTH_SM100
                       , const float* vCorr100 = nullptr
 #endif
-                      , bool allowHalfGrid = true) {
+                      , bool allowHalfGrid = true
+#if LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100
+                      , int spRowBase = -1
+#endif
+                      ) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   constexpr int BK = 64, RR = 3, BQ = 64;
@@ -4171,11 +4277,22 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if (qgPack && (!q8 || qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: LF_GRID_QG_PACK requires q8 without query bias or tcgen05\n"); lfExit(1); }
 #endif
   if (q8 && (qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias or on tcgen05\n"); lfExit(1); }
+#if LF_FL8_SP_SEER_SM100 != 0
+  if (tc && tc5a::ready()) {
+    flashTcDispatch(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
+#if LF_VSMOOTH_SM100
+                    , vCorr100
+#endif
+                    , spRowBase);
+    return;
+  }
+#else
   if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
 #if LF_VSMOOTH_SM100
                                               , 3, vCorr100
 #endif
                                               ); return; }
+#endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
   if (allowHalfGrid && flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc, q8
 #if LF_GRID_QG_PACK
@@ -4183,6 +4300,9 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #endif
 #if LF_VSMOOTH_SM89
       , vCorr
+#endif
+#if LF_FL8_SP_SEER_SM12 != 0
+      , spRowBase
 #endif
       )) return;
 #endif
@@ -4406,6 +4526,141 @@ inline void flash8LinesRun(const half* q, const uint8_t* k, const uint8_t* v, co
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
 #include "tc5attn2host.cuh"
 #endif
+#if (LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100) && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+// FP8 Blackwell, #1355 and #1359. The K view and the Q/K selector
+// layout are identical. The tcgen05 consumer always uses half queries.
+template <bool Q8>
+__global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
+    const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
+    half* __restrict__ seerQ, half* __restrict__ seerK,
+    int n, int rows, int tiles, float qs) {
+#if LF_FP8_DEVICE && (defined(__CUDA_ARCH__) && ((LF_FL8_SP_SEER_SM100 && __CUDA_ARCH__ == 1000) || \
+    (LF_FL8_SP_SEER_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))))
+  const int t = (int)blockIdx.x, row = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int j0 = t * 64;
+  const int tLen = min(64, n - j0);
+  const size_t baseTok = (size_t)row * (size_t)n + (size_t)j0;
+  const uint8_t* kBase = K8 + baseTok * 128u + (size_t)(lane * 4);
+  float sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;
+  float sk0 = 0.f, sk1 = 0.f, sk2 = 0.f, sk3 = 0.f;
+  if constexpr (Q8) {
+    const uint8_t* qBase = reinterpret_cast<const uint8_t*>(qkvg + baseTok * 512u) + (size_t)(lane * 4);
+#pragma unroll 4
+    for (int j = warp; j < tLen; j += 4) {
+      const uint32_t qw = *reinterpret_cast<const uint32_t*>(qBase + (size_t)j * 1024u);
+      const uint32_t kw = *reinterpret_cast<const uint32_t*>(kBase + (size_t)j * 128u);
+      float q0, q1, q2, q3, k0, k1, k2, k3;
+      seer::unpackE4m3x4ToF(qw, q0, q1, q2, q3);
+      seer::unpackE4m3x4ToF(kw, k0, k1, k2, k3);
+      sq0 += q0; sq1 += q1; sq2 += q2; sq3 += q3;
+      sk0 += k0; sk1 += k1; sk2 += k2; sk3 += k3;
+    }
+  } else {
+    const half* qBase = qkvg + baseTok * 512u + (size_t)(lane * 4);
+#pragma unroll 4
+    for (int j = warp; j < tLen; j += 4) {
+      const uint2 qw = *reinterpret_cast<const uint2*>(qBase + (size_t)j * 512u);
+      const uint32_t kw = *reinterpret_cast<const uint32_t*>(kBase + (size_t)j * 128u);
+      const float2 qa = __half22float2(*reinterpret_cast<const half2*>(&qw.x));
+      const float2 qb = __half22float2(*reinterpret_cast<const half2*>(&qw.y));
+      float k0, k1, k2, k3;
+      seer::unpackE4m3x4ToF(kw, k0, k1, k2, k3);
+      sq0 += qa.x; sq1 += qa.y; sq2 += qb.x; sq3 += qb.y;
+      sk0 += k0;   sk1 += k1;   sk2 += k2;   sk3 += k3;
+    }
+  }
+  __shared__ float4 sQ[4][32];
+  __shared__ float4 sK[4][32];
+  sQ[warp][lane] = make_float4(sq0, sq1, sq2, sq3);
+  sK[warp][lane] = make_float4(sk0, sk1, sk2, sk3);
+  __syncthreads();
+  const float invLen = 1.f / fmaxf((float)tLen, 1.f);
+  const size_t outOff = ((size_t)row * (size_t)tiles + (size_t)t) * 128u + (size_t)(lane * 4);
+  if (warp == 0) {
+    const float4 a = sQ[0][lane], b = sQ[1][lane], c = sQ[2][lane], d = sQ[3][lane];
+    const float sc = Q8 ? invLen : (qs * invLen);
+    const half2 h01 = __floats2half2_rn((a.x + b.x + c.x + d.x) * sc, (a.y + b.y + c.y + d.y) * sc);
+    const half2 h23 = __floats2half2_rn((a.z + b.z + c.z + d.z) * sc, (a.w + b.w + c.w + d.w) * sc);
+    *reinterpret_cast<uint2*>(seerQ + outOff) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+  } else if (warp == 1) {
+    const float4 a = sK[0][lane], b = sK[1][lane], c = sK[2][lane], d = sK[3][lane];
+    const half2 h01 = __floats2half2_rn((a.x + b.x + c.x + d.x) * invLen, (a.y + b.y + c.y + d.y) * invLen);
+    const half2 h23 = __floats2half2_rn((a.z + b.z + c.z + d.z) * invLen, (a.w + b.w + c.w + d.w) * invLen);
+    *reinterpret_cast<uint2*>(seerK + outOff) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+  }
+#else
+  (void)qkvg; (void)K8; (void)seerQ; (void)seerK; (void)n; (void)rows; (void)tiles; (void)qs;
+#endif
+}
+
+struct BlackwellSelector {
+  int n = 0, quantum = 0;
+  bool tried = false, used = false, biasReady = false;
+};
+inline LF_TLS BlackwellSelector BW_SELECTOR;
+
+// The mean writer and the selector live in separate translation units.
+// Verify both images before scheduling a sparse pass. A fatbin may carry
+// e.g. Ada PTX usable by dense attention but with a stub mean writer.
+inline bool blackwellSelectorReady(int cc) {
+  cudaFuncAttributes a{}, b{};
+  if (cudaFuncGetAttributes(&a, seerMeanQKBlackwellK<false>) != cudaSuccess ||
+      (cc != 100 && cudaFuncGetAttributes(&b, seerMeanQKBlackwellK<true>) != cudaSuccess)) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  auto live = [cc](const cudaFuncAttributes& f) {
+    return f.numRegs > 4 && (cc == 100 ? f.ptxVersion == 100 : (f.ptxVersion == 120 || f.ptxVersion == 121));
+  };
+  return live(a) && (cc == 100 || live(b)) && seer::meanSelectorBlackwellReady(cc);
+}
+
+inline const uint32_t* blackwellMask(const half* qkvg, const uint8_t* K8, const half* bias,
+                                    int n, int stride, int heads, size_t rows, float scale, bool q8,
+                                    int row0, int quantum) {
+  auto& job = BW_SELECTOR;
+  if (row0 < 0 || job.n != n || job.quantum != quantum || row0 % quantum ||
+      !qkvg || !K8 || !bias || heads != seer::SELECTOR_HEADS || !rows || (size_t)row0 + rows > (size_t)n ||
+      stride < n || (stride & 7) || n < LF_FL8_SEER_4K_MIN_N || n > seer::MAX_N16 ||
+      (n + 63) / 64 < 4 || (row0 && !job.biasReady)) return nullptr;
+  // Only allocate once a consumer actually runs, never in graph capture.
+  // Bias is shared by chunks within this attention, not between attentions.
+  if (!job.tried) {
+    if (capturingNow()) return nullptr;
+    job.tried = true;
+    job.used = fl90::prepareSeer16(n);
+  }
+  if (!job.used) return nullptr;
+  auto& m = seer::metaDev16();
+  const int tiles = (n + 63) / 64;
+  auto mean = q8 ? seerMeanQKBlackwellK<true> : seerMeanQKBlackwellK<false>;
+  mean<<<dim3(tiles, (unsigned)rows), 128, 0, STREAM>>>(qkvg, K8, m.qMean, m.kMean, n, (int)rows, tiles, scale * LOG2E);
+  seer::launchMeanSelectorBlackwellTU(bias, n, (int)rows, stride, LF_FL8_SEER_4K_K, seer::FL16_CHAIN_FLOOR_MASK,
+                                      row0 == 0, m.qMean, m.kMean, m.bMax, m.spBuf64, STREAM);
+  job.biasReady = true;
+  return m.spBuf64;
+}
+#endif
+#if LF_FL8_SP_SEER_SM100
+inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+                            half* out, int n, int heads, size_t rows, float scale, const float* qBias
+#if LF_VSMOOTH_SM100
+                            , const float* vCorr100
+#endif
+                            , int spRowBase) {
+  const uint32_t* sp = nullptr;
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+  if (!qBias && spRowBase >= 0 && ccOf() == 100)
+    sp = blackwellMask(qkvg, K8, bias, n, stride, heads, rows, scale, false, spRowBase, 12);
+#endif
+  tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias, 3
+#if LF_VSMOOTH_SM100
+                   , vCorr100
+#endif
+                   , sp, spRowBase);
+}
+#endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
 inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
@@ -4415,6 +4670,9 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 #endif
 #if LF_VSMOOTH_SM89
                                 , const float* vCorr
+#endif
+#if LF_FL8_SP_SEER_SM12 != 0
+                                , int spRowBase
 #endif
                                 ) {
   if (!tc || spec >= 0 || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Attn() ||
@@ -4437,6 +4695,18 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
               a.ptxVersion >= 89 && a.numRegs > 4;
   }
   if (!ready12 || !fitsSmem(B12)) return false;
+#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+  auto sparseKernel = [](auto q, auto ungated) {
+    return flash8hSm12K<W12, MT12, RR12, 2, decltype(q)::value
+#if LF_GATE_OUT_SM12
+                        , decltype(ungated)::value
+#endif
+#if LF_GRID_QG_PACK
+                        , false
+#endif
+                        , true>;
+  };
+#endif
   if (!attr12) {
     if (capturingNow()) return false;
     smemAttr((flash8hSm12K<W12, MT12, RR12, 2, false>), B12);
@@ -4453,6 +4723,16 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 #elif LF_GRID_QG_PACK
     if (ccOf() == 89) smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true>), B12);
 #endif
+#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+    if (ccOf() == 120 || ccOf() == 121) {
+      smemAttr(sparseKernel(std::false_type{}, std::false_type{}), B12);
+      smemAttr(sparseKernel(std::true_type{}, std::false_type{}), B12);
+#if LF_GATE_OUT_SM12
+      smemAttr(sparseKernel(std::false_type{}, std::true_type{}), B12);
+      smemAttr(sparseKernel(std::true_type{}, std::true_type{}), B12);
+#endif
+    }
+#endif
     attr12 = true;
   }
   if (!ovf12) {
@@ -4463,6 +4743,32 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   fl90::PV_HACC_USED = true;
   dim3 g12((n + BQ12 - 1) / BQ12, (unsigned)((rows + RR12 - 1) / RR12 * heads));
   const int sw12 = n >= 3500 ? 4 : 0;
+#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+  if (spRowBase >= 0 && !qBias && (ccOf() == 120 || ccOf() == 121)
+#if LF_GRID_QG_PACK
+      && !qgPack
+#endif
+      ) {
+    if (const auto* sp = blackwellMask(qkvg, K8, bias, n, stride, heads, rows, scale, q8, spRowBase, RR12)) {
+      auto kernel = q8 ? sparseKernel(std::true_type{}, std::false_type{}) : sparseKernel(std::false_type{}, std::false_type{});
+#if LF_GATE_OUT_SM12
+      if (go12::GATE_OUT12.in) {
+        kernel = q8 ? sparseKernel(std::true_type{}, std::true_type{}) : sparseKernel(std::false_type{}, std::true_type{});
+        go12::GATE_OUT12.att = true;
+      }
+#endif
+      kernel<<<g12, 32 * W12 * RR12, B12, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale,
+                                                   qBias, sw12, ovf12
+#if LF_VSMOOTH_SM89
+                                                   , vCorr
+#endif
+                                                   , sp, spRowBase);
+      return true;
+    }
+  }
+#elif LF_FL8_SP_SEER_SM12
+  (void)spRowBase;
+#endif
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
   const int bfwSmsH = gemm16Sms();
   const bool bfwSmsHOk = bfwSmsH >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_L4 && flash8AdaBfwIsL4()) || (LF_FLASH8_ADA_BFW_LT128 && bfwSmsH >= 58 && bfwSmsH < 128);
@@ -4635,11 +4941,31 @@ inline bool fg2rl2Ready(int cc) {
   }
   return FG2RL2_STATE != 0;
 }
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+inline bool fg2rl2RR4Ready() {
+  if (ccOf() != 120 || !fitsSmem(fg2rl2::SMEM_RR4)) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static LF_TLS int8_t state[64] = {};
+  if (state[dev] == 0) {
+    if (capturingNow()) return false;
+    state[dev] = fg2rl2::readyRR4() ? 1 : -1;
+  }
+  return state[dev] > 0;
+}
+#endif
 inline void fg2rl2Warm() {
   const int cc = ccOf();
   if (!((LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && cc == 120))) return;
-  if (!capturingNow() && flash2RA16() && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc))
+  if (!capturingNow() && flash2RA16() && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc)) {
     (void)fl90::pvOvfDev();
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+    if (cc == 120) (void)fg2rl2RR4Ready();
+#endif
+  }
 }
 template <class OT, bool NOGATE = false>
 inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
@@ -4657,7 +4983,15 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
     if (cc != 89 && blks < 256) return false;
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
     if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+    const bool useRR4 = (cc == 120 && n >= LF_FG2RL2_RR4_MIN_N &&
+                         ((size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) *
+                          ((rows + fg2rl2::RR4 - 1) / fg2rl2::RR4) * (size_t)heads) >= (size_t)5 * (size_t)gemm16Sms() &&
+                         fg2rl2RR4Ready());
+    if (!useRR4 && (!fitsSmem(fg2rl2::SMEM) || !fg2rl2Ready(cc))) return false;
+#else
     if (!fitsSmem(fg2rl2::SMEM) || !fg2rl2Ready(cc)) return false;
+#endif
     unsigned* ovf = nullptr;
     if (!fl90::PV_HACC_HOLD) {
       ovf = fl90::pvOvfSlot();
@@ -4667,6 +5001,16 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
       }
       fl90::PV_HACC_USED = true;
     }
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+    if (useRR4) {
+      if constexpr (std::is_same_v<OT, half>)
+        fg2rl2::launchHalfRR4(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+      else
+        fg2rl2::launchBf16RR4(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+      CK(cudaGetLastError());
+      return true;
+    }
+#endif
     if constexpr (std::is_same_v<OT, half>)
       fg2rl2::launchHalf(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
     else
@@ -5238,6 +5582,38 @@ inline bool flashGrid2R64Sm12Try(const half* qkvg, const half* bias, int stride,
   }
 }
 #endif
+#include "fg2r16_sm12.h"
+#if LF_FG2R16_SM12 && defined(LF_AF3_MAIN_TU)
+template <class OT>
+inline bool flashGrid2R16Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+                                 int n, int heads, size_t rows, float scale, const float* qBias,
+                                 size_t rs, size_t ps, size_t ors, size_t ops) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) {
+    return false;
+  } else {
+    const int cc = ccOf();
+    if ((cc != 120 && cc != 121) || rows < 32 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) {
+      return false;
+    }
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7u) != 0) { return false; }
+    if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) != 0) { return false; }
+    if (qBias && (((uintptr_t)qBias & 3u) != 0)) { return false; }
+    const size_t needSmem = (n >= fg2r16_sm12::RR8_MIN_N && rows >= fg2r16_sm12::RR8_MIN_ROWS)
+                            ? fg2r16_sm12::RR8_SMEM : fg2r16_sm12::RR4_SMEM;
+    if (!fitsSmem(needSmem) || !fg2r16_sm12::ready(capturingNow())) { return false; }
+    const int sw = (n >= 3500) ? 4 : FA2_SW_SMALL;
+    bool launched = false;
+    if constexpr (std::is_same_v<OT, half>) {
+      launched = fg2r16_sm12::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    } else {
+      launched = fg2r16_sm12::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    }
+    if (!launched) { return false; }
+    CK(cudaGetLastError());
+    return true;
+  }
+}
+#endif
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
@@ -5391,6 +5767,15 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
           if (!FLASH_QHI && tc5attn2::flashTc16DirectRun<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D)) break;
 #endif
+#if LF_FG2R16_SM12 && defined(LF_AF3_MAIN_TU)
+          {
+            const size_t W = (size_t)heads * 16;
+            if (flashGrid2R16Sm12Try<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                           (size_t)n * 4 * W, 4 * W, (size_t)n * W, W)) {
+              break;
+            }
+          }
+#endif
           flashGrid2RRun<16, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
       }
@@ -5491,6 +5876,11 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
   if (D == 16 && tc5attn2::flashTc16DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
 #endif
+#if LF_FG2R16_SM12 && defined(LF_AF3_MAIN_TU)
+  if (D == 16 && flashGrid2R16Sm12Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops)) {
+    return true;
+  }
+#endif
   if (D == 16 && rows >= 32 && fitsSmem(2 * fa2Stage<16, 2, 48, 2, 2>())) {
     flashGrid2RRun<16, 2, 48, 2, 2, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
@@ -5583,6 +5973,13 @@ template <class T>
 void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* out, int n, int heads,
                int D, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
   if constexpr (std::is_same_v<T, half>) {
+#if LF_TRI_NATIVE32 && defined(LF_AF3_MAIN_TU)
+    if (D == 32 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS &&
+        (rows >= 2 || n > 192) && ccOf() == 70 &&
+        trinative32::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {
+      CK(cudaGetLastError());
+    } else
+#endif
     if (D == 32) flashGridHalfLaunch<32>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     // (the diffusion's token attention on a B200: flash_tc5.cuh's flashTcH - no mask, every query, rows from 0 - from 512
     // tokens, where it is measured faster: test_flash_tc5 h, 5 samples, 0.044 against 0.047 ms at 512, 0.084 / 0.112 at
@@ -5601,6 +5998,11 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
 #endif
              n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::ready())
       tc5a::flashTcHRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+#if LF_DIFF_NATIVE48 && defined(LF_AF3_MAIN_TU)
+    else if (D == 48 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS && r0 == 0 && !tr &&
+             ccOf() == 70 &&
+             diffnative48::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {}
+#endif
     else if (D == 48) flashGridHalfLaunch<48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else if (D == 16) flashGridHalfLaunch<16>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else if (D == 8 && flashNarrow(mask)) {

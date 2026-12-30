@@ -5,6 +5,14 @@
 #define LF_TLS thread_local
 #define LF_IPA90_TU 1
 #include "ipa90.h"
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_IPA_NONHOPPER && defined(__CUDA_ARCH__) && \
+    (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 890 || (!defined(LF_AF2_IPA_SM8X_DEFAULT) && __CUDA_ARCH__ >= 800)))
+#define LF_IPA90_DEVICE 1
+#else
+#define LF_IPA90_DEVICE 0
+#endif
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -44,7 +52,7 @@ __device__ __forceinline__ void rapplyInv(const float* r, const float* p, float*
 //    Grid: (ceil(L/32), L), Block: 128 threads.
 __global__ void __launch_bounds__(128, 4)
 ipaTransposeB2dK(const float* __restrict__ b2d, float* __restrict__ b2dT, int L) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_IPA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if LF_IPA90_DEVICE
   __shared__ float tile[32][HH + 1];
   const int k0 = (int)blockIdx.x * 32;
   const int q  = (int)blockIdx.y;
@@ -75,7 +83,7 @@ ipaUnpackHeadMajorK(const float* __restrict__ proj,
                     const float* __restrict__ bias, const float* __restrict__ rig,
                     float* __restrict__ qp, float* __restrict__ kp, float* __restrict__ vp,
                     int L, float qScale) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_IPA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if LF_IPA90_DEVICE
   constexpr int Ws = HH * CS;          // 192
   constexpr int Wqp = HH * 3 * PQ;     // 144
   constexpr int Wvp = HH * 3 * PV;     // 288
@@ -147,7 +155,7 @@ ipaWeightsTileK(const float* __restrict__ qs, const float* __restrict__ ks,
                 const float* __restrict__ b2dT, const float* __restrict__ pw,
                 const float* __restrict__ seqMask, float* __restrict__ attn,
                 int L, int srowStride) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_IPA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if LF_IPA90_DEVICE
   extern __shared__ __align__(16) uint8_t smem[];
   float* sKs   = reinterpret_cast<float*>(smem);                        // 64 * 16 = 4096 B
   float* sKp   = sKs + W_BK * CS;                                       // 64 * 12 = 3072 B
@@ -251,7 +259,7 @@ __global__ void __launch_bounds__(256, 4)
 ipaOutputsTileK(const float* __restrict__ attn, const float* __restrict__ vs,
                 const float* __restrict__ vp, const float* __restrict__ rig,
                 float* __restrict__ final_, int L, int C2in) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_IPA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if LF_IPA90_DEVICE
   __shared__ float sVs[W_BK][CS];       // 4096 B
   __shared__ float sVp[W_BK][3 * PV];   // 6144 B
   __shared__ float sA[8][W_BK];         // 2048 B
@@ -339,7 +347,7 @@ constexpr int PT_KT = 256;
 __global__ void __launch_bounds__(128, 4)
 ipaPairTermFastK(const float* __restrict__ attn, const float* __restrict__ act2d,
                  float* __restrict__ final_, int L) {
-#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || (LF_AF2_IPA_NONHOPPER && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if LF_IPA90_DEVICE
   __shared__ float as[HH][PT_KT];
   __shared__ float4 red[4][4][32];  // 4 warps x 4 heads x 32 float4 = 8 KB
 
@@ -399,17 +407,40 @@ ipaPairTermFastK(const float* __restrict__ attn, const float* __restrict__ act2d
 #endif
 }
 
+std::atomic<int> gWeightsAttrSet[64]{};
+
 }  // namespace
 
 bool tu_nonHopperOk() {
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, ipaWeightsTileK) != cudaSuccess || attr.ptxVersion < 80) return false;
-  int dev = 0, optin = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+  cudaError_t err = cudaFuncGetAttributes(&attr, ipaWeightsTileK);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
     return false;
+  }
+#if defined(LF_AF2_IPA_SM8X_DEFAULT)
+  if (attr.ptxVersion != 80 && attr.ptxVersion != 89) return false;
+#else
+  if (attr.ptxVersion < 80) return false;
+#endif
+  int dev = 0, optin = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
   constexpr int maxSmem = (W_BK * (CS + 3 * PQ + 1) + 8 * W_SMEM_LMAX) * (int)sizeof(float);
-  return optin >= maxSmem;
+  if (optin < maxSmem) return false;
+  err = cudaFuncSetAttribute(ipaWeightsTileK, cudaFuncAttributeMaxDynamicSharedMemorySize, maxSmem);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (dev >= 0 && dev < 64) gWeightsAttrSet[dev].store(1, std::memory_order_release);
+  return true;
 }
 
 void tu_transposeB2d(const float* b2d, float* b2dT, int L, cudaStream_t stream) {
@@ -429,14 +460,33 @@ void tu_unpackHeadMajor(const float* proj, float* qs, float* ks, float* vs,
 void tu_weightsTile(const float* qs, const float* ks, const float* qp, const float* kp,
                     const float* b2dT, const float* pw, const float* seqMask,
                     float* attn, int L, cudaStream_t stream) {
-  static thread_local bool attrSet = false;
-  const int srowStride = (L <= W_SMEM_LMAX) ? ((L + 7) & ~7) : 0;
-  const int smemBytes = (W_BK * (CS + 3 * PQ + 1) + 8 * srowStride) * (int)sizeof(float);
-  if (!attrSet && smemBytes > 49152) {
-    cudaError_t err = cudaFuncSetAttribute(ipaWeightsTileK, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           (W_BK * (CS + 3 * PQ + 1) + 8 * W_SMEM_LMAX) * (int)sizeof(float));
-    if (err != cudaSuccess) { fprintf(stderr, "ipa90 setSmem failed: %s\n", cudaGetErrorString(err)); exit(1); }
-    attrSet = true;
+  constexpr int baseSmem = W_BK * (CS + 3 * PQ + 1) * (int)sizeof(float);
+  constexpr int maxSmem  = (W_BK * (CS + 3 * PQ + 1) + 8 * W_SMEM_LMAX) * (int)sizeof(float);
+  int srowStride = (L <= W_SMEM_LMAX) ? ((L + 7) & ~7) : 0;
+  int smemBytes  = baseSmem + 8 * srowStride * (int)sizeof(float);
+  if (smemBytes > 49152) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      srowStride = 0;
+      smemBytes = baseSmem;
+    } else {
+      int st = (dev >= 0 && dev < 64) ? gWeightsAttrSet[dev].load(std::memory_order_acquire) : 0;
+      if (st == 0) {
+        cudaError_t err = cudaFuncSetAttribute(ipaWeightsTileK, cudaFuncAttributeMaxDynamicSharedMemorySize, maxSmem);
+        if (err != cudaSuccess) {
+          (void)cudaGetLastError();
+          st = 2;
+        } else {
+          st = 1;
+        }
+        if (dev >= 0 && dev < 64) gWeightsAttrSet[dev].store(st, std::memory_order_release);
+      }
+      if (st != 1) {
+        srowStride = 0;
+        smemBytes = baseSmem;
+      }
+    }
   }
   dim3 grid((unsigned)((L + 7) / 8), (unsigned)HH);
   ipaWeightsTileK<<<grid, 256, smemBytes, stream>>>(qs, ks, qp, kp, b2dT, pw, seqMask, attn, L, srowStride);

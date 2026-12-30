@@ -32,6 +32,9 @@
 #ifndef LF_TRICONTRACT_H16_SM12
 #define LF_TRICONTRACT_H16_SM12 1
 #endif
+#ifndef LF_TRICONTRACT_H16_SM86
+#define LF_TRICONTRACT_H16_SM86 0
+#endif
 
 // (lane t of a quad holds w[n] = tile n's columns 2 t, 2 t + 1; afterwards w[s] = tile t's columns 2 s, 2 s + 1)
 __device__ __forceinline__ void triangleOutTranspose(uint32_t (&w)[4], int lane) {
@@ -1055,7 +1058,7 @@ constexpr int triInDefaultMinB(int C, int WARPS, int XROUNDS, int MT) {
 }
 template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false, class PT = float, int MT = 1,
           int MINB = triInDefaultMinB(C, WARPS, XROUNDS, MT),
-#if LF_TRICONTRACT_H16_SM12
+#if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
           class T2 = half, bool OSC = false, bool TRIM16 = false>
 #else
           class T2 = half, bool TRIM16 = false>
@@ -1064,7 +1067,7 @@ template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false,
 template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false, class PT = float, int MT = 1,
           int MINB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
                    : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1,
-#if LF_TRICONTRACT_H16_SM12
+#if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
           class T2 = half, bool OSC = false>
 #else
           class T2 = half>
@@ -1370,7 +1373,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #pragma unroll
         for (int nt = 0; nt < NC / 8; ++nt) {
           int ch = nt * 4 + tig;
-#if LF_TRICONTRACT_H16_SM12
+#if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
           if constexpr (OSC) {
             // OSC: bias pointer carries the per-channel scales (sc[0..C) for a, sc[C..2C) for b; static_assert(!OSC || !BIAS))
             static_assert(!OSC || !BIAS, "OSC: AF3's unbiased form");
@@ -1383,7 +1386,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
           }
 #endif
 #if LF_TRIM16_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-#if LF_TRICONTRACT_H16_SM12
+#if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
           constexpr bool TR_PLANE = TRIM16 && std::is_same_v<TA, __nv_bfloat16> && !BIAS && !OSC;
 #else
           constexpr bool TR_PLANE = TRIM16 && std::is_same_v<TA, __nv_bfloat16> && !BIAS;

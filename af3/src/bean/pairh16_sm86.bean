@@ -1,0 +1,54 @@
+// pairh16_sm86.bean - CuBeans-Evolved sm_86/sm_89 Cauchy-Schwarz HMMA.16816.F16 Pairformer Bridges
+//
+// Verified with beanc 0.5.3 (bean-lang).
+// Paired with af3/src/pairh16_sm86_tu.cu + af3/src/pairh16_sm86.h (LF_PAIRH16_SM86).
+//
+// Replaces 1x-rate HMMA.16816.F32 with 2x-rate Cauchy-Schwarz weight-prescaled HMMA.16816.F16
+// across all four C=128 Pairformer projection/fusion bridges on sm_86 (RTX 3090, A10G, A5000, A6000)
+// and sm_89 (L40, L40S, RTX 4090, RTX 6000 Ada):
+//   1. triInH16Sm86K   (4 warps, R=64, 20 KB SMEM -> 4 CTAs/SM, 106 regs, 0 B spills; cp.async.cg weights)
+//   2. toutTinH16Sm86K (8 warps, R=128, 48 KB SMEM -> 2 CTAs/SM, 128 regs, 0 B spills; PRELOAD_PG=1 + SMEM zNew + cp.async.ca)
+//   3. toutGinH16Sm86K (8 warps, R=128, 48 KB SMEM -> 2 CTAs/SM, 128 regs, 0 B spills; PRELOAD_PG=1 + SMEM zNew + cp.async.ca)
+//   4. goutGinH16Sm86K (8 warps, R=128, 48 KB SMEM -> 2 CTAs/SM, 128 regs, 0 B spills; Phase1 Wout F32 + SMEM zNew + Phase2 Wq HMMA.F16)
+//
+// Cauchy-Schwarz prescaling: for every column of W multiplied by LayerNorm(x) (||z||_2 < sqrt(128)),
+// B_col = 1.01 * (sqrt(128) * ||lnS o W[:,c]||_2 + ||lnO o W[:,c]||_1), s = clamp(floor(log2 B_col) - 10, -14, 14),
+// guaranteeing every K=128 HMMA.F16 sum <= 2048 << 65504 with exact power-of-2 restore colUnsc[c] = 2^s
+// and bitwise FP16 non-finite pvOvf trap.
+
+bean pairh16_sm86_triin(
+    X_ln: f16[M, C],
+    Wp_sc: f16[C, TWO_C],
+    Wgate_sc: f16[C, TWO_C],
+    Wg_sc: f16[C, C],
+    Unsc_p: f32[TWO_C],
+    Unsc_gate: f32[TWO_C],
+    Unsc_g: f32[C],
+    Mask: f32[M]
+) -> (A: bf16[C, M], B: bf16[C, M], T2: f16[M, C]) {
+  par r in 0..M {
+    let mk = Mask[r]
+    par c in 0..C {
+      let ca = clamp_idx(2 * c, TWO_C)
+      let cb = clamp_idx(2 * c + 1, TWO_C)
+      let pa = contract(X_ln[r, :], Wp_sc[:, ca]) * Unsc_p[ca]
+      let ga = contract(X_ln[r, :], Wgate_sc[:, ca]) * Unsc_gate[ca]
+      let pb = contract(X_ln[r, :], Wp_sc[:, cb]) * Unsc_p[cb]
+      let gb = contract(X_ln[r, :], Wgate_sc[:, cb]) * Unsc_gate[cb]
+      let sa = 1.0 / (1.0 + exp(-ga))
+      let sb = 1.0 / (1.0 + exp(-gb))
+      A[c, r] := bf16(pa * sa * mk)
+      B[c, r] := bf16(pb * sb * mk)
+      let gv = contract(X_ln[r, :], Wg_sc[:, c]) * Unsc_g[c]
+      T2[r, c] := f16(gv)
+    }
+  }
+}
+
+// Schedule annotation (sm_86 / sm_89 optimal from CuBeans PT-EMC @cuda schedule evolution):
+//   target       : sm_86 / sm_87 / sm_89 (0 B stack/spills across sm_75..sm_90, -O1 & -O3)
+//   triIn        : W4 MT1 NC16 ST2 cp.async.cg (20,480 B SMEM -> 4 CTAs/SM, 106 regs)
+//   toutTin      : W8 R=128 ST2 PRELOAD_PG=1 SMEM-zNew cp.async.ca (49,152 B SMEM -> 2 CTAs/SM, 128 regs)
+//   toutGin      : W8 R=128 ST3 PRELOAD_PG=1 SMEM-zNew cp.async.ca (49,152 B SMEM -> 2 CTAs/SM, 128 regs)
+//   goutGin      : W8 R=128 16x8 ST3 SMEM-zNew cp.async.ca (49,152 B SMEM -> 2 CTAs/SM, 128 regs)
+//   mma          : mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 (2x rate, bitwise pvOvf trap)

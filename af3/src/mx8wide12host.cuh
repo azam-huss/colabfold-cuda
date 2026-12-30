@@ -153,7 +153,7 @@ inline size_t chunkRows2P(size_t rows, int C, int I) {
   return std::min(rows, std::max<size_t>(128, chunk));
 }
 
-#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
 inline bool ensureReadyBM96(int bit, unsigned*& ovfOut) {
   static LF_TLS int devCached = -1;
   static LF_TLS int mask = 0;
@@ -174,25 +174,36 @@ inline bool ensureReadyBM96(int bit, unsigned*& ovfOut) {
   return true;
 }
 
-inline size_t smemBM96For(int C, bool withHeads) {
+inline size_t smemBM96For(int C, bool withHeads, bool fuseGout = false) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return withHeads ? SMEM_BM96_256_HEADS : SMEM_BM96_256;
 #endif
 #if LF_MXFP8_WIDE320_1P_SM12
   if (C == 320) return SMEM_BM96_320;
 #endif
-  (void)withHeads;
+#if LF_MXFP8_WIDE_BM96_384_SM12
+  if (C == 384) return fuseGout ? SMEM_BM96_384_GOUT : SMEM_BM96_384;
+#endif
+  (void)withHeads; (void)fuseGout;
   return SIZE_MAX;
 }
 
 inline bool canBM96(size_t rows, int C) {
-  if (ccOf() != 120 || rows < MIN_ROWS_BM96 || rows > (size_t)UINT32_MAX) return false;
+#if LF_MXFP8_WIDE_BM96_384_SM12
+  const bool ccOk = (C == 384) ? (ccOf() == 120 || ccOf() == 121) : (ccOf() == 120);
+#else
+  const bool ccOk = (ccOf() == 120);
+#endif
+  if (!ccOk || rows < MIN_ROWS_BM96 || rows > (size_t)UINT32_MAX) return false;
   bool okC = false;
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) okC = true;
 #endif
 #if LF_MXFP8_WIDE320_1P_SM12
   if (C == 320) okC = true;
+#endif
+#if LF_MXFP8_WIDE_BM96_384_SM12
+  if (C == 384) okC = true;
 #endif
   if (!okC || !fitsSmem(smemBM96For(C, false))) return false;
   const int sms = gemm16Sms();
@@ -248,12 +259,35 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   const float* sc = W(pre + ".inputLayerNormScale");
   const float* of = W(pre + ".inputLayerNormOffset");
 
+#if LF_MXFP8_WIDE_BM96_384_SM12 && LF_MXFP8_WIDE_BM96_SM12
+  if (C == 384 && (I <= 768 || rows >= MIN_ROWS_BM96_384_WIDE) && canBM96(rows, 384) &&
+      sc && of && (((uintptr_t)sc | (uintptr_t)of) & 15u) == 0 &&
+      rows <= SIZE_MAX / ((size_t)C * sizeof(P16))) {
+    bool overlapOk = true;
+    if (x != dst) {
+      const size_t bytes = rows * (size_t)C * sizeof(P16);
+      const uintptr_t x0 = reinterpret_cast<uintptr_t>(x), x1 = x0 + bytes;
+      const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst), d1 = d0 + bytes;
+      overlapOk = !(x1 < x0 || d1 < d0 || (x0 < d1 && d0 < x1));
+    }
+    unsigned* ovfB = nullptr;
+    if (overlapOk && ensureReadyBM96(BM96_1P_384_BIT, ovfB)) {
+      const Packed1P* p = weights1P(pre + ".mx8w12.1p", W1, W2, C, I, ovfB);
+      if (p && launch1PBM96(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, rows, C, I, ovfB, STREAM)) {
+        CK(cudaGetLastError());
+        fl90::PV_HACC_USED = true;
+        return true;
+      }
+    }
+  }
+#endif
+
   if (onePass) {
     const Packed1P* p = weights1P(pre + ".mx8w12.1p", W1, W2, C, I, ovf);
     if (!p) return false;
     fl90::PV_HACC_USED = true;
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_MXFP8_WIDE_BM96_SM12
-    if (canBM96(rows, C)) {
+    if ((C == 256 || C == 320) && canBM96(rows, C)) {
       unsigned* ovfB = nullptr;
       const int bmBit = (C == 256) ? BM96_1P_256_BIT : BM96_1P_320_BIT;
       if (ensureReadyBM96(bmBit, ovfB) &&
@@ -278,7 +312,7 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   return launch2P(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, X8, sfX, G8, sfG, rows, chunk, C, I, ovf, STREAM);
 }
 
-#if LF_MXFP8_GOUT_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12
+#if LF_MXFP8_GOUT_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12
 struct FuseGout {
   bool want = false;
   bool done = false;
@@ -292,7 +326,12 @@ inline LF_TLS FuseGout FUSE_GOUT;
 
 inline bool canArmGout(const std::string& attPre, const std::string& trPre,
                        const void* pair, size_t rows, int C, int I) {
-  if (!PAIR16 || !MXFP8_GOUT_MODEL || !MXFP8_WIDE_MODEL || !fp8Tensor() || ccOf() != 120)
+#if LF_MXFP8_WIDE_BM96_384_SM12
+  const bool ccOk = (C == 384) ? (ccOf() == 120 || ccOf() == 121) : (ccOf() == 120);
+#else
+  const bool ccOk = (ccOf() == 120);
+#endif
+  if (!PAIR16 || !MXFP8_GOUT_MODEL || !MXFP8_WIDE_MODEL || !fp8Tensor() || !ccOk)
     return false;
 #if LF_MXFP8_GOUT_SM12 == 2 || LF_MXFP8_WIDE_SM12 == 2
   if (!lfmath::allowApprox()) return false;
@@ -320,6 +359,12 @@ inline bool canArmGout(const std::string& attPre, const std::string& trPre,
     okC = true;
   }
 #endif
+#if LF_MXFP8_WIDE_BM96_384_SM12
+  if (C == 384) {
+    if (I > 768 && rows < MIN_ROWS_BM96_384_WIDE) return false;
+    okC = true;
+  }
+#endif
   if (!okC || C < LF_MXFP8_GOUT_MIN_C || I <= 0 || (I % 64) != 0 || !pair) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (mx8go12::isExcludedPrefix(attPre) || mx8go12::isExcludedPrefix(trPre)) return false;
@@ -327,7 +372,7 @@ inline bool canArmGout(const std::string& attPre, const std::string& trPre,
       rows > (size_t)UINT32_MAX) return false;
   if (!canBM96(rows, C)) return false;
   const bool needHeadsSmem = (C == 256) && (LF_GOUT_MX8WIDE_HEADS_SM12 != 0);
-  if (((uintptr_t)pair & 15u) != 0 || !fitsSmem(smemBM96For(C, needHeadsSmem))) return false;
+  if (((uintptr_t)pair & 15u) != 0 || !fitsSmem(smemBM96For(C, needHeadsSmem, true))) return false;
   if (lenW(attPre + ".outputProjection") != (size_t)C * (size_t)C) return false;
   if (lenW(trPre + ".transition1") != (size_t)C * 2 * (size_t)I ||
       lenW(trPre + ".transition2") != (size_t)I * (size_t)C ||
@@ -335,7 +380,12 @@ inline bool canArmGout(const std::string& attPre, const std::string& trPre,
       lenW(trPre + ".inputLayerNormOffset") != (size_t)C)
     return false;
   unsigned* ovf = nullptr;
-  return ensureReadyBM96(C == 256 ? BM96_GOUT_256_BIT : BM96_GOUT_320_BIT, ovf);
+#if LF_MXFP8_WIDE_BM96_384_SM12
+  const int gBit = (C == 256) ? BM96_GOUT_256_BIT : ((C == 320) ? BM96_GOUT_320_BIT : BM96_GOUT_384_BIT);
+#else
+  const int gBit = (C == 256) ? BM96_GOUT_256_BIT : BM96_GOUT_320_BIT;
+#endif
+  return ensureReadyBM96(gBit, ovf);
 }
 
 inline bool tryRunGout(const std::string& attPre, const P16* g16, P16* pairDst,
@@ -345,7 +395,12 @@ inline bool tryRunGout(const std::string& attPre, const P16* g16, P16* pairDst,
   if (!g16 || !pairDst || (((uintptr_t)g16 | (uintptr_t)pairDst) & 15u) != 0) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   unsigned* ovf = nullptr;
-  if (!ensureReadyBM96(C == 256 ? BM96_GOUT_256_BIT : BM96_GOUT_320_BIT, ovf)) return false;
+#if LF_MXFP8_WIDE_BM96_384_SM12
+  const int gBit = (C == 256) ? BM96_GOUT_256_BIT : ((C == 320) ? BM96_GOUT_320_BIT : BM96_GOUT_384_BIT);
+#else
+  const int gBit = (C == 256) ? BM96_GOUT_256_BIT : BM96_GOUT_320_BIT;
+#endif
+  if (!ensureReadyBM96(gBit, ovf)) return false;
 
   const float* WoutF32 = W(attPre + ".outputProjection");
   if (!WoutF32) return false;

@@ -1,6 +1,6 @@
 // af2_msa_ada_tu.cu - Separate TU for Ada Lovelace (sm_89) Main MSA16 (C=256, H=8, D=32, I=1024) E4M3 engine.
 //
-// Kernels (all native on sm_89; empty stubs on non-sm_89; empty TU when LF_AF2_MSA_ADA=0):
+// Native on sm_89 and optionally sm_120a / sm_121a. Other targets get stubs. LF_AF2_MSA_ADA=0 empties the TU.
 //   1. qkvgAdaK<false>        : Row QKVG (BM=64, 2 CTA/SM, 48 KB SMEM) -> Q8, K8, G8, direct V8T (no fp8VtK).
 //   2. rowFlashAdaK           : RR=4 bias-sharing E4M3 Row Attention (2 CTA/SM, 48 KB SMEM) + fused G8 -> O8.
 //   3. outLnAdaK              : E4M3 O8*Wo8 + bias + BF16 msa -> exact 2-pass LN -> xn2 (+ optional [N,L]->[L,N]).
@@ -19,6 +19,12 @@ namespace af2_msa_ada {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #define AF2_MSA_ADA_DEV 1
 static __global__ void __launch_bounds__(32) probeSm89K() {}
+#elif LF_AF2_MSA_ADA_SM12 && defined(__CUDA_ARCH__) && \
+      ((__CUDA_ARCH__ == 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)) || \
+       (__CUDA_ARCH__ == 1210 && defined(__CUDA_ARCH_FEAT_SM121_ALL)))
+// Keep generic compute_120 PTX empty even when it accompanies sm_120a in a fat binary.
+#define AF2_MSA_ADA_DEV 1
+static __global__ void probeSm89K() {}
 #else
 #define AF2_MSA_ADA_DEV 0
 static __global__ void probeSm89K() {}
@@ -1325,6 +1331,32 @@ msaTransAdaK(const __grid_constant__ TransParams p) {
 // =================================================================================================
 // Host launch wrappers & capability probe
 // =================================================================================================
+#if LF_AF2_MSA_ADA_SM12
+bool readySm12(int dev, int cc) {
+  int major, minor, limit;
+  if (cudaPeekAtLastError() != cudaSuccess || (cc != 120 && cc != 121) ||
+      !probeOk(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev)) ||
+      !probeOk(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev)) ||
+      major * 10 + minor != cc ||
+      !probeOk(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) ||
+      limit < (int)SMEM_TRANS) return false;
+
+  // The launch bounds alone also match the stubs. Check each loaded body and its opt-in size.
+  auto check = [&](auto kernel, int threads, size_t bytes) {
+    cudaFuncAttributes a{};
+    return probeOk(cudaFuncGetAttributes(&a, kernel)) &&
+           a.binaryVersion == cc && a.ptxVersion >= cc && a.numRegs > 4 &&
+           a.maxThreadsPerBlock == threads && a.sharedSizeBytes + bytes <= (size_t)limit &&
+           probeOk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes)) &&
+           probeOk(cudaFuncGetAttributes(&a, kernel)) && a.maxDynamicSharedSizeBytes >= (int)bytes;
+  };
+  return check(qkvgAdaK<false>, 256, SMEM_QKVG) && check(qkvgAdaK<true>, 256, SMEM_QKVG) &&
+         check(rowFlashAdaK, 256, SMEM_ROWFL) && check(outLnAdaK, 256, SMEM_OUTLN) &&
+         check(colFlashAdaK, 256, colFlashSmem(MAX_COL_N)) &&
+         check(msaTransAdaK<false>, 512, SMEM_TRANS) && check(msaTransAdaK<true>, 512, SMEM_TRANS);
+}
+#endif
+
 bool ready() {
   RelaxedCaptureGuard guard;
   int dev = 0, major = 0, minor = 0, maxSmem = 0;

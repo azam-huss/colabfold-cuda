@@ -16,5 +16,7 @@ Each `.cu` unit is kept by content: the compiler, its arguments and the text of 
 
 With `CPATH`, `CPLUS_INCLUDE_PATH` or `C_INCLUDE_PATH` set (even to an empty string), `nvcc` runs directly because the cache cannot track those headers.
 
-`python3 dev/fastcc/kernels.py <program A> <program B>` compares the machine code of every kernel in two programs, for changes that
-should not alter any (splitting a unit, moving code). Another cache, stricter and stage by stage, is in `dev/fastbuild`.
+`python3 dev/fastcc/kernels.py <program A> <program B>` compares kernel code and constants per GPU target, allowing kernels to move between compilation units.
+For builds with the same partition, add `--by-cubin` before the two paths to check which sections occur together, ignoring image and section order.
+
+Another cache, stricter and stage by stage, is in `dev/fastbuild`.

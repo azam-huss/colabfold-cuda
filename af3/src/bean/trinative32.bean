@@ -1,0 +1,29 @@
+// Real-valued reference for one row and head of Volta D=32 gated attention.
+// Q includes any query bias. B_nat is expressed in natural-log units.
+// The CUDA kernel stores B_nat * log2(e), uses exp2 and rounds the MMA inputs
+// to half precision. This expression omits those finite-precision effects.
+
+bean trinative32(
+    Q:     f32[N, D],
+    K:     f32[N, D],
+    V:     f32[N, D],
+    G:     f32[N, D],
+    B_nat: f32[N, N],
+    scale: f32
+) -> (
+    O: f32[N, D]
+) {
+  par q in 0..N {
+    let (m, l, O_vec) = tile_fold k in 0..N using OnlineSoftmax(D) {
+      let s = contract(Q[q, :], K[k, :]^T) * scale + B_nat[q, k]
+      (lift_lse(s), V[k, :])
+    }
+
+    let inv_l = 1.0 / l
+
+    par d in 0..D {
+      let gate = 1.0 / (1.0 + exp(-G[q, d]))
+      O[q, d] := O_vec[d] * inv_l * gate
+    }
+  }
+}

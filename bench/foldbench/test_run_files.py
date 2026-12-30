@@ -199,6 +199,38 @@ class RunFiles(unittest.TestCase):
     def test_new_summary_replaces_previous_report(self):
         self.check_summary("out.write_text('current\\n')", True)
 
+    def test_empty_subset_fails_closed_without_writing_run_dir(self):
+        (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\n")
+        subset = self.root / "subset.txt"
+        for content in ("", "  \n\t\n"):
+            with self.subTest(content=content):
+                run_dir = self.root / ("fresh" if not content else "fresh-ws")
+                subset.write_text(content)
+                args = [f"--data={self.root}", f"--run={run_dir}", f"--subset={subset}", "--model=x"]
+                with mock.patch.object(run, "_sh", return_value=None), \
+                     mock.patch.object(run.subprocess, "run") as fold, \
+                     self.assertRaises(SystemExit) as stop:
+                    run.main(args)
+                self.assertIn("no targets", str(stop.exception))
+                fold.assert_not_called()
+                self.assertFalse(run_dir.exists())
+
+        existing = self.root / "existing-run"
+        (existing / "eval").mkdir(parents=True)
+        meta = existing / "run.json"
+        before = '{"model": "x", "targets": ["T1"]}\n'
+        meta.write_text(before)
+        marker = existing / "eval" / "lookup.txt"
+        marker.write_text("ready")
+        subset.write_text("\n")
+        args = [f"--data={self.root}", f"--run={existing}", f"--subset={subset}", "--model=x"]
+        with mock.patch.object(run, "_sh", return_value=None), \
+             self.assertRaises(SystemExit) as stop:
+            run.main(args)
+        self.assertIn("no targets", str(stop.exception))
+        self.assertEqual(meta.read_text(), before)
+        self.assertEqual(marker.read_text(), "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

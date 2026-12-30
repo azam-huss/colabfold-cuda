@@ -305,6 +305,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 // the 256-channel block on the fused kernels (fused256.cuh): triInK -> the f16 contraction -> triangleOutK,
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
+#include "ef2mx8.h"
 #include "ef2trans12host.cuh"
 #include "fp8tri.cuh"
 #include "triout8.cuh"
@@ -461,8 +462,22 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
     // incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3 GEMM into the bf16 product
     if (fp8Tensor()) {
       using F8 = __nv_fp8_e4m3;
-      // (an FP8 GEMM's leading dimensions are whole multiples of 16 elements: the padded plane to 16, not 8)
-      Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp;
+      // (an FP8 GEMM's leading dimensions are whole multiples of 16 elements: the padded plane to 16, not 8;
+      // on GeForce RTX 5090 from 640 tokens, pad to 64 for mx8Tri12K unless LF_EF2_PROD8_SM12 bypasses it)
+      const int lp16 = (L + 15) / 16 * 16;
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+#if LF_EF2_PROD8_SM12
+      const bool prod8Bypass = PAIR16 && C == 256 && ccOf() == 120 && lfmath::allowApprox() &&
+                               (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/")) &&
+                               to8sm12::ready(lp16);
+#else
+      const bool prod8Bypass = false;
+#endif
+      Lp = (C == 256 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : lp16;
+#else
+      Lp = lp16;
+#endif
+      plane = (size_t)Lp * Lp;
       F8* a = scratch<F8>("ftri.a8", plane * C);
       F8* b = scratch<F8>("ftri.b8", plane * C);
       RectMap rm; rm.T = !outgoing;
@@ -472,15 +487,34 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // ...and the input kernel itself on e4m3 MMAs where the card has them (fp8tri.cuh: triIn256K's form, half its
       // fragments and stage bytes), the f16-MMA kernel where that form does not apply
 #if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI
-      if (!tc5ef2tri::runTriIn(true, Tn, pair, mask == tri90::ONES_MASK ? nullptr : mask,
-                               F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
-                               a, b, t2q, L, Lp, plane, rm.T, C) &&
-          !f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
-        triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
-#else
-      if (!f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
-        triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
+      if (tc5ef2tri::runTriIn(true, Tn, pair, mask == tri90::ONES_MASK ? nullptr : mask,
+                              F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                              a, b, t2q, L, Lp, plane, rm.T, C)) {
+        // handled by tc5ef2tri
+      } else
 #endif
+      {
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+        bool triInDone = false;
+#if LF_EF2_TRIIN8_H16 && LF_EF2_TRANS12 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+        const bool haccTriIn = !ef2tr12::OVF_OFF && ccOf() == 120 && lfmath::allowApprox();
+#else
+        const bool haccTriIn = false;
+#endif
+        if (!haccTriIn && f8t::applies(C) && f8t::form() == f8t::TILES4) {
+          const auto& w = f8t::tiles8(Tn, C);
+          triInDone = ef2mx8::launchTriIn8_256(PAIR16, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                                               w.wt, w.inv / f8t::XN_SCALE, a, b, t2q, L, Lp, plane,
+                                               rm.i0, rm.J, rm.j0, rm.size, rm.T, rm.ab0, rm.ab1, STREAM);
+          if (triInDone) CK(cudaGetLastError());
+        }
+        if (!triInDone && !f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
+          triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
+#else
+        if (!f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
+          triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
+#endif
+      }
       TP* prod = scratch<TP>("ftri.prod", plane * C);
 #if LF_EF2_PROD8_SM12
       // sm_120 only (tuned/verified on RTX 5090; recycled trunk/lmEncoder blocks only so 1-pass stages pay no calibration cost).
@@ -503,6 +537,11 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       }
 #endif
       // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with a', b' the transposed operands, sum_k b'[i][k] a'[j][k])
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+      if (ef2mx8::launchTriContract(Lp, Lp, plane, Lp, plane, C, 1.f, outgoing ? a : b, outgoing ? b : a, prod, STREAM)) {
+        CK(cudaGetLastError());
+      } else
+#endif
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, true);
       else triContractTN(Lp, plane, C, 1.f, b, a, prod, true);
       // (the output kernel's weight stages 32 columns wide on sm_12x - half the stage barriers for twice the stage bytes,
@@ -706,6 +745,113 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #if defined(LF_EF2_MAIN_TU) && (!defined(LF_TC5_EF2_TRANS) || LF_TC5_EF2_TRANS)
 #include "tc5ef2trhost.cuh"
 #endif
+#ifndef LF_EF2_GLU256_80
+#define LF_EF2_GLU256_80 1
+#endif
+#if LF_EF2_GLU256_80 && defined(LF_EF2_MAIN_TU) && !LF_PAIR_FP16
+#include "../../af3/src/glu256_80.h"
+#if LF_GLU256_80
+namespace ef2Glu256 {
+#ifdef LF_EF2_TEST_COUNTERS
+inline LF_TLS size_t gGluLaunchCount = 0;
+inline LF_TLS size_t gGluPackAllocCount = 0;
+inline LF_TLS size_t gTransMidLastChunkM = 0;
+inline LF_TLS bool gGluForceOom = false;
+#endif
+inline bool ensureReady() {
+  static LF_TLS int cachedDev = -1, state = -1;
+  // A100 keeps its ef2TransitionUp2K + cuBLAS path (faster on 164 KB SMEM).
+  if (ccOf() == 80) return false;
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
+  if (dev != cachedDev || state < 0) {
+    if (capturingNow()) return false;
+    CK(cudaGetLastError());  // never let glu256_80::ready() consume an earlier launch error
+    state = glu256_80::ready() ? 1 : 0;
+    cachedDev = dev;
+  }
+  return state > 0;
+}
+
+struct Entry {
+  uint16_t* pk = nullptr;
+  const half* w1 = nullptr;
+  const glu256_80::OutW* w2 = nullptr;
+  int I = 0;
+};
+
+inline const uint16_t* packed(const std::string& Tn, int I) {
+  static LF_TLS std::map<std::string, Entry> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : cache) {
+        if (kv.second.pk) CK(lfFree(kv.second.pk));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  if (capturingNow()) {
+    auto it = cache.find(Tn);
+    return (it != cache.end() && it->second.I == I) ? it->second.pk : nullptr;
+  }
+  const half* w1 = Fh(Tn + "transition1");
+  const glu256_80::OutW* w2 = Wbf("f/" + Tn + "transition2");
+  if (!w1 || !w2) return nullptr;
+  auto it = cache.find(Tn);
+  if (it != cache.end() && it->second.w1 == w1 && it->second.w2 == w2 && it->second.I == I)
+    return it->second.pk;
+  if (it != cache.end()) {
+    if (it->second.pk) CK(lfFree(it->second.pk));
+    cache.erase(it);
+  }
+  CK(cudaGetLastError());  // surface any earlier launch error before optional OOM-tolerant allocation
+  uint16_t* pk = nullptr;
+#ifdef LF_EF2_TEST_COUNTERS
+  ++gGluPackAllocCount;
+  const cudaError_t err = gGluForceOom ? cudaErrorMemoryAllocation : keptMalloc(&pk, glu256_80::packedBytes(I));
+#else
+  const cudaError_t err = keptMalloc(&pk, glu256_80::packedBytes(I));
+#endif
+  if (err == cudaErrorMemoryAllocation) {
+    // Only clear a sticky OOM produced by keptMalloc; never discard an unrelated error.
+    if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+    // Cache OOM as a persistent miss until FORGET_HOOKS so passes do not flip arithmetic mid-fold.
+    cache[Tn] = Entry{nullptr, w1, w2, I};
+    return nullptr;
+  }
+  CK(err);
+  glu256_80::pack(w1, w2, pk, I, STREAM);
+  CK(cudaGetLastError());
+  cache[Tn] = Entry{pk, w1, w2, I};
+  return pk;
+}
+
+inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
+  if (!FAST || !PAIR16 || fp8Tensor() || hopperKernels() || !bf16Kernels()) return false;
+  if (C != 256 || I < 16 || (I & 15) != 0 || P < 1024u || !pair || ((uintptr_t)pair & 15u) != 0) return false;
+  if (!ensureReady()) return false;
+  const std::string n1 = "f/" + Tn + "transition1", n2 = "f/" + Tn + "transition2";
+  const std::string ns = "f/" + Tn + "inputLayerNormScale", no = "f/" + Tn + "inputLayerNormOffset";
+  if (!hasW(n1) || !hasW(n2) || !hasW(ns) || !hasW(no)) return false;
+  if (lenW(n1) != (size_t)512u * (size_t)I || lenW(n2) != (size_t)I * 256u ||
+      lenW(ns) != 256u || lenW(no) != 256u) return false;
+  const float* sc = F(Tn + "inputLayerNormScale");
+  const float* of = F(Tn + "inputLayerNormOffset");
+  if (!sc || !of || (((uintptr_t)sc | (uintptr_t)of) & 15u) != 0) return false;
+  const uint16_t* pk = packed(Tn, I);
+  if (!pk) return false;
+  if (!glu256_80::launch(pair, pair, sc, of, pk, P, I, STREAM)) return false;
+  CK(cudaGetLastError());
+#ifdef LF_EF2_TEST_COUNTERS
+  ++gGluLaunchCount;
+#endif
+  return true;
+}
+}  // namespace ef2Glu256
+#endif
+#endif
 #ifndef LF_EF2_TF8_H16
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
 #define LF_EF2_TF8_H16 1
@@ -713,7 +859,138 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #define LF_EF2_TF8_H16 0
 #endif
 #endif
+// GPU-side absmax and FP8 weight quantization/packing for transition256 (mid && fp8Tensor()):
+// eliminates per-block synchronous D2H/CPU/H2D weight quantization stalls while remaining bit-exact.
+// Requires blockDim.x to be a positive multiple of 32 (up to 1024).
+__global__ void ef2AbsMaxF32K(const float* __restrict__ x, size_t n, unsigned* __restrict__ out) {
+  float mx = 0.f;
+  const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0)) {
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const size_t n4 = n >> 2;
+    for (size_t i = tid0; i < n4; i += stride) {
+      float4 v = __ldg(x4 + i);
+      if (!isnan(v.x)) mx = fmaxf(mx, fabsf(v.x));
+      if (!isnan(v.y)) mx = fmaxf(mx, fabsf(v.y));
+      if (!isnan(v.z)) mx = fmaxf(mx, fabsf(v.z));
+      if (!isnan(v.w)) mx = fmaxf(mx, fabsf(v.w));
+    }
+  } else {
+    for (size_t i = tid0; i < n; i += stride) {
+      float v = __ldg(x + i);
+      if (!isnan(v)) mx = fmaxf(mx, fabsf(v));
+    }
+  }
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nWarps = blockDim.x >> 5;
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[32];
+  if (lane == 0) sm[warp] = mx;
+  __syncthreads();
+  if (warp == 0) {
+    float v = lane < nWarps ? sm[lane] : 0.f;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0 && v > 0.f) atomicMax(out, __float_as_uint(v));
+  }
+}
+
+// Requires blockDim.x to be a positive multiple of 32 (up to 1024).
+__global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* __restrict__ out) {
+  float mx = 0.f;
+  const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  if ((n & 7) == 0 && (((uintptr_t)x & 15) == 0)) {
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    const size_t n8 = n >> 3;
+    for (size_t i = tid0; i < n8; i += stride) {
+      uint4 u = __ldg(x8 + i);
+      unsigned w[4] = {u.x, u.y, u.z, u.w};
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[k]));
+        if (!isnan(f.x)) mx = fmaxf(mx, fabsf(f.x));
+        if (!isnan(f.y)) mx = fmaxf(mx, fabsf(f.y));
+      }
+    }
+  } else {
+    for (size_t i = tid0; i < n; i += stride) {
+      float v = __half2float(__ldg(x + i));
+      if (!isnan(v)) mx = fmaxf(mx, fabsf(v));
+    }
+  }
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nWarps = blockDim.x >> 5;
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[32];
+  if (lane == 0) sm[warp] = mx;
+  __syncthreads();
+  if (warp == 0) {
+    float v = lane < nWarps ? sm[lane] : 0.f;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0 && v > 0.f) atomicMax(out, __float_as_uint(v));
+  }
+}
+
+// Coalesced 32x32 SMEM transpose + FP8 e4m3 quantize: w2[I][C] (f32) -> t[C][I] (e4m3).
+// Requires blockDim == dim3(32, 8).
+__global__ void __launch_bounds__(256)
+ef2QuantTransposeF32ToF8K(const float* __restrict__ w2, __nv_fp8_e4m3* __restrict__ t,
+                          int I, int C, float sc) {
+  __shared__ unsigned char tile[32][33];
+  const int c0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int cIn = c0 + tx;
+  #pragma unroll
+  for (int dy = ty; dy < 32; dy += 8) {
+    const int i = i0 + dy;
+    unsigned char b = 0;
+    if (i < I && cIn < C) b = __nv_fp8_e4m3(__ldg(w2 + (size_t)i * C + cIn) * sc).__x;
+    tile[dy][tx] = b;
+  }
+  __syncthreads();
+  const int iOut = i0 + tx;
+  #pragma unroll
+  for (int dy = ty; dy < 32; dy += 8) {
+    const int c = c0 + dy;
+    if (c < C && iOut < I) t[(size_t)c * I + iOut].__x = tile[tx][dy];
+  }
+}
+
+// Coalesced 32x32 SMEM transpose + FP8 e4m3 quantize for tf8::transitionUpF8K:
+// w1h[C][2*I] (f16) -> q[I/NC][2][NC][C] (e4m3), matching the exact chunk layout (NC == 32).
+// Requires blockDim == dim3(32, 8) and I % tf8::NC == 0.
+__global__ void __launch_bounds__(256)
+ef2QuantPackW1ToF8K(const half* __restrict__ w1h, __nv_fp8_e4m3* __restrict__ q,
+                    int C, int I, float sc) {
+  static_assert(tf8::NC == 32, "ef2QuantPackW1ToF8K tiles by NC == 32");
+  __shared__ unsigned char tile[32][33];
+  const int jh = blockIdx.x, j = jh >> 1, h = jh & 1;
+  const int k0 = blockIdx.y * 32;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const size_t colBase = (size_t)h * I + (size_t)j * tf8::NC + tx;
+  #pragma unroll
+  for (int dk = ty; dk < 32; dk += 8) {
+    const int k = k0 + dk;
+    unsigned char b = 0;
+    if (k < C) b = __nv_fp8_e4m3(__half2float(__ldg(w1h + (size_t)k * 2 * I + colBase)) * sc).__x;
+    tile[dk][tx] = b;
+  }
+  __syncthreads();
+  const int kOut = k0 + tx;
+  if (kOut < C) {
+    const size_t dstBase = (size_t)jh * tf8::NC * C + kOut;
+    #pragma unroll
+    for (int dn = ty; dn < 32; dn += 8) {
+      q[dstBase + (size_t)dn * C].__x = tile[tx][dn];
+    }
+  }
+}
+
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
+  CK(cudaGetLastError());  // surface any pending launch error before optional readiness probes
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 64 x 64 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
   if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn, true, nullptr, tri90::TI, ef2SwScale(Tn)); return; }
@@ -799,52 +1076,62 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       const bool useTF8 = tf8::BUILT && C == tf8::C && I % tf8::NC == 0;
       const half* w1t = useTF8 ? nullptr : tiledW1();
       struct W8 { const F8* w; float alpha; };
-      static std::map<std::string, W8> w8Cache;
-      static const bool w8Hook = (FORGET_HOOKS.push_back([] { w8Cache.clear(); }), true);
-      (void)w8Hook;
+      static LF_TLS std::map<std::string, W8> w8Cache;
+      static LF_TLS bool w8Hooked = false;
+      if (!w8Hooked) { FORGET_HOOKS.push_back([] { w8Cache.clear(); }); w8Hooked = true; }
+      struct W1q { const F8* w; float invS; };
+      static LF_TLS std::map<std::string, W1q> w1qCache;
+      static LF_TLS bool w1qHooked = false;
+      if (!w1qHooked) { FORGET_HOOKS.push_back([] { w1qCache.clear(); }); w1qHooked = true; }
       auto wit = w8Cache.find(Tn);
-      if (wit == w8Cache.end()) {
-        std::vector<float> w2((size_t)I * C);
-        CK(cudaMemcpy(w2.data(), F(Tn + "transition2"), w2.size() * 4, cudaMemcpyDeviceToHost));   // [I][C]
-        float amax = 0.f; for (float v : w2) amax = std::max(amax, std::fabs(v));
-        const float sc = amax > 0.f ? 448.f / amax : 1.f;
-        std::vector<F8> t((size_t)C * I);
-        for (int i = 0; i < I; ++i) for (int c = 0; c < C; ++c) t[(size_t)c * I + i] = F8(w2[(size_t)i * C + c] * sc);
-        F8* d = wpool<F8>(t.size());
-        CK(cudaMemcpy(d, t.data(), t.size(), cudaMemcpyHostToDevice));
-        wit = w8Cache.emplace(Tn, W8{d, 1.f / sc}).first;
+      auto qit = useTF8 ? w1qCache.find(Tn) : w1qCache.end();
+      const bool needW8 = (wit == w8Cache.end());
+      const bool needW1q = useTF8 && (qit == w1qCache.end());
+      if (needW8 || needW1q) {
+        const float* w2Dev = needW8 ? F(Tn + "transition2") : nullptr;
+        const half* w1hDev = needW1q ? Fh(Tn + "transition1") : nullptr;
+        unsigned* dAmax = scratch<unsigned>("ftr.wamax", 2);
+        CK(cudaMemsetAsync(dAmax, 0, 2 * sizeof(unsigned), STREAM));
+        if (needW8 && I > 0 && C > 0) {
+          const size_t n2 = (size_t)I * C;
+          const size_t nt = ((n2 & 3) == 0 && (((uintptr_t)w2Dev & 15) == 0)) ? (n2 >> 2) : n2;
+          ef2AbsMaxF32K<<<std::max(1u, std::min<unsigned>(blocks(nt), 1024u)), 256, 0, STREAM>>>(w2Dev, n2, dAmax);
+        }
+        if (needW1q && I > 0 && C > 0) {
+          const size_t n1 = (size_t)C * 2 * I;
+          const size_t nt = ((n1 & 7) == 0 && (((uintptr_t)w1hDev & 15) == 0)) ? (n1 >> 3) : n1;
+          ef2AbsMaxHalfK<<<std::max(1u, std::min<unsigned>(blocks(nt), 1024u)), 256, 0, STREAM>>>(w1hDev, n1, dAmax + 1);
+        }
+        unsigned hBits[2] = {0, 0};
+        CK(cudaMemcpyAsync(hBits, dAmax, 2 * sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+        if (needW8) {
+          float amax = 0.f; memcpy(&amax, &hBits[0], 4);
+          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          F8* d = wpool<F8>((size_t)C * I);
+          if (I > 0 && C > 0) {
+            ef2QuantTransposeF32ToF8K<<<dim3((unsigned)((C + 31) / 32), (unsigned)((I + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
+                w2Dev, d, I, C, sc);
+          }
+          wit = w8Cache.emplace(Tn, W8{d, 1.f / sc}).first;
+        }
+        if (needW1q) {
+          float amax = 0.f; memcpy(&amax, &hBits[1], 4);
+          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          F8* d = wpool<F8>((size_t)C * 2 * I);
+          if (I > 0 && C > 0) {
+            ef2QuantPackW1ToF8K<<<dim3((unsigned)((I / tf8::NC) * 2), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
+                w1hDev, d, C, I, sc);
+          }
+          qit = w1qCache.emplace(Tn, W1q{d, 1.f / sc}).first;
+        }
       }
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
       F8* gm = scratch<F8>("ftr.g8", std::min(P, chunkM) * I);
       static bool attrF = false;
       if (!attrF) { smemAttr((transitionUpK<256, WU, 16, 4, B16, F8, 2>), (int)smemM); attrF = true; }
-      // ...and the widening itself on the FP8 tensor cores (transf8.cuh: e4m3 LN'd rows and W1, m16n8k32), W1 held e4m3 at a
-      // per-tensor scale in the kernel's chunk layout; transitionUpK's f16 widening where that kernel's shape does not apply
-      struct W1q { const F8* w; float invS; };
-      static std::map<std::string, W1q> w1qCache;
-      static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
-      (void)w1qHook;
-      W1q w1q{nullptr, 1.f};
-      if (useTF8) {
-        auto qit = w1qCache.find(Tn);
-        if (qit == w1qCache.end()) {
-          std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
-          CK(cudaMemcpy(w1h.data(), Fh(Tn + "transition1"), w1h.size() * 2, cudaMemcpyDeviceToHost));
-          float amax = 0.f; for (half v : w1h) amax = std::max(amax, std::fabs(__half2float(v)));
-          const float sc = amax > 0.f ? 448.f / amax : 1.f;
-          std::vector<F8> q((size_t)C * 2 * I);
-          for (int j = 0; j < I / tf8::NC; ++j)
-            for (int h = 0; h < 2; ++h)
-              for (int n = 0; n < tf8::NC; ++n)
-                for (int k = 0; k < C; ++k)
-                  q[(((size_t)j * 2 + h) * tf8::NC + n) * C + k] = F8(__half2float(w1h[(size_t)k * 2 * I + h * I + j * tf8::NC + n]) * sc);
-          F8* d = wpool<F8>(q.size());
-          CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
-          qit = w1qCache.emplace(Tn, W1q{d, 1.f / sc}).first;
-        }
-        w1q = qit->second;
-      }
+      W1q w1q = useTF8 ? qit->second : W1q{nullptr, 1.f};
       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
         size_t r = std::min(chunkM, P - r0);
         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
@@ -854,6 +1141,12 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
             tf8::transitionUpF8HalfK<B16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
               reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS / tf8::XN_SCALE_H, gm, r, I, ovf);
           else
+#endif
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+          if (ef2mx8::launchTransitionUpF8(reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+                                           w1q.w, w1q.invS, gm, r, I, STREAM)) {
+            CK(cudaGetLastError());
+          } else
 #endif
             tf8::transitionUpF8K<B16, false><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
               reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS, gm, r, I);
@@ -866,21 +1159,51 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       return;
     }
     if (mid) {
+#if LF_GLU256_80 && LF_EF2_GLU256_80 && defined(LF_EF2_MAIN_TU) && !LF_PAIR_FP16
+      if (ef2Glu256::run(pair, P, C, I, Tn)) return;
+#endif
       const half* w1t = tiledW1();
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
+#if defined(LF_EF2_TEST_COUNTERS) && LF_GLU256_80 && LF_EF2_GLU256_80 && defined(LF_EF2_MAIN_TU) && !LF_PAIR_FP16
+      ef2Glu256::gTransMidLastChunkM = chunkM;
+#endif
       B16* gm = scratch<B16>("ftr.gbf", std::min(P, chunkM) * I);
       static bool attrM = false;
       if (!attrM) { smemAttr((transitionUpK<256, WU, 16, 4, B16, B16, 2>), (int)smemM); attrM = true; }
+      const float* scM = F(Tn + "inputLayerNormScale");
+      const float* ofM = F(Tn + "inputLayerNormOffset");
+      const bool pairMis = (((uintptr_t)pair) & 15u) != 0;
+      const bool scMis = (((uintptr_t)scM) & 15u) != 0;
+      const bool ofMis = (((uintptr_t)ofM) & 15u) != 0;
+      if (scMis) {
+        float* tmp = scratch<float>("ftr.asc", C);
+        CK(cudaMemcpyAsync(tmp, scM, (size_t)C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+        scM = tmp;
+      }
+      if (ofMis) {
+        float* tmp = scratch<float>("ftr.aof", C);
+        CK(cudaMemcpyAsync(tmp, ofM, (size_t)C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+        ofM = tmp;
+      }
+      B16* alignedRows = pairMis ? scratch<B16>("ftr.ap", std::min(P, chunkM) * C) : nullptr;
       const float oneM = 1.f;
       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
         size_t r = std::min(chunkM, P - r0);
-        B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+        B16* dstRows = reinterpret_cast<B16*>(pair) + r0 * C;
+        B16* rows = dstRows;
+        if (pairMis) {
+          CK(cudaMemcpyAsync(alignedRows, dstRows, r * C * sizeof(B16), cudaMemcpyDeviceToDevice, STREAM));
+          rows = alignedRows;
+        }
         transitionUpK<256, WU, 16, 4, B16, B16, 2><<<(unsigned)((r + R - 1) / R), 32 * WU, smemM, STREAM>>>(
-          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, gm, r, I);
+          reinterpret_cast<float*>(rows), scM, ofM, w1t, gm, r, I);
         const __nv_bfloat16* w2 = Wbf("f/" + Tn + "transition2");
         CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)r, I, &oneM, w2, CUDA_R_16BF, C, gm,
                         CUDA_R_16BF, I, &oneM, rows, CUDA_R_16BF, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (pairMis) {
+          CK(cudaMemcpyAsync(dstRows, alignedRows, r * C * sizeof(B16), cudaMemcpyDeviceToDevice, STREAM));
+        }
       }
       return;
     }
@@ -1151,8 +1474,21 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     const size_t plane16 = (size_t)((L + 15) / 16 * 16) * ((L + 15) / 16 * 16);
     // (the FP8 path: a, b and the gate a byte each, the product two)
     const bool f8 = C == 256 && bf16Mma() && fp8Tensor() && L >= fused256MinTokens() && fused256Fits();
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+#if LF_EF2_PROD8_SM12
+    const bool prod8Bypass = PAIR16 && C == 256 && ccOf() == 120 && lfmath::allowApprox() &&
+                             (prefix == "blocks" || prefix == "lmEncoder/blocks") &&
+                             to8sm12::ready((L + 15) / 16 * 16);
+#else
+    const bool prod8Bypass = false;
+#endif
+    const int lpF8 = (f8 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : (L + 15) / 16 * 16;
+    const size_t planeF8 = (size_t)lpF8 * lpF8;
+#else
+    const size_t planeF8 = plane16;
+#endif
     if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.ab90f8", "ftri.prod", "ftri.prod8" })
-        : f8 ? !roomFor(5 * plane16 * C, { "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod" })
+        : f8 ? !roomFor(5 * planeF8 * C, { "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod" })
             : !roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
       if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
@@ -1468,6 +1804,9 @@ inline const __nv_bfloat16* EF2_ZI16 = nullptr;
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
                          bool deterministic = false, float lmDropout = EF2_FOLD_LM_DROPOUT) {
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+  ef2mx8::warm(STREAM);
+#endif
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)

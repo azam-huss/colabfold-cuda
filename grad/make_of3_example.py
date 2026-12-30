@@ -62,6 +62,25 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+def is_cif_path(path):
+    return not path.lower().endswith((".pdb", ".ent", ".pdb.gz", ".ent.gz"))
+
+
+def sanitize_method(values):
+    for v in values:
+        s = str(v).strip()
+        if s in ("", "?", "."):
+            continue
+        if s.startswith(";") and s.endswith(";") and len(s) >= 2:
+            s = s[1:-1]
+        else:
+            s = s.strip("'\"")
+        s = re.sub(r"\s+", "_", s.strip()).lower()
+        if s and s not in ("?", "."):
+            return s
+    return ""
+
+
 def earliest_release_date(values):
     valid = []
     for v in values:
@@ -454,11 +473,15 @@ def main():
         print(f"--rcsb-templates: none fetched, as {a.family}'s recipe trains without templates")
         a.rcsb_templates = False
 
+    is_cif = is_cif_path(a.cif)
+    if a.rcsb_templates and not is_cif:
+        sys.exit(f"{a.cif}: --rcsb-templates requires an mmCIF file")
     st = gemmi.read_structure(a.cif)
+    block = gemmi.cif.read(a.cif).sole_block() if is_cif else None
     # (--rcsb-templates: the cutoff, the entry's first release less 60 days)
     tmpl_before, entry_id = None, os.path.basename(a.cif).split(".")[0]
-    if a.rcsb_templates:
-        dates = gemmi.cif.read(a.cif).sole_block().find_values("_pdbx_audit_revision_history.revision_date")
+    if a.rcsb_templates and block is not None:
+        dates = block.find_values("_pdbx_audit_revision_history.revision_date")
         first_date = earliest_release_date(dates)
         if first_date is None: sys.exit(f"{a.cif}: no release date, so no template cutoff")
         tmpl_before = (datetime.date.fromisoformat(first_date) - datetime.timedelta(days=60)).isoformat()
@@ -467,8 +490,6 @@ def main():
     st.remove_hydrogens()
     st.remove_waters()
     model = st[0]
-    is_cif = not a.cif.lower().endswith((".pdb", ".ent"))
-    block = gemmi.cif.read(a.cif).sole_block() if is_cif else None
     # each polymer entity's full sequence (_entity_poly_seq), the first of any microheterogeneity
     seq_of = {}
     eps = block.find("_entity_poly_seq.", ["entity_id", "num", "mon_id"]) if block else []
@@ -480,7 +501,9 @@ def main():
     for ent in st.entities:
         if ent.entity_type == gemmi.EntityType.Polymer and ent.name not in seq_of:
             if not ent.full_sequence:
-                sub = next(sc for ch in model for sc in ch.subchains() if sc[0].entity_id == ent.name)
+                sub = next((sc for ch in model for sc in ch.subchains() if len(sc) > 0 and sc[0].entity_id == ent.name), None)
+                if sub is None:
+                    continue
                 ent.full_sequence = [res.name for res in sub]
             seq_of[ent.name] = {i + 1: gemmi.Entity.first_mon(m) for i, m in enumerate(ent.full_sequence)}
     st.assign_label_seq_id(force=False)
@@ -492,7 +515,7 @@ def main():
     if a.distillation:
         polymers = [e for e in st.entities if e.entity_type == gemmi.EntityType.Polymer]
         want = gemmi.PolymerType.Rna if a.distillation == "rna" else gemmi.PolymerType.PeptideL
-        chains = [sc for ch in model for sc in ch.subchains()]
+        chains = [sc for ch in model for sc in ch.subchains() if len(sc) > 0]
         if len(chains) != 1 or len(polymers) != 1 or polymers[0].polymer_type != want:
             sys.exit(f"{a.cif}: --distillation={a.distillation} wants one {'RNA' if a.distillation == 'rna' else 'protein'} chain")
     kind_of = {e.name: e.polymer_type for e in st.entities}
@@ -505,7 +528,7 @@ def main():
     ids = chain_ids()
     # label_asym_id chains (a gemmi subchain is one), polymers first and then the rest, each in file order: the
     # featuriser orders a job's chains that way, and the truth's chain index is the batch's asymId
-    subs = [(sub, st.get_entity_of(sub)) for chain in model for sub in chain.subchains()]
+    subs = [(sub, st.get_entity_of(sub)) for chain in model for sub in chain.subchains() if len(sub) > 0]
     subs = [x for x in subs if x[1] is not None]
     subs.sort(key=lambda x: x[1].entity_type != gemmi.EntityType.Polymer)
     if a.af3_filters:
@@ -521,7 +544,9 @@ def main():
                         else "dna" if pt == gemmi.PolymerType.Dna else "rna" if pt == gemmi.PolymerType.Rna else None)
                 if kind is None:
                     sys.exit(f"{label}: polymer type {pt} is not one AF3 folds")
-                mons = seq_of[ent.name]
+                mons = seq_of.get(ent.name)
+                if not mons:
+                    sys.exit(f"{label}: polymer entity {ent.name} has no sequence")
                 letters, mods = [], []
                 for pos in sorted(mons):
                     mon = mons[pos]
@@ -669,7 +694,7 @@ def main():
             if p and len(p) > 1: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
     # the experimental method (Boltz-2's method feature, const.method_types_ids: lower case, spaces as underscores)
     methods = block.find_values("_exptl.method") if block else []
-    method = str(methods[0]).strip("'\"").lower().replace(" ", "_") if methods and not a.distillation else ""
+    method = sanitize_method(methods) if methods and not a.distillation else ""
     # the resolution, which gates the confidence losses (OpenFold3: 0.1 to 4.0 A, none outside or without one; none
     # for a distillation model)
     res = (st.resolution if st.resolution is not None and math.isfinite(st.resolution)

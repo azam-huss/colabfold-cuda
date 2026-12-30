@@ -185,6 +185,16 @@ inline bool buildConstraintClusters(int n, const std::vector<double>& mass,
             err = "non-positive or non-finite constraint distance on atoms (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
             return false;
         }
+        const double mi = mass[ci[k]], mj = mass[cj[k]];
+        if (!std::isfinite(mi) || mi < 0.0 || !std::isfinite(mj) || mj < 0.0 ||
+            (mi > 0.0 && !std::isfinite(1.0 / mi)) || (mj > 0.0 && !std::isfinite(1.0 / mj))) {
+            err = "non-finite, negative, or non-invertible mass on constrained atoms (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
+            return false;
+        }
+        if (mi == 0.0 && mj == 0.0) {
+            err = "both constrained atoms have zero mass (" + std::to_string(ci[k]) + ", " + std::to_string(cj[k]) + ")";
+            return false;
+        }
     }
     std::vector<int> parent(n);
     std::iota(parent.begin(), parent.end(), 0);
@@ -325,28 +335,38 @@ private:
 };
 
 // ---- singularity-safe bonded & L-BFGS math helpers (guards exact 0/0 without swallowing NaN inputs)
+OMM_HD inline bool isNaNF(float x) {
+#ifdef __CUDA_ARCH__
+    return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u;
+#else
+    return std::isnan(x);
+#endif
+}
+
 OMM_HD inline float safeBondScale(float k, float r, float r0) {
     const float dr = r - r0;
-    return r == 0.f ? 0.f : -k * dr / r;
+    return (r == 0.f && !isNaNF(k) && !isNaNF(r0)) ? 0.f : -k * dr / r;
 }
 
 OMM_HD inline float safeTorsionCos(float dotMN, float m2, float n2) {
+    const double prod = (double)m2 * (double)n2;
 #ifdef __CUDA_ARCH__
-    const float mn = sqrtf(m2 * n2);
+    const double mn = sqrt(prod);
 #else
-    const float mn = std::sqrt(m2 * n2);
+    const double mn = std::sqrt(prod);
 #endif
-    const float c = mn == 0.f ? 1.f : dotMN / mn;
+    const float c = (mn == 0.0 && !isNaNF(dotMN)) ? 1.f : (float)((double)dotMN / mn);
     return c < -1.f ? -1.f : (c > 1.f ? 1.f : c);
 }
 
 OMM_HD inline void safeTorsionCoefs(float dE, float lkj2, float lkj, float m2, float n2,
                                     float dotRijRkj, float dotRklRkj,
                                     float& im, float& in_, float& p, float& r) {
-    im = m2 == 0.f ? 0.f : dE * lkj / m2;
-    in_ = n2 == 0.f ? 0.f : dE * lkj / n2;
-    p = lkj2 == 0.f ? 0.f : dotRijRkj / lkj2;
-    r = lkj2 == 0.f ? 0.f : dotRklRkj / lkj2;
+    const bool nanDE = isNaNF(dE) || isNaNF(lkj);
+    im = (m2 == 0.f && !nanDE) ? 0.f : dE * lkj / m2;
+    in_ = (n2 == 0.f && !nanDE) ? 0.f : dE * lkj / n2;
+    p = (lkj2 == 0.f && !isNaNF(dotRijRkj)) ? 0.f : dotRijRkj / lkj2;
+    r = (lkj2 == 0.f && !isNaNF(dotRklRkj)) ? 0.f : dotRklRkj / lkj2;
 }
 
 template <int M>
@@ -356,21 +376,33 @@ OMM_HD inline void lbfgsCompactCoefs(int bound, const double (&SY)[M][M], const 
     double al[M], c[M];
     OMM_UNROLL
     for (int t = 0; t < M; t++) {
-        double v = -sg[t];
-        OMM_UNROLL
-        for (int u = 0; u < t; u++) v -= al[u] * SY[t][u];
-        al[t] = t < bound ? (ys[t] == 0.0 ? 0.0 : v / ys[t]) : 0.0;
+        if (t < bound) {
+            double v = -sg[t];
+            OMM_UNROLL
+            for (int u = 0; u < t; u++) v -= al[u] * SY[t][u];
+            al[t] = (ys[t] == 0.0) ? 0.0 : v / ys[t];
+        } else {
+            al[t] = 0.0;
+        }
     }
-    const double gamma = (YY[0][0] == 0.0 || SY[0][0] == 0.0) ? 1.0 : SY[0][0] / YY[0][0];
+    const double gamma = (bound <= 0 || YY[0][0] == 0.0 || SY[0][0] == 0.0) ? 1.0 : SY[0][0] / YY[0][0];
     OMM_UNROLL
     for (int t = M - 1; t >= 0; t--) {
-        double v = -yg[t];
-        OMM_UNROLL
-        for (int u = 0; u < M; u++) v -= al[u] * YY[t][u];
-        v *= gamma;
-        OMM_UNROLL
-        for (int u = t + 1; u < M; u++) v += c[u] * SY[u][t];
-        c[t] = t < bound ? (ys[t] == 0.0 ? 0.0 : al[t] - v / ys[t]) : 0.0;
+        if (t < bound) {
+            double v = -yg[t];
+            OMM_UNROLL
+            for (int u = 0; u < M; u++) {
+                if (u < bound) v -= al[u] * YY[t][u];
+            }
+            v *= gamma;
+            OMM_UNROLL
+            for (int u = t + 1; u < M; u++) {
+                if (u < bound) v += c[u] * SY[u][t];
+            }
+            c[t] = (ys[t] == 0.0) ? 0.0 : al[t] - v / ys[t];
+        } else {
+            c[t] = 0.0;
+        }
     }
     OMM_UNROLL
     for (int t = 0; t < M; t++) { coef[t] = c[t]; coef[M + t] = -gamma * al[t]; }

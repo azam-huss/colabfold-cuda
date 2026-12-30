@@ -1,4 +1,4 @@
-// af2flash8_12.h - Blackwell (sm_120 / sm_121) 2-CTA/SM RR=4 FP32-accum FP8 pair attention for AlphaFold 2 (cf-af2).
+// af2flash8_12.h - Blackwell and opt-in Ada 2-CTA/SM RR=4 FP32-accum FP8 pair attention for AlphaFold 2 (cf-af2).
 // Separate translation unit (af2flash8_12_tu.cu) so af2.cu's unit is untouched and -DLF_AF2_FLASH8_12=0 restores stock SASS bit-exact.
 //   - WARPS=2, MT=2, RR=4 (BQ=64, BK=64, D=32, 256 threads/CTA, 49,152 B SMEM -> 2 CTAs/SM = 16 warps/SM).
 //   - Hoisted unpredicated cp.async loads, swizzled bank-conflict-free Bs[64][64], single-pass HMAX2 SPEC check,
@@ -9,7 +9,7 @@
 #ifndef LF_AF2_FLASH8_12
 #define LF_AF2_FLASH8_12 1
 #endif
-#include <cuda_runtime.h>
+#include "af2grid12.h"  // shared Ada switch and kernel attribute checks
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +22,7 @@ constexpr int RR      = 4;
 constexpr size_t SMEM = (size_t)2 * (BQ * BK * 2 + RR * (BK * D_HEAD + D_HEAD * BK));  // 49,152 B (2 CTAs/SM in 100 KB)
 
 #if LF_AF2_FLASH8_12
-bool ready();
+bool ready(int cc);
 void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
             const half* bias, int biasStride, half* out,
             int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream);

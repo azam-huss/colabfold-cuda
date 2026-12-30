@@ -1,5 +1,5 @@
 // af2grid12_tu.cu - Separate TU for Blackwell (sm_120 / sm_121) AlphaFold 2 pair-attention go12+q8+vt8 kernels.
-//   - Native on sm_120/sm_120a/sm_121/sm_121a; empty stub on sm_75..sm_100a.
+//   - Native on sm_120/sm_120a/sm_121/sm_121a; sm_89 with LF_AF2_GRID12_SM89=1 and CUDA >= 12.8.
 //   - Zero pointer aliasing qualifiers (__restrict__), zero libcuda linkage, 0 B spills on -O1 & -O2 --use_fast_math.
 //   - Airtight overflow-safe FP32 LayerNorm (warp-uniform cold 0x1p-72f recovery, zero hot-loop branches, NaN-preserving).
 #include "af2grid12.h"
@@ -10,7 +10,7 @@
 
 namespace af2grid12 {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (AF2GRID12_ADA && __CUDA_ARCH__ == 890))
 #define AF2GRID12_DEV 1
 static __global__ void __launch_bounds__(32) af2Grid12ProbeK() {}
 #else
@@ -590,11 +590,10 @@ af2Grid12OutGK(const half* gathered, const half* Wout, const F8* Wg8, float alph
 #endif
 }
 
-static thread_local int g_sms = 1;      // (--multi: each lane asks ready() for its own card)
-
-bool ready() {
+bool ready(int cc, int& sms) {
   RelaxedCaptureGuard guard;
-  int dev = 0, major = 0, minor = 0, maxSmem = 0, sms = 0;
+  if (!guard.active) return false;
+  int dev = 0, major = 0, minor = 0, maxSmem = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
@@ -603,12 +602,18 @@ bool ready() {
     cudaGetLastError();
     return false;
   }
-  if (major != 12 || (minor != 0 && minor != 1) || (size_t)maxSmem < OUT_SMEM) return false;
+  if (major * 10 + minor != cc || maxSmem < (int)OUT_SMEM || sms <= 0) return false;
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, af2Grid12ProbeK) != cudaSuccess || attr.maxThreadsPerBlock != 32) {
-    cudaGetLastError();
-    return false;
-  }
+  if (!af2grid12::checked(cudaFuncGetAttributes(&attr, af2Grid12ProbeK)) || attr.maxThreadsPerBlock != 32) return false;
+#if AF2GRID12_ADA
+  if (cc == 89)
+    return attr.binaryVersion == 89 && attr.ptxVersion >= 89 &&
+           configure89(af2Grid12InK<true, true>, IN_SMEM, maxSmem) &&
+           configure89(af2Grid12InK<true, false>, IN_SMEM, maxSmem) &&
+           configure89(af2Grid12OutGK, OUT_SMEM, maxSmem);
+#endif
+  // An sm_89 PTX image can also be loaded on Blackwell.
+  if ((cc != 120 && cc != 121) || (attr.ptxVersion != 120 && attr.ptxVersion != 121)) return false;
   if (cudaFuncSetAttribute(af2Grid12InK<true, true>,   cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IN_SMEM)  != cudaSuccess ||
       cudaFuncSetAttribute(af2Grid12InK<true, false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IN_SMEM)  != cudaSuccess ||
       cudaFuncSetAttribute(af2Grid12InK<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IN_SMEM)  != cudaSuccess ||
@@ -616,7 +621,6 @@ bool ready() {
     cudaGetLastError();
     return false;
   }
-  if (sms > 0) g_sms = sms;
   return true;
 }
 
@@ -645,10 +649,10 @@ void launchIn(bool f8, bool q8, const void* pairBf16, const float* lnScale, cons
 
 void launchOutG(const half* gathered, const half* Wout, const __nv_fp8_e4m3* Wg8, float alphaG,
                 const float* lnScale, const float* lnOffset, const float* qb, const float* ob,
-                void* pairBf16, int n, size_t q0, size_t rows, bool tr, cudaStream_t stream) {
+                void* pairBf16, int n, size_t q0, size_t rows, bool tr, int sms, cudaStream_t stream) {
   if (rows == 0) return;
   const size_t tiles = (rows + 15) / 16;
-  const size_t blocks = (tiles + 7) / 8 < (size_t)g_sms ? (tiles + 7) / 8 : (size_t)g_sms;
+  const size_t blocks = (tiles + 7) / 8 < (size_t)sms ? (tiles + 7) / 8 : (size_t)sms;
   if (blocks == 0) return;
   af2Grid12OutGK<<<(unsigned)blocks, 256, OUT_SMEM, stream>>>(
       gathered, Wout, Wg8, alphaG, lnScale, lnOffset, qb, ob,

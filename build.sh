@@ -374,6 +374,8 @@ for port in "${ports[@]}"; do
   [ "$port" != plm ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   # AF3 includes ESMFold2's Hopper pair kernels via pairtrack.cuh and its atom FFN via atomffn90ln.cuh.
   [ "$port" != af3 ] || extra=("$here"/ef2/src/{triin90,pair90,atomffn90}.cuh "$here"/ef2/src/trioutin16{.h,_tu.cu})
+  # EF2 links AF3's non-Hopper single-kernel C=256 SwiGLU pair transition (glu256_80_tu.cu).
+  [ "$port" != ef2 ] || extra=("$here"/af3/src/glu256_80_tu.cu)
   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
@@ -434,6 +436,7 @@ for port in "${ports[@]}"; do
   fi
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
+  [ "$port" != ef2 ] || others+=("$here/af3/src/glu256_80_tu.cu")
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")

@@ -29,6 +29,9 @@
 #ifndef LF_GINW90_COL_WRES
 #define LF_GINW90_COL_WRES 1
 #endif
+#ifndef LF_TOUTW90_GIN8
+#define LF_TOUTW90_GIN8 1
+#endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
@@ -99,6 +102,17 @@ struct RowInput {
   float alpha = 0.f;
 };
 #endif
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+struct ToutInput {
+  CUtensorMap mprod, mt2, mp, mwOut;
+  const float* tGamma = nullptr;
+  const float* tBeta = nullptr;
+  const unsigned* tMxBits = nullptr;
+  float tScA = 16.f;
+  int tSlabs = 0;
+  void (*flush)(cudaStream_t) = nullptr;
+};
+#endif
 struct Params {
 #if LF_GOUTW_GIN90 || LF_GOUTW_LN90
   CUtensorMap rowX, rowW;
@@ -138,6 +152,20 @@ struct Params {
   const uint8_t* colWres = nullptr;
 #endif
 };
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+struct ParamsToutGin {
+  Params g;
+  CUtensorMap mprod;
+  CUtensorMap mt2;
+  CUtensorMap mp;
+  CUtensorMap mwOut;
+  const float* tGamma;
+  const float* tBeta;
+  const unsigned* tMxBits;
+  float tScA;
+  int tSlabs;
+};
+#endif
 
 #if !defined(LF_AF3_MAIN_TU)
 #define GW90_DEVI __device__ __forceinline__
@@ -2235,6 +2263,9 @@ void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t strea
 #if LF_GOUTW_GIN90
 void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream);
 #endif
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+void launchE4_ToutGinTU(int C, unsigned grid, const ParamsToutGin& ptg, cudaStream_t stream);
+#endif
 void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream);
 void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream);
 void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream);
@@ -2297,13 +2328,22 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #if LF_GOUTW_GIN90
                 , const RowInput* fromRow = nullptr
 #endif
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+                , const ToutInput* fromTout = nullptr
+#endif
                 ) {
-  if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
+  auto flushTout = [&] {
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+    if (fromTout && fromTout->flush) fromTout->flush(STREAM);
+#endif
+  };
+  if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
   const size_t wRows = whi < rows ? whi : rows;
   if (vs != 1.f && (fp8TriHopper() ? !(qScaleLog2e > 0.f) : mode16() < 2)) { fprintf(stderr, "ginw90: scaled V asked of a writer without it\n"); lfExit(1); }
   if (!fp8TriHopper()) {
+    flushTout();
     const bool use256 = (mode16() >= 2);
     if (use256) {
       static std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
@@ -2495,13 +2535,33 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #if LF_GINW90_W40K
       if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST))) useW40K();
 #endif
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+      if (fromTout && C == 320 && kvPack && p.w40k && !tr && !p.statsIn) {
+        ParamsToutGin ptg{};
+        ptg.g = p;
+        ptg.mprod = fromTout->mprod;
+        ptg.mt2 = fromTout->mt2;
+        ptg.mp = fromTout->mp;
+        ptg.mwOut = fromTout->mwOut;
+        ptg.tGamma = fromTout->tGamma;
+        ptg.tBeta = fromTout->tBeta;
+        ptg.tMxBits = fromTout->tMxBits;
+        ptg.tScA = fromTout->tScA;
+        ptg.tSlabs = fromTout->tSlabs;
+        launchE4_ToutGinTU(C, (unsigned)std::min(t3, sms), ptg, STREAM);
+        return true;
+      }
+#endif
+      flushTout();
       launchE4_ManyTU(C, (unsigned)std::min(t3, sms), kvPack != nullptr, p, STREAM);
       return true;
     }
 #endif
+    flushTout();
     launchE4_256TU(C, grid, k8q8, pp, p, STREAM);
     return true;
   }
+  flushTout();
   static std::map<std::pair<const half*, const half*>, PackedW> packed[2];
   static const bool hook = (FORGET_HOOKS.push_back([] { packed[0].clear(); packed[1].clear(); }), true);
   (void)hook;

@@ -1,5 +1,7 @@
 """Pure-CPU unit tests for bioemu2/gate.py guards."""
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -103,6 +105,117 @@ class BioEmu2GateTests(unittest.TestCase):
                     self.gate.main()
             self.assertEqual(cm.exception.code, 1)
             self.assertEqual(json.loads(baseline.read_text(encoding="utf-8")), original)
+
+    def test_write_only_non_fold_arm_does_not_write_empty_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "dump.json"
+            dump.write_text("{}", encoding="utf-8")
+            missing = Path(tmp) / "gate-baseline.h100.json"
+            self.gate.BASELINE = str(missing)
+            argv = ["gate.py", "--write", "--only=oracles", f"--weights-f32={tmp}"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.gate, "oracle_cases", return_value=[("case", "job.json", str(dump), [], [])]), \
+                 mock.patch.object(self.gate, "oracle_pair", return_value=[("f32", ({"s_init": 1e-7}, None))]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.gate.main()
+            self.assertFalse(missing.exists())
+
+            existing = Path(tmp) / "gate-baseline.existing.json"
+            original = '{"6mrr": {"best": 0.9, "caca": 3.8, "mean": 1.1, "rmsd": 1.0}}\n'
+            existing.write_text(original, encoding="utf-8")
+            self.gate.BASELINE = str(existing)
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.gate, "oracle_cases", return_value=[("case", "job.json", str(dump), [], [])]), \
+                 mock.patch.object(self.gate, "oracle_pair", return_value=[("f32", ({"s_init": 1e-7}, None))]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.gate.main()
+            self.assertEqual(existing.read_text(encoding="utf-8"), original)
+
+    def test_write_cleans_part_on_serialization_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "gate-baseline.json"
+            original = '{"6mrr": {"best": 0.9, "caca": 3.8, "mean": 1.1, "rmsd": 1.0}}\n'
+            baseline.write_text(original, encoding="utf-8")
+            self.gate.BASELINE = str(baseline)
+            with mock.patch.object(sys, "argv", ["gate.py", "--write", "--only=6mrr-propagation"]), \
+                 mock.patch.object(self.gate, "propagation",
+                                   return_value={"frames": 2, "step1": float("nan"), "caca": 3.8}), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaises(ValueError):
+                self.gate.main()
+            self.assertEqual(baseline.read_text(encoding="utf-8"), original)
+            self.assertFalse(Path(str(baseline) + ".part").exists())
+
+    def test_option_rejects_missing_empty_and_duplicate_values(self):
+        with mock.patch.object(sys, "argv", ["gate.py"]):
+            self.assertEqual(self.gate.option("weights", "/fb"), "/fb")
+            self.assertEqual(self.gate.option("weights-f32", ""), "")
+        with mock.patch.object(sys, "argv", ["gate.py", "--weights=/a", "--weights-f32=/b"]):
+            self.assertEqual(self.gate.option("weights", ""), "/a")
+            self.assertEqual(self.gate.option("weights-f32", ""), "/b")
+        for flag in ("weights", "weights-f32"):
+            for bad_argv, pattern in (
+                (["gate.py", f"--{flag}", "/tmp/w"], "requires a value"),
+                (["gate.py", f"--{flag}="], "requires a value"),
+                (["gate.py", f"--{flag}=/a", f"--{flag}=/b"], f"duplicate --{flag}"),
+                (["gate.py", f"--{flag}=/a", f"--{flag}"], f"duplicate --{flag}"),
+            ):
+                with self.subTest(flag=flag, argv=bad_argv), mock.patch.object(sys, "argv", bad_argv), \
+                     self.assertRaisesRegex(SystemExit, pattern):
+                    self.gate.option(flag, "")
+
+    def test_fold_rejects_missing_sample_1_and_accepts_contiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+
+            def make_child(indices):
+                def child(cmd, **kwargs):
+                    (Path(tmp) / "case.pdb").touch()
+                    for k in indices:
+                        (Path(tmp) / f"case_sample-{k}.pdb").touch()
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return child
+
+            with mock.patch.object(self.gate.subprocess, "run", side_effect=make_child((2, 3, 4, 5))):
+                samples, msg, _ = self.gate.fold("case", [])
+            self.assertIsNone(samples)
+            self.assertIn("gap", msg)
+
+            with mock.patch.object(self.gate.subprocess, "run", side_effect=make_child((1, 2, 3, 4))):
+                samples, _, _ = self.gate.fold("case", [])
+            self.assertIsNotNone(samples)
+            self.assertEqual(len(samples), 5)
+
+    def test_oracle_empty_got_and_nan_worst_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "dump.json"
+            dump.write_text("{}", encoding="utf-8")
+            argv = ["gate.py", "--only=oracles", f"--weights-f32={tmp}"]
+
+            # Empty ordinary stages dict must fail cleanly without max() ValueError.
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.gate, "oracle_cases", return_value=[("case", "job.json", str(dump), [], [])]), \
+                 mock.patch.object(self.gate, "oracle_pair",
+                                   return_value=[("f32", ({"vjp0, d/dx (network)": 1e-6}, None))]), \
+                 contextlib.redirect_stdout(buf), \
+                 self.assertRaises(SystemExit) as cm:
+                self.gate.main()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("no ordinary oracle stages", buf.getvalue())
+
+            # NaN stage must be selected as worst instead of silently skipped by max().
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.gate, "oracle_cases", return_value=[("case", "job.json", str(dump), [], [])]), \
+                 mock.patch.object(self.gate, "oracle_pair",
+                                   return_value=[("f32", ({"s_init": 1e-7, "z_init": float("nan")}, None))]), \
+                 contextlib.redirect_stdout(buf), \
+                 self.assertRaises(SystemExit) as cm:
+                self.gate.main()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("(z_init)", buf.getvalue())
+            self.assertIn("FAILED", buf.getvalue())
 
 
 if __name__ == "__main__":

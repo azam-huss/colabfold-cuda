@@ -36,6 +36,9 @@ static_assert(SMEM_1P256 <= 50176, "2-CTA/SM sm_120 single-pass C=256 SMEM budge
 #if LF_MXFP8_TRIIN_1PBIG_SM12
 static_assert(SMEM_1P320 <= 50176 && SMEM_1P320 <= SMEM, "2-CTA/SM sm_120 single-pass C=320 SMEM budget");
 static_assert(SMEM_1P384 <= 101376 && SMEM_1P512 <= 101376, "1-CTA/SM sm_120 single-pass C=384/512 SMEM budget");
+#if LF_MXFP8_TRIIN_1PDEEP_SM12
+static_assert(SMEM_1P512D <= 101376, "1-CTA/SM sm_120 deep C=512 SMEM budget");
+#endif
 #else
 static_assert(SMEM_1P320 <= 50176 && SMEM_1P384 <= 50176 && SMEM_1P512 <= 50176,
               "2-CTA/SM sm_120 single-pass wide SMEM budget");
@@ -942,8 +945,10 @@ __device__ __forceinline__ void storeAbTurn8(F8* dst, size_t cs, int chBase, siz
 
 // Single-pass zero-scratch zero-sEpi MXFP8 wide Triangle Input for C in {320, 384, 512}:
 //   - C=320: BM=96, BN=128, 2x4=8w (256 th), ST=2 (47,648 B <= 50,176 B, 2 CTAs/SM)
-//   - C=384: BM=96, BN=64,  3x2=6w (192 th), ST=3 (49,712 B <= 50,176 B, 2 CTAs/SM)
-//   - C=512: BM=64, BN=128, 2x4=8w (256 th), ST=2 (49,696 B <= 50,176 B, 2 CTAs/SM)
+//   - C=384: 1PBIG=1: BM=192, BN=128, 3x4=12w, ST=3 (98,864 B, 1 CTA/SM); 1PBIG=0: BM=96, BN=64, 3x2=6w, ST=3 (2 CTAs/SM)
+//   - C=512: 1PDEEP=1: BM=128, BN=128, 4x4=16w, ST=4 (98,880 B, 1 CTA/SM);
+//            1PBIG=1:  BM=128, BN=128, 4x4=16w, ST=3 (90,672 B, 1 CTA/SM);
+//            1PBIG=0:  BM=64,  BN=128, 2x4=8w,  ST=2 (49,696 B, 2 CTAs/SM)
 // sSfX overlays stage ST-1 before fence_async_smem + __syncthreads + stage-(ST-1) TMA issue;
 // both a/b (storeAbTurn8) and t2 (turn) epilogues are 100% register-shuffle, zero SMEM, zero __syncwarp().
 template <int C, bool TR, class PT, int BM, int BN, int WM_W, int WN_W, int ST, int MINB = 2>
@@ -1856,6 +1861,9 @@ int readyMask() {
 #if LF_MXFP8_TRIIN_1PBIG_SM12
   if (prep1PWideOne<384, 192, 128, 3, 4, 3, 1, SMEM_1P384>()) mask |= widthBit(384);
   if (prep1PWideOne<512, 128, 128, 4, 4, 3, 1, SMEM_1P512>()) mask |= widthBit(512);
+#if LF_MXFP8_TRIIN_1PDEEP_SM12
+  if (prep1PWideOne<512, 128, 128, 4, 4, 4, 1, SMEM_1P512D>()) mask |= WIDTH_BIT_512_DEEP;
+#endif
 #else
   if (prep1PWideOne<384, 96,  64, 3, 2, 3, 2, SMEM_1P384>()) mask |= widthBit(384);
   if (prep1PWideOne<512, 64, 128, 2, 4, 2, 2, SMEM_1P512>()) mask |= widthBit(512);
@@ -1945,7 +1953,8 @@ bool launch(bool pairBf16, bool tr, int C,
             const CUtensorMap* tmW, const uint16_t* sfW,
             uint8_t* x8, uint16_t* sfX, int rChunk,
             F8* a8, F8* b8, half* t2,
-            int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream) {
+            int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream, bool useDeep) {
+  (void)useDeep;
   if (!tmW) return false;
   auto go = [&](auto cTag) -> bool {
     constexpr int CC = decltype(cTag)::value;
@@ -2005,6 +2014,11 @@ bool launch(bool pairBf16, bool tr, int C,
     case 512:
       if (x8 != nullptr) return go(std::integral_constant<int, 512>{});
 #if LF_MXFP8_TRIIN_1PBIG_SM12
+#if LF_MXFP8_TRIIN_1PDEEP_SM12
+      if (useDeep)
+        return launch1PWide<512, 128, 128, 4, 4, 4, 1, SMEM_1P512D>(
+          pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
+#endif
       return launch1PWide<512, 128, 128, 4, 4, 3, 1, SMEM_1P512>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
 #else

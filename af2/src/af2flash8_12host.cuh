@@ -1,18 +1,14 @@
-// af2flash8_12host.cuh - Host dispatcher for Blackwell cf-af2 2-CTA/SM RR=4 FP32-accum FP8 pair attention.
+// af2flash8_12host.cuh - Host dispatcher for cf-af2 2-CTA/SM RR=4 FP32-accum FP8 pair attention.
 // Included inside af2/src/evoformer.cuh when LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12.
 #pragma once
 #include "af2flash8_12.h"
+#include "af2grid12host.cuh"
 #if LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12
 
 namespace af2flash8 {
 
 inline bool ensureReady() {
-  static LF_TLS int st = -1;
-  if (st < 0) {
-    if (capturingNow()) return false;
-    st = ready() ? 1 : 0;
-  }
-  return st == 1;
+  return af2grid12::cachedReady([] { return ready(ccOf()) ? 1 : 0; }) != 0;
 }
 
 inline bool run(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
@@ -25,7 +21,7 @@ inline bool run(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
 #endif
   if (tc5a::ready()) return false;
   const int cc = ccOf();
-  if (cc != 120 && cc != 121) return false;
+  if (cc != 120 && cc != 121 && !(AF2GRID12_ADA && cc == 89)) return false;
   if (n < 256 || heads != 4 || rows == 0 || stride < n || (stride & 7) != 0) return false;
   if (((rows + (size_t)RR - 1) / (size_t)RR) * (size_t)heads > 65535u) return false;
   if (!qkvg || !K8 || !bias || !out) return false;

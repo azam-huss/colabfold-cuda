@@ -15,6 +15,9 @@
 #include <cstdint>
 #include <cuda.h>      // CUtensorMap (the encoder is reached through the runtime: no -lcuda)
 #include "vsmooth_sm100.h"
+#ifndef LF_FL8_SP_SEER_SM100
+#define LF_FL8_SP_SEER_SM100 0
+#endif
 
 namespace tc5a {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -235,12 +238,19 @@ template <int R> __host__ __device__ constexpr int tcWarps() { return TC_PERROW 
 // N = 64R (A the bias tile, B the stacked identity) lay the bias in every row's S, and each row's Q K^T accumulates on
 // top. P GOES TO TENSOR MEMORY (tcgen05.st) and the PV product reads it there as A: no shared-memory P, so no proxy fence
 // (MEMBAR.ALL.CTA + FENCE.VIEW.ASYNC on every tile of every warp).
-template <int R, bool EMU_EX2 = true>
+template <int R, bool EMU_EX2 = true
+#if LF_FL8_SP_SEER_SM100 != 0
+          , bool SPARSE = false
+#endif
+          >
 __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_constant__ CUtensorMap mapB, const __grid_constant__ CUtensorMap mapK,
     const __grid_constant__ CUtensorMap mapV, const half* __restrict__ qkvg, half* __restrict__ out, int n, int heads, int rows,
     float scale, const float* __restrict__ qBias, int G
 #if LF_VSMOOTH_SM100
     , const float* __restrict__ vCorr = nullptr
+#endif
+#if LF_FL8_SP_SEER_SM100 != 0
+    , const uint32_t* __restrict__ spBuf = nullptr, int spRowBase = 0
 #endif
     ) {
 #if LF_TC5A
@@ -262,6 +272,42 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
     const unsigned group = r0 / (G * nqt), within = r0 % (G * nqt), left = nrg - group * G, gsz = left < (unsigned)G ? left : G;
     rg = (int)(group * G + within % gsz); q0 = (int)(within / gsz) * TQ;
   };
+#if LF_FL8_SP_SEER_SM100 != 0
+  auto itemMask = [&](int k) -> uint64_t {
+    if constexpr (!SPARSE) { return ~0ull; }
+    int h, q0, rg; decode(k, h, q0, rg);
+    const uint32_t spDiag = spBuf[1];
+    const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(spBuf + 16);
+    const int qt0 = q0 >> 6;
+    const int qtEnd = min(nk, qt0 + (TQ >> 6));
+    uint64_t m = 0ull;
+    int prevG = -1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const int lr = rg * R + r;
+      if (lr < rows) {
+        const int g = lr >> 2;
+        if (g != prevG) {
+          prevG = g;
+          const uint64_t* base64 = buf64 + (((size_t)g * (size_t)heads + (size_t)h) << 6);
+          for (int qt = qt0; qt < qtEnd; ++qt) { m |= base64[qt]; }
+        }
+        if (spDiag & 2u) {
+          const int rt = (spRowBase + lr) >> 6;
+          if (rt < nk) { m |= (1ull << rt); }
+          if (spDiag & 8u) {
+            if (rt > 0) { m |= (1ull << (rt - 1)); }
+            if (rt + 1 < nk) { m |= (1ull << (rt + 1)); }
+          }
+        }
+      }
+    }
+    const uint64_t fullM = (nk >= 64) ? ~0ull : ((1ull << nk) - 1ull);
+    m &= fullM;
+    if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+    return m;
+  };
+#endif
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const uint32_t base = sa(sm);
   if (warp == MW) {
@@ -319,6 +365,24 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
         int h, q0, rg; decode(k, h, q0, rg);
         int row[R];
         for (int r = 0; r < R; ++r) row[r] = min(rg * R + r, rows - 1);
+#if LF_FL8_SP_SEER_SM100 != 0
+        if constexpr (SPARSE) {
+          uint64_t m = itemMask(k);
+          while (m != 0ull) {
+            const int kt = __ffsll((long long)m) - 1;
+            m &= m - 1ull;
+            if (u > 0) barWait(kvFree + s, (u - 1) & 1);
+            barExpect(kvFull + s, 16384 + R * 4096);
+            unsigned char* st = sm + L::ST + s * L::STAGE;
+            tma3(st, &mapB, kt * TK, q0, h, kvFull + s);                                    // bias [q 128][64 keys], 128B swizzle
+            for (int r = 0; r < R; ++r) {
+              tma3(st + 16384 + r * 5120, &mapK, h * D, kt * TK, row[r], kvFull + s);        // K [key 64][32 dims], 32B swizzle
+              tma3(st + 16384 + r * 5120 + 2048, &mapV, kt * TK, h * D, row[r], kvFull + s); // V [dim 32][64 keys], 64B swizzle
+            }
+            if (++s == TS) { s = 0; ++u; }
+          }
+        } else {
+#endif
         for (int j = 0, t = k * nk; j < nk; ++j, ++t) {
           if (u > 0) barWait(kvFree + s, (u - 1) & 1);
           barExpect(kvFull + s, 16384 + R * 4096);
@@ -330,6 +394,9 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
           }
           if (++s == TS) { s = 0; ++u; }
         }
+#if LF_FL8_SP_SEER_SM100 != 0
+        }
+#endif
       }
     }
   } else if (TC_PERROW && warp >= MW) {
@@ -342,6 +409,47 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
       const uint64_t dBias = sdesc(base + L::ST, 16, 1024, SW128), dId = sdesc(base + L::ID, R * 1024, 128),
                      dQ = sdesc(base + L::Q, 2048, 128), dK = sdesc(base + L::ST + 16384, 16, 256, SW32),
                      dV = sdesc(base + L::ST + 16384 + 2048, 16, 512, SW64), dMA = sdesc(base + L::MA, 128, 0), dMB = sdesc(base + L::MB, 1024, 128);
+#if LF_FL8_SP_SEER_SM100 != 0
+      if constexpr (SPARSE) {
+        int ts = 0, ks = 0, js = 0, ss = 0;
+        uint64_t mS = (mine > 0) ? itemMask(0) : 0ull;
+        auto S = [&]() {
+          const int kt = __ffsll((long long)mS) - 1;
+          mS &= mS - 1ull;
+          const int b2 = ts % SB, i = b2 * R + r;
+          barWait(kvFull + ss, (ts / TS) & 1);
+          if (js == 0) barWait(qFull + (ks & 1), (ks >> 1) & 1);
+          if (ts >= SB) barWait(sRead + i, ((ts - SB) / SB) & 1);
+          fenceAfter();
+          const uint32_t so = ss * L::STAGE >> 4, d = tm + i * TK;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) mmaF16(d, dBias + so + c * 2, dId + c * (2 * R * 1024 >> 4), IDB, c > 0);
+          mmaF8(d, dQ + (((ks & 1) * R + r) * 4096 >> 4), dK + so + (r * 5120 >> 4), IDQK, true);
+          if (kt == nk - 1 && (n % TK)) mmaF16(d, dMA, dMB, IDB, true);
+          commit(sFull + i);
+          ++ts; if (++ss == TS) ss = 0;
+          if (mS == 0ull) { js = 0; ++ks; if (ks < mine) mS = itemMask(ks); } else { ++js; }
+        };
+        for (int pre = 0; pre < SB && ks < mine; ++pre) S();
+        int t = 0, s = 0;
+        for (int kp = 0; kp < mine; ++kp) {
+          const int cnt = __popcll(itemMask(kp));
+          for (int jp = 0; jp < cnt; ++jp, ++t) {
+            if (ks < mine) S();
+            const uint32_t so = s * L::STAGE >> 4;
+            const int i = r * 2 + (t & 1);
+            barWait(pFull + i, (t >> 1) & 1);
+            fenceAfter();
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+              mmaF8ts(tm + OCOL + 64 * r, tm + PCOL + 16 * i + 8 * c, dV + so + ((r * 5120 + c * 32) >> 4), IDPV, jp > 0 || c > 0);
+            commit(pFree + i);
+            commit(kvFree + s);
+            if (++s == TS) s = 0;
+          }
+        }
+      } else {
+#endif
       int ts = 0, ks = 0, js = 0, ss = 0;
       auto S = [&]() {
         const int b2 = ts % SB, i = b2 * R + r;
@@ -373,6 +481,9 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
         if (++s == TS) s = 0;
         if (++j == nk) j = 0;
       }
+#if LF_FL8_SP_SEER_SM100 != 0
+      }
+#endif
     }
   } else if (warp == MW) {
     // the products, one thread: S(t+SB) as soon as every row's softmax has S(t) in registers (sRead) - the bias for all R
@@ -383,6 +494,54 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
                      dQ = sdesc(base + L::Q, 2048, 128), dK = sdesc(base + L::ST + 16384, 16, 256, SW32),
                      dV = sdesc(base + L::ST + 16384 + 2048, 16, 512, SW64), dMA = sdesc(base + L::MA, 128, 0), dMB = sdesc(base + L::MB, 1024, 128);
       // the S side's own counters (tile ts, its item ks and key tile js, stage ss)
+#if LF_FL8_SP_SEER_SM100 != 0
+      if constexpr (SPARSE) {
+        int ts = 0, ks = 0, js = 0, ss = 0;
+        uint64_t mS = (mine > 0) ? itemMask(0) : 0ull;
+        auto S = [&]() {
+          const int kt = __ffsll((long long)mS) - 1;
+          mS &= mS - 1ull;
+          const int b = ts % SB;
+          barWait(kvFull + ss, (ts / TS) & 1);
+          if (js == 0) barWait(qFull + (ks & 1), (ks >> 1) & 1);
+          if (ts >= SB) for (int r = 0; r < R; ++r) barWait(sRead + b * R + r, ((ts - SB) / SB) & 1);
+          fenceAfter();
+          const uint32_t so = ss * L::STAGE >> 4, d = tm + b * R * TK;
+#pragma unroll
+          for (int c = 0; c < 4; ++c)
+            mmaF16(d, dBias + so + c * 2, dId + c * (2 * R * 1024 >> 4), IDBR, c > 0);
+#pragma unroll
+          for (int r = 0; r < R; ++r) {
+            mmaF8(d + r * TK, dQ + (((ks & 1) * R + r) * 4096 >> 4), dK + so + (r * 5120 >> 4), IDQK, true);
+            if (kt == nk - 1 && (n % TK)) mmaF16(d + r * TK, dMA, dMB, IDB, true);
+            commit(sFull + b * R + r);
+          }
+          ++ts; if (++ss == TS) ss = 0;
+          if (mS == 0ull) { js = 0; ++ks; if (ks < mine) mS = itemMask(ks); } else { ++js; }
+        };
+        for (int pre = 0; pre < SB && ks < mine; ++pre) S();
+        int t = 0, s = 0;
+        for (int kp = 0; kp < mine; ++kp) {
+          const int cnt = __popcll(itemMask(kp));
+          for (int jp = 0; jp < cnt; ++jp, ++t) {
+            if (ks < mine) S();
+            const uint32_t so = s * L::STAGE >> 4;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+              const int i = r * 2 + (t & 1);
+              barWait(pFull + i, (t >> 1) & 1);
+              fenceAfter();
+#pragma unroll
+              for (int c = 0; c < 2; ++c)
+                mmaF8ts(tm + OCOL + 64 * r, tm + PCOL + 16 * i + 8 * c, dV + so + ((r * 5120 + c * 32) >> 4), IDPV, jp > 0 || c > 0);
+              commit(pFree + i);
+            }
+            commit(kvFree + s);
+            if (++s == TS) s = 0;
+          }
+        }
+      } else {
+#endif
       int ts = 0, ks = 0, js = 0, ss = 0;
       auto S = [&]() {
         const int b = ts % SB;
@@ -431,6 +590,9 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
         if (++j == nk) j = 0;
       }
       TCP_ADD(warp, 7, a9);
+#if LF_FL8_SP_SEER_SM100 != 0
+      }
+#endif
     }
   } else {
     const int r = warp >> 2, sub = warp & 3, ql = tid & 127;
@@ -465,13 +627,23 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
     };
     TCP_T(b9);
     if (mine > 0) convQ(0);
+#if LF_FL8_SP_SEER_SM100 != 0
+    int tCur = 0;
+#endif
     for (int k = 0; k < mine; ++k) {
       int h, q0, rg; decode(k, h, q0, rg);
       const int q = q0 + ql, row = rg * R + r;
       if (k + 1 < mine) convQ(k + 1);   // (buffer (k+1)&1 was item k-1's: every S of it is in registers by now)
       float mx = -INFINITY;     // f16-representable: P = 2^(s - (mx - OFF))
+#if LF_FL8_SP_SEER_SM100 != 0
+      const int cnt = SPARSE ? __popcll(itemMask(k)) : nk;
+      for (int j = 0; j < cnt; ++j) {
+        const int t = SPARSE ? tCur++ : (k * nk + j);
+        const int i = r * 2 + (t & 1), is = (t % SB) * R + r;
+#else
       for (int j = 0; j < nk; ++j) {
         const int t = k * nk + j, i = r * 2 + (t & 1), is = (t % SB) * R + r;
+#endif
         TCP_T(b0);
         barWait(sFull + is, (t / SB) & 1);
         if (lane == 0) TCP_ADD(warp, 0, b0);
@@ -538,7 +710,11 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
         __syncwarp();
         if (lane == 0) barArrive(pFull + i);
       }
+#if LF_FL8_SP_SEER_SM100 != 0
+      const int tl = SPARSE ? (tCur - 1) : (k * nk + nk - 1);
+#else
       const int tl = k * nk + nk - 1;
+#endif
       barWait(pFree + r * 2 + (tl & 1), (tl >> 1) & 1);
       fenceAfter();
       uint4 gv[4];                      // the gate (its load under the last tile's wait)
@@ -960,11 +1136,14 @@ inline CUtensorMap map4(CUtensorMapDataType t, const void* p, std::array<uint64_
 }
 constexpr int TC_GROUP = 8;     // the block order's row groups
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
-template <int R>
+template <int R, bool ALLOW_SPARSE = (R == 3)>
 inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
                         int heads, size_t rows, float scale, const float* qBias
 #if LF_VSMOOTH_SM100
                         , const float* vCorr = nullptr
+#endif
+#if LF_FL8_SP_SEER_SM100 != 0
+                        , const uint32_t* spBuf = nullptr, int spRowBase = -1
 #endif
                         ) {
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
@@ -978,20 +1157,52 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
   const unsigned nqt = (n + TQ - 1) / TQ, nrg = (unsigned)((rows + R - 1) / R), items = nqt * nrg * heads;
   static LF_TLS int sms = 0;
   if (!sms) { int dev; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev)); }
-  auto launch = [&](auto emuTag) {
+#if LF_FL8_SP_SEER_SM100 != 0
+  static LF_TLS bool attrSet[2] = { false, false };
+#endif
+  auto launch = [&](auto emuTag, auto spTag) {
     constexpr bool EMU = decltype(emuTag)::value;
+    constexpr bool SP = decltype(spTag)::value;
+#if LF_FL8_SP_SEER_SM100 != 0
+    // Pre-set dynamic SMEM on both dense and sparse variants together outside capture (shared across SP={false,true})
+    // so a sparse->dense pass transition inside CUDA Graph capture never calls cudaFuncSetAttribute lazily.
+    if (!attrSet[EMU ? 1 : 0]) {
+      CK(cudaFuncSetAttribute(flashTc<R, EMU, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES));
+      if constexpr (ALLOW_SPARSE) {
+        CK(cudaFuncSetAttribute(flashTc<R, EMU, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES));
+      }
+      attrSet[EMU ? 1 : 0] = true;
+    }
+    auto kernel = flashTc<R, EMU, SP>;
+#else
+    (void)SP;
     auto kernel = flashTc<R, EMU>;
     static LF_TLS bool attr = false;
     if (!attr) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES)); attr = true; }
+#endif
     kernel<<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP
 #if LF_VSMOOTH_SM100
                                                                                          , vCorr
 #endif
+#if LF_FL8_SP_SEER_SM100 != 0
+                                                                                         , spBuf, spRowBase
+#endif
                                                                                          );
     CK(cudaGetLastError());
   };
-  if (lfmath::allowLegacyApprox()) launch(std::true_type{});
-  else                             launch(std::false_type{});
+#if LF_FL8_SP_SEER_SM100 != 0
+  if constexpr (ALLOW_SPARSE) {
+    if (spBuf && spRowBase >= 0) {
+      if (lfmath::allowLegacyApprox()) launch(std::true_type{}, std::true_type{});
+      else                             launch(std::false_type{}, std::true_type{});
+      return;
+    }
+  } else {
+    (void)spBuf; (void)spRowBase;
+  }
+#endif
+  if (lfmath::allowLegacyApprox()) launch(std::true_type{}, std::false_type{});
+  else                             launch(std::false_type{}, std::false_type{});
 }
 // rowsPerBlock: 3 (measured faster than 2 at every length from 256 to 4,096 tokens, test_flash_tc5: 294 against 247
 // TFLOP/s at 1,024, 364 against 311 on a real 4,096-token call) or 2 (test_flash_tc5's arm)
@@ -1000,10 +1211,16 @@ inline void flashTcRun(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, 
 #if LF_VSMOOTH_SM100
                        , const float* vCorr = nullptr
 #endif
+#if LF_FL8_SP_SEER_SM100 != 0
+                       , const uint32_t* spBuf = nullptr, int spRowBase = -1
+#endif
                        ) {
   if (rowsPerBlock == 3) flashTcRunR<3>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
 #if LF_VSMOOTH_SM100
                                         , vCorr
+#endif
+#if LF_FL8_SP_SEER_SM100 != 0
+                                        , spBuf, spRowBase
 #endif
                                         );
   else if (rowsPerBlock == 2) flashTcRunR<2>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias

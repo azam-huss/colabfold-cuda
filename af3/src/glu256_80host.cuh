@@ -74,7 +74,7 @@ inline const uint16_t* packedWeights(const std::string& key, const half* W1, con
 inline void prepare() {
   if (hopperKernels() || !bf16Kernels() || (int8Asked() && smHolds(3, ti8f::smem())) || !ensureReady()) return;
 #if LF_TRANS_WIDE_ADA
-  if (ccOf() == 89 && lfmath::allowApprox()) return;
+  if (trans_wide_ada::enabled()) return;
 #endif
   static const std::string kSuf = ".pairTransition.transition1";
   std::vector<std::string> pres;

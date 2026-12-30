@@ -68,7 +68,57 @@ def _median(xs):
 
 
 def _steps(order):
-    return [math.dist(order[i], order[i + 1]) for i in range(len(order) - 1)]
+    for xyz in order:
+        if not all(math.isfinite(v) for v in xyz):
+            raise ValueError("non-finite coordinates")
+    steps = [math.dist(order[i], order[i + 1]) for i in range(len(order) - 1)]
+    if not all(math.isfinite(s) for s in steps):
+        raise ValueError("non-finite CA-CA step")
+    return steps
+
+
+def _parse_ca_coords(line, path, chain, res_tag):
+    raw = line.rstrip("\r\n")
+    if len(raw) < 54:
+        raise ValueError(f"truncated CA ATOM record in {path}: chain {chain!r} residue {res_tag}")
+    fields = (raw[30:38], raw[38:46], raw[46:54])
+    xyz = []
+    for idx, field in enumerate(fields):
+        try:
+            val = float(field)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid CA coordinate {field!r} in {path}: chain {chain!r} residue {res_tag}"
+            ) from exc
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite coordinates in {path}: chain {chain!r} residue {res_tag}")
+        nxt = raw[38 + 8 * idx : 39 + 8 * idx]
+        if nxt and (nxt.isdigit() or nxt == ".") and field and (field[-1].isdigit() or field[-1] == "."):
+            dot = field.find(".")
+            if dot < 0 or dot > 4:
+                raise ValueError(
+                    f"shifted CA coordinate columns in {path}: chain {chain!r} residue {res_tag}"
+                )
+        xyz.append(val)
+    tail = raw[54:]
+    if tail.strip():
+        for label, tok in (("occupancy", raw[54:60].strip()), ("B-factor", raw[60:66].strip())):
+            if tok:
+                try:
+                    v = float(tok)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"shifted/invalid CA {label} {tok!r} in {path}: chain {chain!r} residue {res_tag}"
+                    ) from exc
+                if not math.isfinite(v):
+                    raise ValueError(
+                        f"non-finite CA {label} {tok!r} in {path}: chain {chain!r} residue {res_tag}"
+                    )
+        if raw[66:72].strip():
+            raise ValueError(
+                f"shifted CA tail columns in {path}: chain {chain!r} residue {res_tag}"
+            )
+    return xyz
 
 
 def _ca_chains(path):
@@ -80,12 +130,15 @@ def _ca_chains(path):
                 break
             if not line.startswith("ATOM") or line[12:16].strip() != "CA":
                 continue
+            if len(line) < 27 or line[26] in "\r\n":
+                raise ValueError(f"truncated CA ATOM record in {path}: missing chain or residue columns")
             out = chains.setdefault(line[21], {})
             number = int(line[22:26])
             key = (number, line[26]) if line[26] != " " else number
             if key in out:
                 continue          # an alternate location: the first one counts
-            out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
+            res_tag = f"{number}{line[26].strip()}"
+            out[key] = (line[17:20], _parse_ca_coords(line, path, line[21], res_tag))
     return chains
 
 

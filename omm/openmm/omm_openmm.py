@@ -11,7 +11,7 @@ tolerance down to 1e-4 taken as OpenMM takes them) is replaced by omm's ESP elec
 exceptions; omm_openmm.updateParametersInContext(nonbondedForce, context) after changing that NonbondedForce. Integrators, constraints, barostats and the other forces are OpenMM's own. skin, skin_h (nm) and
 overflow (atoms) tune omm's pair list; left out, they are chosen from the system's size.
 """
-import itertools, os, re
+import itertools, os
 import openmm
 
 LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib')
@@ -27,15 +27,27 @@ def load():
     if failures: raise RuntimeError('the omm plugin did not load: ' + '; '.join(failures))
     _loaded = True
 
+def _require_ptr(obj, expected, name):
+    if not isinstance(obj, expected):
+        raise TypeError(f'{name} must be an openmm.{expected.__name__}, got {type(obj).__name__}')
+    raw = getattr(obj, 'this', None)
+    if raw is None:
+        raise TypeError(f'{name} has no native OpenMM handle')
+    ptr = int(raw)
+    if ptr == 0:
+        raise TypeError(f'{name} has a null native OpenMM handle')
+    return ptr
+
 def NonbondedForce(force, skin=None, skin_h=None, overflow=None, window_points=None, split=None, window_shape=None):
     """an OmmNonbondedForce standing in for `force` (an openmm.NonbondedForce), copied from it in the plugin (the
     force's address handed over in a node of omm's type: no XML of its particles - 19 s of an STMV run's start).
     window_points (5, 6; 8, 10 in double), split (the ESP split's shape c) and window_shape (c1) set omm's mesh by hand
     - an expert's setting: left out, they are chosen from the Ewald error tolerance"""
-    load()
     if not isinstance(force, openmm.NonbondedForce): raise ValueError('not a NonbondedForce')
+    force_ptr = _require_ptr(force, openmm.NonbondedForce, 'force')
+    load()
     if not hasattr(force, '_omm_source'): force._omm_source = next(_sources)   # (for updateParametersInContext)
-    xml = (f'<?xml version="1.0" ?>\n<Force type="OmmNonbondedForce" version="1" ommFrom="{int(force.this)}" ommSource="{force._omm_source}"'
+    xml = (f'<?xml version="1.0" ?>\n<Force type="OmmNonbondedForce" version="1" ommFrom="{force_ptr}" ommSource="{force._omm_source}"'
            f' ommSkin="{-1 if skin is None else skin}" ommSkinH="{-1 if skin_h is None else skin_h}"'
            f' ommOverflow="{-1 if overflow is None else int(overflow)}"'
            f' ommP="{-1 if window_points is None else int(window_points)}" ommC="{-1 if split is None else split}" ommC1="{-1 if window_shape is None else window_shape}"/>')
@@ -46,11 +58,13 @@ def updateParametersInContext(force, context):
     exceptions' parameters, its offsets' scales) - the new values into the context, as NonbondedForce's own
     updateParametersInContext (the same particles and offsets' targets; exceptions may be added, removed or moved to
     other particles, which OpenMM's own refuses)"""
+    force_ptr = _require_ptr(force, openmm.NonbondedForce, 'force')
+    ctx_ptr = _require_ptr(context, openmm.Context, 'context')
     import ctypes
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
     err = ctypes.create_string_buffer(1024)
-    if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err), getattr(force, '_omm_source', 0)):
+    if lib.ommUpdateParametersInContext(ctypes.c_void_p(force_ptr), ctypes.c_void_p(ctx_ptr), err, len(err), getattr(force, '_omm_source', 0)):
         raise openmm.OpenMMException(err.value.decode())
 
 def barostat_state(context):
@@ -60,11 +74,12 @@ def barostat_state(context):
     engine's energies before and at the trial, the energy's volume term times the volume, the box before the move, the
     trial's and the one now: the diagonal then b_x, c_x, c_y; a flexible barostat's volume_scale[0] is its largest
     change of a box element, nm) - or None when the moves are OpenMM's own"""
+    ctx_ptr = _require_ptr(context, openmm.Context, 'context')
     import ctypes
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
     out = (ctypes.c_double * 35)(); err = ctypes.create_string_buffer(1024)
-    r = lib.ommBarostatState(ctypes.c_void_p(int(context.this)), out, err, len(err))
+    r = lib.ommBarostatState(ctypes.c_void_p(ctx_ptr), out, err, len(err))
     if r == 1: raise openmm.OpenMMException(err.value.decode())
     if r: return None
     return dict(tried=int(out[0]), accepted=int(out[1]), tight=int(out[2]), volume_scale=list(out[22:25]), last_accepted=bool(out[3]), last_tight=bool(out[34]), last_axis=int(out[4]),
@@ -75,22 +90,24 @@ def tune_list(context):
     a run's first graphs): after an equilibration - a system still warming or cooling moves its atoms at another pace,
     and the settings timed then are that pace's (ApoA1 begun from its benchmark structure: 1.2% slower than the settings
     timed once it had settled)"""
+    ctx_ptr = _require_ptr(context, openmm.Context, 'context')
     import ctypes
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
     err = ctypes.create_string_buffer(1024)
-    r = lib.ommTuneList(ctypes.c_void_p(int(context.this)), err, len(err))
+    r = lib.ommTuneList(ctypes.c_void_p(ctx_ptr), err, len(err))
     if r == 1: raise openmm.OpenMMException(err.value.decode())
     if r: raise openmm.OpenMMException("tune_list: the context's integrator is not omm's")
 
 def list_tuned(context):
     """False while `context`'s omm integrator is still timing its list's settings (tune_list) in the run's graphs - a
     benchmark waits for it; True once they are chosen, or where they are not timed"""
+    ctx_ptr = _require_ptr(context, openmm.Context, 'context')
     import ctypes
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
     err = ctypes.create_string_buffer(1024)
-    r = lib.ommListTuned(ctypes.c_void_p(int(context.this)), err, len(err))
+    r = lib.ommListTuned(ctypes.c_void_p(ctx_ptr), err, len(err))
     if r == 1: raise openmm.OpenMMException(err.value.decode())
     if r == 2: raise openmm.OpenMMException("list_tuned: the context's integrator is not omm's")
     return r == 0
@@ -98,11 +115,12 @@ def list_tuned(context):
 def native_loop(context):
     """whether `context`'s omm integrator runs omm-md's loop inside its graphs (LangevinMiddleIntegrator's native_loop):
     (True, '') once a graph of it has run, or (False, why not)"""
+    ctx_ptr = _require_ptr(context, openmm.Context, 'context')
     import ctypes
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
     err = ctypes.create_string_buffer(1024)
-    r = lib.ommNativeLoop(ctypes.c_void_p(int(context.this)), err, len(err))
+    r = lib.ommNativeLoop(ctypes.c_void_p(ctx_ptr), err, len(err))
     if r == 1: raise openmm.OpenMMException(err.value.decode())
     return (r == 0, err.value.decode())
 

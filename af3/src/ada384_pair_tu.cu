@@ -79,7 +79,7 @@ __device__ __forceinline__ int w9SwEmit64(int r, int col) {
 }
 __device__ __forceinline__ void w9PrefetchL2(const void* p) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-  asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+  asm volatile("prefetch.global.L2 [%0];" :: "l"(p) ADA384_SM12_CLOBBER);
 #else
   (void)p;
 #endif
@@ -112,8 +112,7 @@ __device__ __forceinline__ void w9Ldsm4(uint32_t* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_ADA384 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208
-#define W9_SM89 1
+#if ADA384_DEV_ARCH
 __device__ __forceinline__ void w9Mma8h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -133,7 +132,6 @@ __device__ __forceinline__ unsigned short w9ScalePackE4m3x2(uint32_t h2u, __half
   return d;
 }
 #else
-#define W9_SM89 0
 __device__ __forceinline__ void w9Mma8h(uint32_t*, const uint32_t*, uint32_t, uint32_t) {}
 __device__ __forceinline__ uint32_t w9F4ToE4m3(float, float, float, float) { return 0; }
 __device__ __forceinline__ unsigned short w9F2ToE4m3(float, float) { return 0; }
@@ -148,7 +146,7 @@ __device__ __forceinline__ int w9Perm16(int u) { return ((u & 6) << 1) | ((u & 8
 __device__ __forceinline__ int w9PSw64_16(int c, int r)  { return (c << 6) + (r ^ (((c >> 2) & 3) << 4)); }
 __device__ __forceinline__ int w9PSw128_16(int c, int r) { return (c << 7) + (r ^ (((c >> 2) & 7) << 4)); }
 __device__ __forceinline__ unsigned char w9BiasToE5m2Raw(float x) {
-#if W9_SM89
+#if ADA384_DEV_ARCH
   return (unsigned char)__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E5M2);
 #else
   (void)x; return 0;
@@ -179,7 +177,7 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
                          const float* __restrict__ mask, const float* __restrict__ inSc, const float* __restrict__ inOf,
                          const F8* __restrict__ WpIn, F8* __restrict__ aIn, F8* __restrict__ bIn, F8* __restrict__ t2In,
                          int n, int np, size_t cs, float alphaOut, float epsOut, float alphaIn, unsigned* ovf) {
-#if W9_SM89
+#if ADA384_DEV_ARCH
   uint32_t ovfTop = 0u;
   constexpr int C = 384, WN = 2, NTH = 256;
   extern __shared__ __align__(16) unsigned char smem[];  // 49152 B -> 2 CTAs/SM (16 warps/SM)!
@@ -503,7 +501,7 @@ triInFused8_1x128_384K(const float* __restrict__ pair, const float* __restrict__
                        const float* __restrict__ sc, const float* __restrict__ of,
                        const F8* __restrict__ Wp, F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2,
                        int n, int np, size_t cs, float alpha, const F8* __restrict__ preXn8, unsigned* ovf) {
-#if W9_SM89
+#if ADA384_DEV_ARCH
   uint32_t ovfTop = 0u;
   constexpr int C = 384;
   extern __shared__ __align__(16) unsigned char smem[];  // 98304 B (96 KB)
@@ -837,7 +835,7 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
                           const float* __restrict__ mask, const float* __restrict__ inSc, const float* __restrict__ inOf,
                           const F8* __restrict__ WpIn, F8* __restrict__ aIn, F8* __restrict__ bIn, F8* __restrict__ t2In,
                           int n, int np, size_t cs, float alphaOut, float epsOut, float alphaIn, unsigned* ovf) {
-#if W9_SM89
+#if ADA384_DEV_ARCH
   uint32_t ovfTop = 0u;
   constexpr int C = 384, NTH = 512;
   constexpr int OS_STRIDE = 392;
@@ -1437,22 +1435,27 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
                     F8* __restrict__ Vt8, F8* __restrict__ G8, F8* __restrict__ bias8,
                     size_t rl, int k0, int n, int NK, int NP_Q, int heads,
                     float alphaQkvg, float qScaleLog2e, uint32_t& ovfTop) {
-#if W9_SM89
+#if ADA384_DEV_ARCH
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int tSub = warp >> 3;        // 0..1
   const int wm4  = (warp & 7) >> 1;  // 0..3
   const int wn2  = warp & 1;         // 0..1
   const int aLoc4 = (wm4 * 32) * 64 + w9Sw64b(lane & 15, (lane >> 4) << 4);
-  uint32_t xa[2][4][4];  // Preload Xs kc=0..1 (32 regs -> <=128 regs, 0 spills!), freeing smem[0..16384)!
+  // On SM12 keep all six input tiles in shared memory. Two weight stages leave the last
+  // 16 KiB for output, avoiding 32 live input registers per thread across all six passes.
+  constexpr int STAGES = ADA384_SM12_DEV ? 2 : 3;
+  constexpr int PRELOAD = ADA384_SM12_DEV ? 0 : 2;
+  unsigned char* emit = ADA384_SM12_DEV ? smem + 81920 : smem;
+  uint32_t xa[2][4][4];
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
-    for (int kc = 0; kc < 2; ++kc) {
+    for (int kc = 0; kc < PRELOAD; ++kc) {
       w9Ldsm4(xa[mi][2 * kc],     smem + kc * 8192 + aLoc4 + mi * 1024);
       w9Ldsm4(xa[mi][2 * kc + 1], smem + kc * 8192 + (aLoc4 ^ 32) + mi * 1024);
     }
   }
-  __syncthreads();
+  if constexpr (PRELOAD != 0) { __syncthreads(); }
 
   const int wOff0 = w9Sw64b(tid >> 2, (tid & 3) << 4);
   const int bn2 = wn2 * 64 + (lane & 7) + ((lane >> 4) << 3);
@@ -1554,7 +1557,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
     }
   };
 
-  auto Wst16 = [&](int s) { return smem + 49152 + s * 16384; };  // [49152..98304): 3-stage x 16 KB
+  auto Wst16 = [&](int s) { return smem + 49152 + s * 16384; };  // 16 KiB per stage
   auto issuePairGW16 = [&](int tpI, int kcI, int st) {
     unsigned char* dst = Wst16(st);
     if (tpI < 6) {
@@ -1571,27 +1574,32 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
     w9CpCommit();
   };
   issuePairGW16(0, 0, 0);
-  issuePairGW16(0, 1, 1);
+  if constexpr (STAGES == 3) { issuePairGW16(0, 1, 1); }
 
 #pragma unroll 1
   for (int tp = 0; tp < 6; ++tp) {
     uint32_t acc[2][8][2] = {};
 #pragma unroll
     for (int kc = 0; kc < 6; ++kc) {
-      const int st = kc % 3;
-      w9CpWait<1>();
+      const int st = kc % STAGES;
+      w9CpWait<STAGES - 2>();
       __syncthreads();
+#if ADA384_SM12_DEV
+      // The last prefetch is bias tile (6, 0) into stage zero.
+      issuePairGW16(tp + (kc == 5), (kc + 1) % 6, st ^ 1);
+#else
       const int nTp = (kc < 4) ? tp : (tp + 1);
       const int nKc = (kc < 4) ? (kc + 2) : (kc - 4);
       if (nTp < 6 || (nTp == 6 && nKc == 0)) issuePairGW16(nTp, nKc, (kc + 2) % 3);
       else                                   w9CpCommit();
+#endif
       if (kc == 0 && tp == 4) {
-        storeVtHalf64(tSub, 1, smem + tSub * 8192);
+        storeVtHalf64(tSub, 1, emit + tSub * 8192);
       } else if (kc == 0 && tp == 5 && tSub == 0) {
-        storeVtHalf64(2, 1, smem);
+        storeVtHalf64(2, 1, emit);
       }
       const unsigned char* Bs = Wst16(st) + tSub * 8192;
-      if (kc < 2) {
+      if (kc < PRELOAD) {
 #pragma unroll
         for (int nj = 0; nj < 4; ++nj) {
           uint32_t bf[4];
@@ -1633,7 +1641,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
     }
     take(ovfTop, acc);
     if (tp == 3) {
-      unsigned char* myVt8K = smem + tSub * 8192;
+      unsigned char* myVt8K = emit + tSub * 8192;
       emitVtHalf64(0, acc, myVt8K);
       asm volatile("bar.sync %0, 256;" :: "r"(tSub + 1) : "memory");
       storeVtHalf64(tSub, 0, myVt8K);
@@ -1641,16 +1649,16 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
       emitVtHalf64(1, acc, myVt8K);
     } else if (tp == 4) {
       if (tSub == 1) {
-        emitQKG(9, acc, smem + 8192 + (warp - 8) * 1024);
+        emitQKG(9, acc, emit + 8192 + (warp - 8) * 1024);
       } else {
-        emitVtHalf64(0, acc, smem);
+        emitVtHalf64(0, acc, emit);
         asm volatile("barrier.sync 1, 256;" ::: "memory");
-        storeVtHalf64(2, 0, smem);
+        storeVtHalf64(2, 0, emit);
         asm volatile("barrier.sync 1, 256;" ::: "memory");
-        emitVtHalf64(1, acc, smem);
+        emitVtHalf64(1, acc, emit);
       }
     } else {
-      emitQKG(2 * tp + tSub, acc, smem + warp * 1024);
+      emitQKG(2 * tp + tSub, acc, emit + warp * 1024);
     }
   }
 
@@ -1665,7 +1673,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
     uint32_t bf[4];
     w9Ldsm4(bf, Wb + kc * 1024 + bBaseBias);
     uint32_t b0 = wn2 ? bf[2] : bf[0], b1 = wn2 ? bf[3] : bf[1];
-    if (kc < 2) {
+    if (kc < PRELOAD) {
       if (tSub == 0) w9Mma8h(bh, xa[0][2 * kc], b0, b1);
       else           w9Mma8h(bh, xa[1][2 * kc], b0, b1);
     } else {
@@ -1675,7 +1683,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
     }
     w9Ldsm4(bf, Wb + kc * 1024 + (bBaseBias ^ 32));
     b0 = wn2 ? bf[2] : bf[0]; b1 = wn2 ? bf[3] : bf[1];
-    if (kc < 2) {
+    if (kc < PRELOAD) {
       if (tSub == 0) w9Mma8h(bh, xa[0][2 * kc + 1], b0, b1);
       else           w9Mma8h(bh, xa[1][2 * kc + 1], b0, b1);
     } else {
@@ -1691,7 +1699,7 @@ w9GridQkvgBias8_128(unsigned char* smem, const F8* __restrict__ Wqkvg, const F8*
   const float kLog = W9_LOG2E / XN;
   const int h = wn2 * 8 + tig * 2;
   float s0 = __ldg(biasInv + h) * kLog, s1 = __ldg(biasInv + h + 1) * kLog;
-  unsigned char* BsOut8 = smem;  // [16 heads][128 pos] = 2048 B at smem[0..2048)
+  unsigned char* BsOut8 = emit;  // [16 heads][128 pos] = 2048 B in the output tile
   int dc0 = wm4 * 32 + tSub * 16 + g, dc1 = dc0 + 8;
   int d0 = (dc0 & ~15) + w9Perm16(dc0 & 15), d1 = (dc1 & ~15) + w9Perm16(dc1 & 15);
   bool ok0 = (k0 + dc0 < n), ok1 = (k0 + dc1 < n);
@@ -1721,7 +1729,7 @@ triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restri
                             F8* __restrict__ Q8, F8* __restrict__ K8, F8* __restrict__ Vt8, F8* __restrict__ G8,
                             F8* __restrict__ bias8, int n, int np, int NK, int NP_Q, int heads, size_t cs,
                             float alphaOut, float epsOut, float alphaQkvg, float qScaleLog2e, unsigned* ovf) {
-#if W9_SM89
+#if ADA384_DEV_ARCH
   uint32_t ovfTop = 0u;
   constexpr int C = 384, NTH = 512;
   constexpr int OS_STRIDE = 392;
@@ -1989,7 +1997,7 @@ gridOutRowColIn8_128x1_384K(const F8* __restrict__ g8Row, const F8* __restrict__
                             F8* __restrict__ Q8, F8* __restrict__ K8, F8* __restrict__ Vt8, F8* __restrict__ G8,
                             F8* __restrict__ bias8, int n, int NK, int NP_Q, int heads,
                             float alphaOut, float alphaQkvg, float qScaleLog2e, unsigned* ovf) {
-#if W9_SM89
+#if ADA384_DEV_ARCH
   uint32_t ovfTop = 0u;
   constexpr int C = 384, NTH = 512;
   constexpr int OS_STRIDE = 392;
@@ -2232,6 +2240,18 @@ gridOutRowColIn8_128x1_384K(const F8* __restrict__ g8Row, const F8* __restrict__
 #endif
 }
 
+using B16 = __nv_bfloat16;
+constexpr size_t TRI_IN_BYTES = 98304, TRI_SMALL_BYTES = 49152, PAIR_BYTES = 100352;
+#if LF_ADA384_SM12
+bool pairReady(const KernelChecks& check) {
+  return check.probe(ada384ProbeK) &&
+         check.kernel(triInFused8_1x128_384K<B16, false, true>, 512, TRI_IN_BYTES) &&
+         check.kernel(triOutInFused8_16x4_384K<B16, true>, 256, TRI_SMALL_BYTES) &&
+         check.kernel(triOutInFused8_128x1_384K<B16, true, false, false>, 512, PAIR_BYTES) &&
+         check.kernel(triOutGridRowIn8_1x128_384K<B16, true, false, false>, 512, PAIR_BYTES) &&
+         check.kernel(gridOutRowColIn8_128x1_384K<B16, true, false>, 512, PAIR_BYTES);
+}
+#else
 // (a kernel whose shared memory was refused must not be launched)
 template <class K>
 static void smem(K k, bool& done, size_t bytes) {
@@ -2241,43 +2261,53 @@ static void smem(K k, bool& done, size_t bytes) {
   }
   done = true;
 }
+#endif
 
-using B16 = __nv_bfloat16;
 void triIn(const float* pair, const float* mask, const float* sc, const float* of, const F8* W, F8* a, F8* b, F8* t2, int n, int np,
            float alpha, unsigned* ovf, cudaStream_t s) {
-  constexpr size_t bytes = 98304;
+  constexpr size_t bytes = TRI_IN_BYTES;
+#if !LF_ADA384_SM12
   static thread_local bool done = false;
   smem(triInFused8_1x128_384K<B16, false, true>, done, bytes);
+#endif
   triInFused8_1x128_384K<B16, false, true><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(pair, mask, sc, of, W, a, b, t2, n, np, (size_t)np * np, alpha, nullptr, ovf);
 }
 void triOutIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
               const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, unsigned* ovf, cudaStream_t s) {
   const size_t cs = (size_t)np * np;
   if (n <= 512) {      // (64 pairs a block, two blocks an SM: less padding on a small plane)
-    constexpr size_t bytes = 49152;
+    constexpr size_t bytes = TRI_SMALL_BYTES;
+#if !LF_ADA384_SM12
     static thread_local bool done = false;
     smem(triOutInFused8_16x4_384K<B16, true>, done, bytes);
+#endif
     triOutInFused8_16x4_384K<B16, true><<<dim3(np / 16, (np + 3) / 4), 256, bytes, s>>>(prod, prodScale, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
     return;
   }
-  constexpr size_t bytes = 100352;
+  constexpr size_t bytes = PAIR_BYTES;
+#if !LF_ADA384_SM12
   static thread_local bool done = false;
   smem(triOutInFused8_128x1_384K<B16, true, false, false>, done, bytes);
+#endif
   triOutInFused8_128x1_384K<B16, true, false, false><<<dim3((np + 127) / 128, np), 512, bytes, s>>>(prod, prodScale, cSc, cOf, Wout, t2, pair, mask, sc, of, Win, a, b, t2In, n, np, cs, alphaOut, eps, alphaIn, ovf);
 }
 void triOutRowIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
                  const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s) {
-  constexpr size_t bytes = 100352;
+  constexpr size_t bytes = PAIR_BYTES;
+#if !LF_ADA384_SM12
   static thread_local bool done = false;
   smem(triOutGridRowIn8_1x128_384K<B16, true, false, false>, done, bytes);
+#endif
   triOutGridRowIn8_1x128_384K<B16, true, false, false><<<dim3((o.NK + 127) / 128, n), 512, bytes, s>>>(prod, prodScale, cSc, cOf, Wout, t2, pair, sc, of, Wq, Wb, bInv, o.Q, o.K, o.V, o.G, o.bias,
     n, np, o.NK, o.NQ, HEADS, (size_t)np * np, alphaOut, eps, alphaQ, qScale, ovf);
 }
 void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,
                  int n, float alphaOut, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s) {
-  constexpr size_t bytes = 100352;
+  constexpr size_t bytes = PAIR_BYTES;
+#if !LF_ADA384_SM12
   static thread_local bool done = false;
   smem(gridOutRowColIn8_128x1_384K<B16, true, false>, done, bytes);
+#endif
   gridOutRowColIn8_128x1_384K<B16, true, false><<<dim3(8, (o.NK + 127) / 128, (n + 7) / 8), 512, bytes, s>>>(out, Wo, pair, sc, of, Wq, Wb, bInv, o.Q, o.K, o.V, o.G, o.bias,
     n, o.NK, o.NQ, HEADS, alphaOut, alphaQ, qScale, ovf);
 }

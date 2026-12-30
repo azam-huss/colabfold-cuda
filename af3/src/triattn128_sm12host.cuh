@@ -93,8 +93,9 @@ inline const Packed* getPacked(
 }
 
 // Run before evaluating Wh arguments, which can allocate or convert weights on a miss.
-inline bool canTryFused(const std::string& pre, int n) {
-  if (!PAIR16 || LF_PAIR_FP16 || n < 256 || n > 16383 || (ccOf() != 120 && ccOf() != 121)) return false;
+// Planning runs before runTrunk installs the active PAIR16 value.
+inline bool canTryFused(const std::string& pre, int n, bool pair16 = PAIR16) {
+  if (!pair16 || LF_PAIR_FP16 || n < 256 || n > 16383 || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Tensor() || !fp8Attn()) return false;
   return MODEL && fusedAllowed(lfmath::allowApprox(), MXFP8_MODEL) && !isExcludedPrefix(pre) && fitsSmem(SMEM_ATTN);
 }

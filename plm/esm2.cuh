@@ -27,6 +27,24 @@
 #define LF_ESM2_FLASH 0   // 1: two passes for RoPE and packing, 2: pack directly at the RoPE store
 #endif
 
+#ifndef LF_ESM2_FP8
+#define LF_ESM2_FP8 0
+#endif
+#if LF_ESM2_FP8 != 0 && LF_ESM2_FP8 != 1
+#error "LF_ESM2_FP8 must be 0 or 1"
+#endif
+#if LF_ESM2_FP8 && PLM_ESM2_OPT && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
+#define LF_ESM2_FP8_ENABLED 1
+#include <memory>
+#ifdef LF_AF3_MAIN_TU
+extern LF_TLS bool ATOM_HALF;
+#endif
+#else
+#define LF_ESM2_FP8_ENABLED 0
+#endif
+
+// Keep __LINE__ in the existing CUDA diagnostics unchanged in disabled builds.
+#line 30
 namespace esm2 {
 // a resident [in, out] int8 matrix (a blob's: a float32 scale per channel of `out` and per block of rows) expanded
 // to float16 into columns [col0, col0 + out) of a [in, ld] matrix. A row a blockIdx.y and columns across the
@@ -503,6 +521,10 @@ __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y,
 }
 
 struct Tower { int layers, C, heads, ffn; float embedScale; };
+#if LF_ESM2_FP8_ENABLED
+#include "esm2_fp8.cuh"
+#endif
+#line 506
 #if LF_PLM_PERSIST_W16_CACHE
 // Names cannot be replaced by Model::loadBundle until unload removes them. Both resident unload/park
 // and forgetDerivedWeights advance this epoch, including a reload with identical names and addresses.
@@ -518,6 +540,10 @@ struct W16Cache {
 };
 inline W16Cache& w16Cache() { static LF_TLS W16Cache cache; return cache; }
 inline void clearW16Cache() {
+#if LF_ESM2_FP8_ENABLED
+  fp8Cache().clear();
+#endif
+#line 521
   auto& c = w16Cache();
   if (!c.weights.empty()) {
     // All users are eager. Never publish a cache pointer into a CUDA graph.
@@ -558,11 +584,52 @@ inline void admitW16(bool on) {
 #endif
 }
 
+#if LF_ESM2_FP8_ENABLED
+// Check before taking any tower pointers. Count only the bytes each buffer
+// can reuse. On a tight fit, give back the previous call's excess in one sync.
+inline void trimFp8Scratch(const Tower& t, size_t rows, size_t N, bool flash, bool caller) {
+  int device;
+  if (cudaGetDevice(&device) != cudaSuccess || !esm2Fp8On(t, device)) return;
+  const size_t rc = rows * t.C * sizeof(float);
+  const std::initializer_list<ScratchUse> uses = {
+    {"esm2.x", rc}, {"esm2.qkv", 3 * rc}, {"esm2.ctx", flash ? N * sizeof(float) : rc},
+    {"esm2.h", 4 * rc}, {"esm2.xh", 2 * rc}, {"esm2.rope", N * 64 * sizeof(float)},
+    {"esm2.scores", flash ? 0 : N * N * t.heads * sizeof(float)},
+    {"plm.ids", caller ? rows * sizeof(int) : 0}, {"plm.last", caller ? rc : 0}
+  };
+  size_t bytes = fp8Headroom(t, device);
+  bool excess = false;
+  for (const auto& use : uses) {
+    bytes += use.limit;
+    if (!caller && use.name.compare(0, 4, "plm.") == 0) continue;
+    auto it = SCRATCH.find(use.name);
+    if (it != SCRATCH.end() && it->second.second > use.limit) excess = true;
+  }
+  if (!excess || roomFor(bytes, uses)) return;
+  if (caller) releaseScratch({"plm.ids", "plm.last", "esm2."});
+  else releaseScratch({"esm2."});
+}
+#endif
+#line 561
 // A later, longer group must be able to reclaim the optional cache before a mandatory buffer fails.
 // Only use the nonfatal/retry path when there is cache storage to reclaim, and never during capture.
 template<class T> inline T* cacheScratch(const std::string& name, size_t n) {
+#if LF_ESM2_FP8_ENABLED && defined(LF_EF2_BUILD)
+  // cf-plm takes IDs first. Only here are both caller buffers still dead.
+  // Total wrapped rows bound one chain's length, even for a group.
+  if (name == "plm.ids") {
+    auto it = SCRATCH.find(name);
+    if (it != SCRATCH.end() && it->second.second > n * sizeof(T) && M.has("e/esm2/embed/weights"))
+      trimFp8Scratch(tower(), n, n, false, true);
+  }
+#endif
 #if LF_PLM_PERSIST_W16_CACHE
+#if LF_ESM2_FP8_ENABLED
+  if ((w16Cache().bytes || !fp8Cache().empty()) && !capturingNow()) {
+#else
   if (w16Cache().bytes && !capturingNow()) {
+#endif
+#line 566
     if (T* p = scratch<T>(name, n, false)) return p;
     clearW16Cache();
   }
@@ -570,9 +637,42 @@ template<class T> inline T* cacheScratch(const std::string& name, size_t n) {
   return scratch<T>(name, n);
 }
 inline bool groupRoom(size_t bytes) {
+#if LF_ESM2_FP8_ENABLED
+  // esm2Group supplies a total estimate before taking any scratch. All
+  // these slots can be reused or released before the group starts.
+  const Tower t = tower();
+  int device;
+  if (cudaGetDevice(&device) == cudaSuccess && esm2Fp8On(t, device)) {
+    const std::initializer_list<ScratchUse> kSlots = {
+      "plm.ids", "plm.last", "esm2.x", "esm2.qkv", "esm2.ctx",
+      "esm2.h", "esm2.xh", "esm2.rope", "esm2.scores", "esm2.w16"
+    };
+    const size_t head = fp8Headroom(t, device);
+    const size_t need = bytes + head;
+    if (roomFor(need, kSlots)) return true;
+    size_t reclaimable = (size_t)3 * t.layers * t.C * sizeof(float);
+#if LF_PLM_PERSIST_W16_CACHE
+    reclaimable += w16Cache().bytes;
+#endif
+    if (!capturingNow() && reclaimable > 0 &&
+        roomFor(need > reclaimable ? need - reclaimable : 0, kSlots)) {
+      releaseScratch({"plm.ids", "plm.last", "esm2."});
+      releaseHalfStorage(true);
+      if (roomFor(need)) return true;
+    }
+    const size_t minFp8 = head > reclaimable ? head - reclaimable : 0;
+    if (roomFor(minFp8 + 1, kSlots)) return false;
+  }
+#endif
+#line 573
   if (roomFor(bytes)) return true;
 #if LF_PLM_PERSIST_W16_CACHE
+#if LF_ESM2_FP8_ENABLED
+  if ((w16Cache().bytes || !fp8Cache().empty()) && !capturingNow()) { clearW16Cache(); return roomFor(bytes); }
+#else
   if (w16Cache().bytes && !capturingNow()) { clearW16Cache(); return roomFor(bytes); }
+#endif
+#line 576
 #endif
   return false;
 }
@@ -654,6 +754,10 @@ inline void gemmPre(const __half* xh, const std::vector<std::string>& names, flo
                     float beta, int chains) {
   if (names.empty() || in <= 0 || out <= 0) { fprintf(stderr, "ESM2: invalid matrix shape\n"); lfExit(1); }
   __half* w = cacheScratch<__half>("esm2.w16", (size_t)in * out);
+#if LF_ESM2_FP8_ENABLED
+  if (!expandDenseParts(names, in, out, w)) {
+#endif
+#line 657
 #if LF_PLM_PERSIST_W16_CACHE
   if (w16Cache().enabled) {
     w = persistentW16(names, in, out, w);
@@ -674,6 +778,10 @@ inline void gemmPre(const __half* xh, const std::vector<std::string>& names, flo
 #if LF_PLM_PERSIST_W16_CACHE
   }
 #endif
+#if LF_ESM2_FP8_ENABLED
+  }
+#endif
+#line 677
   const float one = 1.f;
   const int stride = rows / chains;
   for (int i = 0; i < chains; ++i) {
@@ -689,6 +797,15 @@ inline const float* qkvBias(int layer, int layers, int C) {
   static LF_TLS std::vector<char> ready;
   static LF_TLS int arenaC = 0, arenaL = 0;
   static LF_TLS bool hooked = false;
+#if LF_ESM2_FP8_ENABLED
+  // The eager half fallback's bias copy can also be stale on a later record.
+  if (!layers) {
+    if (arena) { CK(lfFree(arena)); arena = nullptr; ++MEM_GEN; }
+    ready.clear(); arenaC = arenaL = 0;
+    return nullptr;
+  }
+#endif
+#line 692
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       if (arena) { CK(lfFree(arena)); arena = nullptr; ++MEM_GEN; }
@@ -712,6 +829,29 @@ inline const float* qkvBias(int layer, int layers, int C) {
   return b;
 }
 
+#if LF_ESM2_FP8_ENABLED
+inline void releaseHalfStorage(bool preserveAdmit) {
+  if (capturingNow()) return;
+  // Called before any half projection. Preserve w16Cache().admit and any cached
+  // E4M3 pack when evicting FP16 storage specifically to admit E4M3.
+  releaseScratch({"esm2.w16"});
+#if LF_PLM_PERSIST_W16_CACHE
+  auto& c = w16Cache();
+  if (!c.weights.empty()) {
+    CK(lfDeviceSynchronize());
+    for (auto& [key, p] : c.weights) CK(lfFree(p));
+    c.weights.clear(); c.bytes = 0; ++MEM_GEN;
+    if (c.generation == UINT64_MAX) { fprintf(stderr, "ESM2 weight-cache generation exhausted\n"); lfExit(1); }
+    ++c.generation;
+    if (!preserveAdmit) c.admit = false;
+  }
+#else
+  (void)preserveAdmit;
+#endif
+  qkvBias(0, 0, 0);
+}
+#endif
+#line 715
 // Equal-length chains: ids [chains, n+2] (each with BOS/EOS) -> out [chains, n, C] after the final LayerNorm, or with
 // state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
 // earlier receives the residue rows for each preceding state before the next block overwrites them.
@@ -728,6 +868,11 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
 #else
   constexpr bool useFlash = false;
 #endif
+#if LF_ESM2_FP8_ENABLED
+  // IDs and output are live now, including Chai-1's esm.ids and esm.rows.
+  if (state != 0) trimFp8Scratch(t, R, N, useFlash, false);
+#endif
+#line 731
   float* x = cacheScratch<float>("esm2.x", (size_t)R * C);
 #if !PLM_ESM2_OPT
   float* xn = cacheScratch<float>("esm2.xn", (size_t)R * C);
@@ -757,11 +902,16 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     // Preserve the exact baseline attention head-group count: whenever cached weights are held
     // and we did not already fit all heads, evict and re-measure fresh free memory (also leaving
     // admit=false for this call to avoid refill/evict churn on long chains).
+#if LF_ESM2_FP8_ENABLED
+    if (group < t.heads && (w16Cache().bytes || !fp8Cache().empty()) && !capturingNow()) {
+#else
     if (group < t.heads && w16Cache().bytes && !capturingNow()) {
+#endif
       clearW16Cache();
       group = calcGroup();
     }
 #endif
+#line 765
     S = cacheScratch<float>("esm2.scores", (size_t)group * N * N);
   }
   float2* cosSin = reinterpret_cast<float2*>(cacheScratch<float>("esm2.rope", (size_t)N * 64));
@@ -780,28 +930,66 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
                          cudaMemcpyDeviceToDevice, STREAM));
   };
   if (state == 0) { stateOut(); return; }
+#if LF_ESM2_FP8_ENABLED
+  bool persist = fp8PersistScoped();
+#if LF_PLM_PERSIST_W16_CACHE
+  persist = persist || (w16Cache().enabled && w16Cache().admit);
+#endif
+  auto fp8 = prepareFp8(t, state > 0 ? std::min(state, t.layers) : t.layers, R, chains, persist,
+                        {x, xh, qkv, ctx, h, cosSin, out, idsDevWrapped, useFlash ? ctx : S});
+#endif
+#line 783
   bool attnNormReady = false;
   bool finalDone = false;
   for (int l = 0; l < t.layers; ++l) {
     if (earlier) for (int i = 0; i < chains; ++i) earlier(l, x + ((size_t)i * N + 1) * C);
     auto weight = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
 #if PLM_ESM2_OPT
+#if LF_ESM2_FP8_ENABLED
+    auto project16 = [&] {
+#endif
+#line 789
     if (!attnNormReady) runLayerNorm(x, xh, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
     attnNormReady = false;
     gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, chains);
+#if LF_ESM2_FP8_ENABLED
+    };
+    auto attend = [&](const Fp8Layer* p, const float* sx) {
+    const float* qb = p ? nullptr : qkvBias(l, t.layers, C);
+#else
     const float* qb = qkvBias(l, t.layers, C);
+#endif
+#line 793
     // Position numbers and the softmax restart at every BOS. Reuse one chain's score buffer.
     for (int i = 0; i < chains; ++i) {
       float* qkvChain = qkv + (size_t)i * N * 3 * C;
+#if LF_ESM2_FP8_ENABLED
+      if (p) {
+        half* dst = useFlash && LF_ESM2_FLASH == 2 ? reinterpret_cast<half*>(h) : nullptr;
+        esm2QkvFp8BiasRopeK<<<dim3(N, blocks(C / 2)), 256, 0, STREAM>>>(
+            qkvChain, sx + (size_t)i * N, p->qkv.sw, p->qkv.bias, p->kb, p->vb, cosSin, dst, C);
+        fp8Check();
+      }
+#endif
+#line 796
 #if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
       if (useFlash) {
         half* packed = reinterpret_cast<half*>(h);
+#if LF_ESM2_FP8_ENABLED
+        if (!p) {
+#endif
 #if LF_ESM2_FLASH == 2
         biasRopePackK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, packed, N, t.heads, C);
 #else
         biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, N, t.heads, C);
+#endif
+#if LF_ESM2_FP8_ENABLED
+        }
+#endif
+#if LF_ESM2_FLASH != 2
         packQkvgK<<<dim3(N, (C + 511) / 512), 256, 0, STREAM>>>(qkvChain, packed, C);
 #endif
+#line 805
         // flashGrid2R accumulates QK in half even with A16=false. This
         // form uses float for both products and scales Q inside the kernel.
         flashGridHalfRun<64, 4, 48>(packed, reinterpret_cast<const half*>(ctx), 0, nullptr,
@@ -809,7 +997,14 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
         continue;
       }
 #endif
+#if LF_ESM2_FP8_ENABLED
+      if (!p) {
+#endif
       biasRopeK<<<blocks((size_t)N * t.heads * 32), 256, 0, STREAM>>>(qkvChain, qb, cosSin, N, t.heads, C);
+#if LF_ESM2_FP8_ENABLED
+      }
+#endif
+#line 813
       float* ctxChain = ctx + (size_t)i * N * C;
       // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
       for (int h0 = 0; h0 < t.heads; h0 += group) {
@@ -821,6 +1016,20 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
                                      (long long)N * N, &zero, ctxChain + o, C, 64, g));
       }
     }
+#if LF_ESM2_FP8_ENABLED
+    };
+    if (fp8) {
+      if (fp8->block(l, x, qkv, ctx, h, xh, useFlash, attend)) {
+        if (l + 1 == state) { stateOut(); return; }
+        continue;
+      }
+      fp8Cache().erase(fp8->device);
+      fp8.reset();
+    }
+    project16();
+    attend(nullptr, nullptr);
+#endif
+#line 824
     if (!useFlash) toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(ctx, xh, (size_t)R * C);
     gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
     runLayerNorm(x, xh, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")), Wf(weight("attn_out", "bias")));
@@ -845,6 +1054,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
       biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, fc2Bias, R, C);
     }
 #else
+#line 848
     const size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
     layerNormK<float><<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
     toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(xn, xh, (size_t)R * C);

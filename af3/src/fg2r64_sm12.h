@@ -15,11 +15,19 @@
 //      cp.async, overlapped cp.async Gate prefetch, 100% 0-ULP bit-exact ("Same bytes").
 //
 // Compile-time control:
-//   --define=LF_FG2R64_SM12=1 : (default) on sm_120 / sm_121 across all precision modes (0-ULP bit-exact)
-//   --define=LF_FG2R64_SM12=0 : compiled out completely
+//   --define=LF_FG2R64_SM12=1    : (default) on sm_120 / sm_121 across all precision modes (0-ULP bit-exact)
+//   --define=LF_FG2R64_SM12=0    : compiled out completely
+//   --define=LF_FG2R64_RR_SM12=1 : opt-in 0-ULP row-reuse kernels (default 0 until Linux whole-fold ABBA):
+//                                    - BK=32 (n >= 768): RR=3, MT=2, WARPS=12, ST=3 (96 KB, 12w/SM, 3x less Bias,
+//                                      3-stage cp.async pipeline + overlapped Gate prefetch)
+//                                    - BK=48 (512 <= n < 768): RR=2, MT=2, WARPS=8, ST=2 (72 KB, 8w/SM, 2x less Bias,
+//                                      2x K/V ldmatrix reuse over stock MT=1 + overlapped Gate prefetch)
 #pragma once
 #ifndef LF_FG2R64_SM12
 #define LF_FG2R64_SM12 1
+#endif
+#ifndef LF_FG2R64_RR_SM12
+#define LF_FG2R64_RR_SM12 0
 #endif
 
 #if LF_FG2R64_SM12
@@ -50,6 +58,24 @@ constexpr size_t BK32_KV_BYTES = (size_t)BK32 * D * 2;                          
 constexpr size_t BK32_STAGE = 2 * BK32_KV_BYTES + (size_t)BK32_BQ * BK32 * 2;        // 16,384 B
 constexpr size_t BK32_SMEM = 2 * BK32_STAGE;                                         // 32,768 B (32 KB)
 constexpr int BK32_MIN_N = 768;
+
+#if LF_FG2R64_RR_SM12
+// Opt-in BK=32 RR=3 3-stage tier (n >= 768): WARPS=12 (4w/row x 3 rows), MT=2, BQ=128, ST=3 -> 98,304 B (96 KB)
+constexpr int BK32_RR3 = 3;
+constexpr int BK32_RR3_WARPS = 12;
+constexpr int BK32_RR3_BQ = 128;
+constexpr size_t BK32_RR3_STAGE = (size_t)BK32_RR3 * 2 * BK32_KV_BYTES + (size_t)BK32_RR3_BQ * BK32 * 2;  // 32,768 B
+constexpr size_t BK32_RR3_SMEM = 3 * BK32_RR3_STAGE;                                                       // 98,304 B
+
+// Opt-in BK=48 RR=2 MT=2 tier (512 <= n < 768): WARPS=8 (4w/row x 2 rows), MT=2, BQ=128, ST=2 -> 73,728 B (72 KB)
+constexpr int BK48_RR2 = 2;
+constexpr int BK48_RR2_WARPS = 8;
+constexpr int BK48_RR2_MT = 2;
+constexpr int BK48_RR2_BQ = 128;
+constexpr size_t BK48_RR2_STAGE = (size_t)BK48_RR2 * 2 * BK48_KV_BYTES + (size_t)BK48_RR2_BQ * BK48 * 2;  // 36,864 B
+constexpr size_t BK48_RR2_SMEM = 2 * BK48_RR2_STAGE;                                                       // 73,728 B
+constexpr int BK48_RR2_MIN_N = 512;
+#endif
 
 // Load-time probe + dynamic SMEM configuration outside CUDA Graph capture.
 // Verifies cc in {120, 121}, per-SM SMEM >= 100 KB, and native sm_120/sm_121 device code.

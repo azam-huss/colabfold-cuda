@@ -16,6 +16,14 @@
 #ifndef LF_FG2RL2_ST3_SM12
 #define LF_FG2RL2_ST3_SM12 1
 #endif
+// Opt-in 1-CTA/SM RR=4 3-stage (512 threads = 16 warps/SM, 72 KB SMEM -> +24 KB L1 vs 2x48 KB, 0 B spills, 0-ULP bit-exact):
+// halves Bias reads (8 KB shared across 4 rows vs 2) and cuts cp.async issue count 4 -> 3/thread (1 K + 1 V + 1 B).
+#ifndef LF_FG2RL2_RR4_SM12
+#define LF_FG2RL2_RR4_SM12 0
+#endif
+#ifndef LF_FG2RL2_RR4_MIN_N
+#define LF_FG2RL2_RR4_MIN_N 900
+#endif
 #ifndef LF_FG2RL2_ST3_SM89
 #define LF_FG2RL2_ST3_SM89 1
 #endif
@@ -59,5 +67,24 @@ void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat1
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                 int sw, unsigned* pvOvf, cudaStream_t stream);
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+constexpr int RR4 = 4;
+constexpr size_t STAGE_RR4 = (size_t)RR4 * 2 * BK * 32 * 2 + (size_t)BQ * LDB * 2;  // 24,576 B
+constexpr size_t SMEM_RR4 = 3 * STAGE_RR4;                                           // 73,728 B (1 CTA/SM)
+static_assert(SMEM_RR4 == 73728 && SMEM_RR4 + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
+static_assert((size_t)WARPS * RR4 * 16 * 64 <= SMEM_RR4, "epilogue Os fits stages");
+
+bool readyRR4();
+
+void launchHalfRR4(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
+                   int n, int heads, float scale, const float* qBias, size_t rows,
+                   size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                   int sw, unsigned* pvOvf, cudaStream_t stream);
+
+void launchBf16RR4(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                   int n, int heads, float scale, const float* qBias, size_t rows,
+                   size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                   int sw, unsigned* pvOvf, cudaStream_t stream);
+#endif
 }  // namespace fg2rl2
 #endif

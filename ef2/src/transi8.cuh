@@ -1,3 +1,6 @@
+#ifndef LF_TI8F_SM89
+#define LF_TI8F_SM89 0
+#endif
 // The pair transition's widening on an Ampere card's INT8 tensor cores (mma.sync m16n8k32 s8, sm_80 on): gated[r] =
 // SwiGLU(LN(x[r]) W1). An A100 has no FP8 tensor instruction, but its integer one runs at twice the f16 rate (measured
 // here, registers only: 620 TOP/s against 310 TFLOP/s) - this card's form of the trade transf8.cuh makes on e4m3.
@@ -387,6 +390,28 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
     if (warp * 16 / XR == rd) {
       const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
       const half* rb = ra + 8 * LDX;
+#if LF_TI8F_SM89
+      auto absMax4U = [](const half* p) -> uint32_t {
+        uint2 v = *reinterpret_cast<const uint2*>(p);
+        uint32_t a = v.x & 0x7fff7fffu, b = v.y & 0x7fff7fffu;
+        return max(max(a & 0xffffu, a >> 16), max(b & 0xffffu, b >> 16));
+      };
+      uint32_t uma = 0u, umb = 0u;
+#pragma unroll
+      for (int ks = 0; ks < C / 32; ++ks) {
+        int k = ks * 32 + tig * 4;
+        uma = max(uma, max(absMax4U(ra + k), absMax4U(ra + k + 16)));
+        umb = max(umb, max(absMax4U(rb + k), absMax4U(rb + k + 16)));
+      }
+      uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
+      umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
+      const bool badA = uma >= 0x7c00u, badB = umb >= 0x7c00u;
+      const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
+      const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
+      const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
+      invA = badA ? __int_as_float(0x7fc00000) : ma * (1.f / 127.f);
+      invB = badB ? __int_as_float(0x7fc00000) : mb * (1.f / 127.f);
+#else
       float ma = 0.f, mb = 0.f;
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
@@ -398,6 +423,7 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
       mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
       const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
       invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
+#endif
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
@@ -511,6 +537,20 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
 // W1 [C][2I] f16 and W2 [I][C] f16 into the kernel's chunks, on the device: once a weight
 __global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
   const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
+#if LF_TI8F_SM89
+  __shared__ uint32_t mx_[C];
+  const half wh = w1h[(size_t)k * 2 * I + col];
+  const float w = __half2float(wh);
+  mx_[k] = (uint32_t)__half_as_ushort(wh) & 0x7fffu;
+  __syncthreads();
+  for (int s = C; s > 1;) { const int hh = (s + 1) / 2; if (k < s - hh) mx_[k] = max(mx_[k], mx_[k + hh]); __syncthreads(); s = hh; }      // (any C: a halving that keeps the odd one)
+  const bool bad = mx_[0] >= 0x7c00u;
+  const float mx = bad ? 0.f : __half2float(__ushort_as_half((unsigned short)mx_[0]));
+  const float sc = mx > 0.f ? 127.f / mx : 0.f;
+  unsigned char* ch = q + (size_t)j * CHUNK;
+  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = bad ? __int_as_float(0x7fc00000) : mx / 127.f;
+#else
   __shared__ float mx_[C];
   const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
   mx_[k] = fabsf(w);
@@ -520,6 +560,7 @@ __global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict_
   unsigned char* ch = q + (size_t)j * CHUNK;
   ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = mx / 127.f;
+#endif
 }
 __global__ void packW2K(const half* __restrict__ w2h, unsigned char* __restrict__ q, int I) {
   const int i = blockIdx.x, n = threadIdx.x;                               // hidden row i, output column n
@@ -531,8 +572,20 @@ inline void pack(const half* w1h, const half* w2h, unsigned char* q, int I) {
   packW1K<<<2 * I, C, 0, STREAM>>>(w1h, q, I);
   packW2K<<<I, C, 0, STREAM>>>(w2h, q, I);
 }
+#if LF_TI8F_SM89
+template <class PT> inline bool& smemPrimed() { static LF_TLS bool primed = false; return primed; }
+template <class PT> inline void primeSmem() {
+  constexpr int bytes = (int)smem();
+  bool& p = smemPrimed<PT>();
+  if (!p) { smemAttr((transitionI8K<PT>), bytes); p = true; }
+}
+#endif
 template <class PT> inline void run(float* x, const float* lnScale, const float* lnOffset, const unsigned char* Wq, size_t rows, int I, float* dst = nullptr) {
+#if LF_TI8F_SM89
+  bool& attr = smemPrimed<PT>();
+#else
   static LF_TLS bool attr = false;
+#endif
   if (!attr) { smemAttr((transitionI8K<PT>), (int)smem()); attr = true; }
   transitionI8K<PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem(), STREAM>>>(x, dst ? dst : x, lnScale, lnOffset, Wq, rows, I);
 }

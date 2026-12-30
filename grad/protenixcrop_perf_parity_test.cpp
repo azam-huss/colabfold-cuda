@@ -405,6 +405,51 @@ int main(int argc, char** argv) {
     assertCropParity("unresolved_tie_at_limit", tieTok, 2, {1}, 323, 1);
   }
 
+  // 3. Dense-grid float32 cell-rounding witnesses (negative ox + ref just below 16*k, and visitB boundary/sub-boundary).
+  {
+    const float w1 = std::nextafter(16.0f, 0.0f);
+    const float w2 = -1e-7f;
+    const float w3 = 15.99995f;
+    const float w4 = -1e-30f;
+    const float mins[] = {-1000.0f, -512.0f, -16.0f};
+    const float refs[] = {w1, w2, w3, w4};
+    for (float lo : mins) {
+      for (float hi : refs) {
+        for (int axis = 0; axis < 3; ++axis) {
+          auto makePt = [&](float v, float other = 0.0f) {
+            std::array<float, 3> c = {other, other, other};
+            c[axis] = v;
+            return c;
+          };
+          std::vector<pxcrop::Token> tok = {
+              {0, makePt(lo), true, 0, 4},
+              {0, makePt(hi), true, 1, 4},
+              {1, makePt(hi + 0.5f), true, 2, 4},
+              {1, makePt(hi - 14.5f), true, 3, 4},
+              {1, makePt(lo - 14.5f), true, 4, 4},
+              {1, makePt(lo - 16.5f), true, 5, 4},
+              {1, makePt(hi + 16.5f), true, 6, 4},
+              {1, makePt(std::nextafter(16.0f, 0.0f)), true, 7, 4},
+              {1, makePt(16.0f), true, 8, 4},
+              {1, makePt(-1e-7f), true, 9, 4},
+          };
+          assertCropParity("dense_grid_cell_rounding_witness", tok, 4, {0}, 654321, 2);
+          // Also flip ref chains so the witness token is the query (visitB) while chain 0 is in refRes.
+          assertCropParity("dense_grid_visitB_rounding_witness", tok, 4, {1}, 654322, 2);
+        }
+      }
+    }
+    // Exact spread [-1000.0f, 15.99995f] with ref at both extremes and partner within 15 A of 15.99995f.
+    std::vector<pxcrop::Token> spread = {
+        {0, {-1000.0f, -1000.0f, -1000.0f}, true, 0, 4},
+        {0, {15.99995f, 15.99995f, 15.99995f}, true, 1, 4},
+        {1, {16.0f, 15.99995f, 15.99995f}, true, 2, 4},
+        {1, {std::nextafter(16.0f, 0.0f), 15.99995f, 15.99995f}, true, 3, 4},
+        {1, {-1000.0f - 14.0f, -1000.0f, -1000.0f}, true, 4, 4},
+    };
+    assertCropParity("dense_grid_spread_neg1000_15_99995", spread, 3, {0}, 654323, 2);
+  }
+
   std::printf("Running 600 randomized multi-chain + ligand + metal differential tests across all 3 methods...\n");
   for (int i = 0; i < 200; ++i) {
     const int nCh = 1 + (i % 8);

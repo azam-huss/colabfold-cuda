@@ -12,6 +12,12 @@
 #include "fp8pair.h"
 #include "../../af3/src/fp8smem.cuh"
 
+#ifndef LF_AF2_FP8PAIR_MX8_SM12
+#define LF_AF2_FP8PAIR_MX8_SM12 0
+#endif
+#ifndef LF_SM12_MX8_UNIT_MMA
+#define LF_SM12_MX8_UNIT_MMA LF_AF2_FP8PAIR_MX8_SM12
+#endif
 #include "../../af3/src/fp8kern.cuh"
 namespace f8p {
 using namespace f8k;

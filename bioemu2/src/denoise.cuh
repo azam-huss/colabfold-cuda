@@ -193,7 +193,10 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   const std::string tb = SM + "layers/token_block/attention/pair_bias_attn/";
   const std::string sc = SM + "single_conditioner/";
   const int Ca = dimP(af + "proj_atom_continuous/weight", 0);
-  d.layers = dimP(ab + "proj_z/weight", 0);
+  d.layers = metaIntSafe(SCOPE + ab + "proj_z/weight#0", "BioEmu2");
+  if (d.layers <= 0 || d.layers > 16)
+    lfFailJob("BioEmu2: invalid denoiser layer count " + std::to_string(d.layers) + " (requires 1..16)");
+  validateS2QMixerWeights(SM + "layers/coupling/s_to_q_mixer/", d.layers);
   const int Ha = dimP(ab + "proj_z/weight", 1), Ht = dimP(tb + "proj_z/weight", 1);
   const int Dt = dimP(sc + "single_embed/weight", 0), Wi = Cs + Si;
   const size_t wb = (size_t)N * WK * Ha, tbn = (size_t)Ht * Pn;

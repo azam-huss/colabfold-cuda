@@ -51,13 +51,17 @@ static bool deviceSupportsFlash80() {
     return false;
   }
   const int cc = major * 10 + minor;
-  if (cc < 80 || cc >= 89) return false;
+#ifndef LF_GRAD_FLASH80_MAX_CC
+#define LF_GRAD_FLASH80_MAX_CC 89
+#endif
+  constexpr int maxCc = LF_GRAD_FLASH80_MAX_CC;
+  if (cc < 80 || cc >= maxCc) return false;
   cudaFuncAttributes fa{};
   if (cudaFuncGetAttributes(&fa, flash::gridFwdBf80K<8>) != cudaSuccess) {
     cudaGetLastError();
     return false;
   }
-  return fa.ptxVersion >= 80 && fa.ptxVersion < 89;
+  return fa.ptxVersion >= 80 && fa.ptxVersion < maxCc;
 }
 
 static int rangeChecks() {

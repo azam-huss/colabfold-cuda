@@ -83,13 +83,14 @@ class _FakeAtom:
 
 
 class _FakeResidue(list):
-    def __init__(self, name, atoms, subchain="A", seqid=1, label_seq=1, entity_type=2):
+    def __init__(self, name, atoms, subchain="A", seqid=1, label_seq=1, entity_type=2, entity_id="1"):
         super().__init__(atoms)
         self.name = name
         self.subchain = subchain
         self.seqid = seqid
         self.label_seq = label_seq
         self.entity_type = entity_type
+        self.entity_id = entity_id
 
 
 class _FakeSubchain(list):
@@ -152,34 +153,40 @@ class TestMakeOf3ExampleGuards(unittest.TestCase):
     def setUpClass(cls):
         cls.ex = _load_example(GRAD_DIR)
 
-    def _run_example_stub(self, resolution, dates, rcsb_templates=False):
+    def _run_example_stub(self, resolution, dates, rcsb_templates=False, filename="1tst.cif", methods=None,
+                          extra_args=(), subchains=None, entities=None, ent_by_sub=None):
         with tempfile.TemporaryDirectory() as tmp:
-            cif = os.path.join(tmp, "1tst.cif")
+            cif = os.path.join(tmp, filename)
             open(cif, "w").close()
             out = os.path.join(tmp, "out")
-            res = _FakeResidue("LIG", [_FakeAtom("C1", 0.0, 0.0, 0.0), _FakeAtom("C2", 1.5, 0.0, 0.0)])
-            sub = _FakeSubchain("A", [res])
-            ent = types.SimpleNamespace(
-                name="1",
-                entity_type=self.ex.gemmi.EntityType.NonPolymer,
-                polymer_type=None,
-                full_sequence=[],
-            )
-            st = _FakeStructure(resolution=resolution, subchains=[sub], entities=[ent])
-            st._ent_by_sub["A"] = ent
-            block = _FakeBlock(dates=dates, methods=["X-RAY DIFFRACTION"])
+            if subchains is None:
+                res = _FakeResidue("LIG", [_FakeAtom("C1", 0.0, 0.0, 0.0), _FakeAtom("C2", 1.5, 0.0, 0.0)])
+                sub = _FakeSubchain("A", [res])
+                ent = types.SimpleNamespace(
+                    name="1",
+                    entity_type=self.ex.gemmi.EntityType.NonPolymer,
+                    polymer_type=None,
+                    full_sequence=[],
+                )
+                subchains = [sub]
+                entities = [ent]
+                ent_by_sub = {"A": ent}
+            st = _FakeStructure(resolution=resolution, subchains=subchains, entities=entities)
+            st._ent_by_sub.update(ent_by_sub or {})
+            block = _FakeBlock(dates=dates, methods=["X-RAY DIFFRACTION"] if methods is None else methods)
 
             def fake_run(cmd, **_kw):
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            argv = ["make_of3_example.py", cif, out, "--whole", f"--ccd={os.path.join(tmp, 'missing.cif')}"]
+            argv = ["make_of3_example.py", cif, out, "--whole", f"--ccd={os.path.join(tmp, 'missing.cif')}", *extra_args]
             if rcsb_templates:
                 argv.append("--rcsb-templates")
             with mock.patch.object(self.ex.gemmi, "read_structure", return_value=st), \
-                 mock.patch.object(self.ex.gemmi.cif, "read", return_value=_FakeDoc(block)), \
+                 mock.patch.object(self.ex.gemmi.cif, "read", return_value=_FakeDoc(block)) as cif_read, \
                  mock.patch.object(self.ex.subprocess, "run", side_effect=fake_run), \
                  mock.patch.object(sys, "argv", argv):
                 self.ex.main()
+            self._last_cif_read_calls = cif_read.call_count
             with open(os.path.join(out, "example.txt")) as f:
                 return f.read()
 
@@ -209,6 +216,101 @@ class TestMakeOf3ExampleGuards(unittest.TestCase):
             self.assertNotIn("resolution=", line, f"emitted resolution= for {bad_res}: {line}")
         good_line = self._run_example_stub(resolution=2.15, dates=["2020-05-10"])
         self.assertIn("resolution=2.15", good_line)
+
+    def test_pdb_gz_and_ent_gz_skip_cif_read_and_reject_rcsb_templates(self):
+        for fname in ("afdb.pdb", "afdb.ent", "afdb.pdb.gz", "afdb.ent.gz", "AFDB.PDB.GZ", "AFDB.ENT.GZ"):
+            with self.subTest(fname=fname):
+                self.assertFalse(self.ex.is_cif_path(fname))
+                res = _FakeResidue(
+                    "ALA",
+                    [_FakeAtom("CA", 0.0, 0.0, 0.0)],
+                    entity_type=self.ex.gemmi.EntityType.Polymer,
+                    entity_id="1",
+                )
+                sub = _FakeSubchain("A", [res])
+                ent = types.SimpleNamespace(
+                    name="1",
+                    entity_type=self.ex.gemmi.EntityType.Polymer,
+                    polymer_type=self.ex.gemmi.PolymerType.PeptideL,
+                    full_sequence=[],
+                )
+                line = self._run_example_stub(
+                    resolution=None,
+                    dates=[],
+                    filename=fname,
+                    extra_args=("--distillation=afdb",),
+                    subchains=[sub],
+                    entities=[ent],
+                    ent_by_sub={"A": ent},
+                )
+                self.assertEqual(self._last_cif_read_calls, 0)
+                self.assertIn("set=afdb", line)
+
+                with self.assertRaises(SystemExit) as ctx:
+                    self._run_example_stub(
+                        resolution=2.0,
+                        dates=[],
+                        filename=fname,
+                        rcsb_templates=True,
+                        subchains=[sub],
+                        entities=[ent],
+                        ent_by_sub={"A": ent},
+                    )
+                self.assertIn("requires an mmCIF", str(ctx.exception))
+
+    def test_sanitize_method_handles_nulls_quotes_and_whitespace(self):
+        for raw, want in (
+            (["X-RAY DIFFRACTION"], "x-ray_diffraction"),
+            (["'X-RAY DIFFRACTION'"], "x-ray_diffraction"),
+            ([";\nX-RAY\tDIFFRACTION\n;"], "x-ray_diffraction"),
+            (["'  ELECTRON\r\n  MICROSCOPY '"], "electron_microscopy"),
+            (["?", "SOLUTION NMR"], "solution_nmr"),
+            (["?"], ""),
+            (["."], ""),
+            (["'?'"], ""),
+            (["   "], ""),
+            ([], ""),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.ex.sanitize_method(raw), want)
+
+        # Verify example.txt stays a single line with no split tokens from method.
+        text = self._run_example_stub(resolution=2.0, dates=["2020-05-10"], methods=[";\nX-RAY\t\nDIFFRACTION\n;"])
+        self.assertEqual(len(text.strip().splitlines()), 1)
+        self.assertIn("method=x-ray_diffraction", text)
+        text_null = self._run_example_stub(resolution=2.0, dates=["2020-05-10"], methods=["?"])
+        self.assertNotIn("method=", text_null)
+
+    def test_empty_subchain_and_missing_entity_subchain_do_not_crash(self):
+        empty_sub = _FakeSubchain("W", [])
+        res = _FakeResidue(
+            "ALA",
+            [_FakeAtom("CA", 0.0, 0.0, 0.0)],
+            entity_type=self.ex.gemmi.EntityType.Polymer,
+            entity_id="2",
+        )
+        poly_sub = _FakeSubchain("A", [res])
+        orphan_ent = types.SimpleNamespace(
+            name="1",
+            entity_type=self.ex.gemmi.EntityType.Polymer,
+            polymer_type=self.ex.gemmi.PolymerType.PeptideL,
+            full_sequence=[],
+        )
+        real_ent = types.SimpleNamespace(
+            name="2",
+            entity_type=self.ex.gemmi.EntityType.Polymer,
+            polymer_type=self.ex.gemmi.PolymerType.PeptideL,
+            full_sequence=[],
+        )
+        line = self._run_example_stub(
+            resolution=2.0,
+            dates=[],
+            filename="model.pdb",
+            subchains=[empty_sub, poly_sub],
+            entities=[orphan_ent, real_ent],
+            ent_by_sub={"A": real_ent},
+        )
+        self.assertIn("set=pdb", line)
 
 
 if __name__ == "__main__":

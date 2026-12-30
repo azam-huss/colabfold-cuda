@@ -16,18 +16,36 @@ __global__ void gatherQueries(const Row* rows, const float* states, float* selec
   selected[i] = rows[row].valid ? states[row*1024 + i%1024] : 0.f;
 }
 
-__global__ void nearestCode(const float* z, const float* book, int* ids) {
+__global__ void nearestCode(const float* __restrict__ z, const float* __restrict__ book, int* __restrict__ ids) {
+  __shared__ __align__(16) float q[128];
   __shared__ float errors[256];
   __shared__ int best[256];
   int tx = threadIdx.x;
+  for (int d = tx; d < 128; d += blockDim.x) q[d] = z[(size_t)blockIdx.x * 128 + d];
+  __syncthreads();
   float err = INFINITY;
   int id = 0;
-  // Each thread compares complete vectors. One block owns one query.
+  const bool aligned = (((uintptr_t)book) & 15) == 0;
+  // Each thread compares complete vectors in exact d = 0..127 order. One block owns one query.
   for (int i = tx; i < 4096; i += blockDim.x) {
-    float sum = 0;
-    for (int d = 0; d < 128; ++d) {
-      float diff = z[blockIdx.x*128 + d] - book[i*128 + d];
-      sum += diff*diff;
+    float sum = 0.f;
+    if (aligned) {
+      const float4* b4 = reinterpret_cast<const float4*>(book + (size_t)i * 128);
+      const float4* q4 = reinterpret_cast<const float4*>(q);
+      #pragma unroll 4
+      for (int d = 0; d < 32; ++d) {
+        float4 bv = __ldg(b4 + d);
+        float4 qv = q4[d];
+        float d0 = qv.x - bv.x; sum += d0 * d0;
+        float d1 = qv.y - bv.y; sum += d1 * d1;
+        float d2 = qv.z - bv.z; sum += d2 * d2;
+        float d3 = qv.w - bv.w; sum += d3 * d3;
+      }
+    } else {
+      for (int d = 0; d < 128; ++d) {
+        float diff = q[d] - book[(size_t)i * 128 + d];
+        sum += diff * diff;
+      }
     }
     if (sum < err) { err = sum; id = i; }
   }

@@ -81,6 +81,28 @@ class FastccKernelsTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "cannot identify CUDA target"):
             counts([("unknown", b"A", b"1")])
 
+    def test_by_cubin_keeps_constants_with_code_but_ignores_order(self):
+        mod = load_mod()
+        a, b = (".text.a", 1, b"A"), (".text.b", 1, b"B")
+        x, y = (".nv.constant3", 1, b"1"), (".nv.constant3", 1, b"2")
+
+        def compare(other, *flags):
+            images = iter([[(a, x), (b, y)], other])
+
+            def extract(cmd, cwd=None, **kw):
+                for i, sections in enumerate(next(images)):
+                    (Path(cwd) / f"test.{i}.sm_89.cubin").write_bytes(make_elf64(sections))
+
+            with mock.patch.object(mod.subprocess, "run", side_effect=extract), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return mod.main([*flags, "a", "b"])
+
+        self.assertEqual(compare([(a, y), (b, x)]), 0)
+        self.assertEqual(compare([(a, y), (b, x)], "--by-cubin"), 1)
+        self.assertEqual(compare([(y, b), (x, a)], "--by-cubin"), 0)
+        self.assertEqual(compare([(a, b, x, y)]), 0)
+        self.assertEqual(compare([(a, b, x, y)], "--by-cubin"), 1)
+
     def test_empty_cubins_fail_closed_instead_of_exiting_zero(self):
         mod = load_mod()
         with tempfile.TemporaryDirectory() as td:

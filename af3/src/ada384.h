@@ -1,4 +1,4 @@
-// The 384-channel pair block (OpenDDE) on an L40S in 8 bits: ada384_{pair,trans,attn}_tu.cu, run by ada384.cuh
+// The 384-channel pair block (OpenDDE) in 8 bits (Ada and opt-in SM12): ada384_{pair,trans,attn}_tu.cu, run by ada384.cuh
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +12,54 @@
 #ifndef LF_ADA384
 #define LF_ADA384 1      // 0: the pair's updates one by one (pairtrack.cuh)
 #endif
+#ifndef LF_ADA384_SM12
+#define LF_ADA384_SM12 0
+#endif
+#if LF_ADA384_SM12 < 0 || LF_ADA384_SM12 > 1
+#error "LF_ADA384_SM12 must be 0 or 1"
+#endif
+#if LF_ADA384_SM12 && defined(LF_AF3_MAIN_TU)
+#include <mutex>
+#include <string>
+#endif
 namespace ada384 {
+#if LF_ADA384_SM12
+inline bool checked(cudaError_t e) {
+  if (e == cudaSuccess) return true;
+  (void)cudaGetLastError();
+  return false;
+}
+
+// Called under the readiness lock, before any pack or launch. Each unit has its own image.
+struct KernelChecks {
+  int cc, maxSmem;
+  template <class K> bool probe(K k) const {
+    cudaFuncAttributes a{};
+    return checked(cudaFuncGetAttributes(&a, k)) && a.binaryVersion == cc && a.ptxVersion >= cc && a.maxThreadsPerBlock == 32;
+  }
+  template <class K> bool kernel(K k, int threads, int dyn = 0) const {
+    cudaFuncAttributes a{};
+    if (!checked(cudaFuncGetAttributes(&a, k)) || a.binaryVersion != cc || a.ptxVersion < cc ||
+        a.numRegs <= 4 || a.maxThreadsPerBlock < threads ||
+        dyn > maxSmem || a.sharedSizeBytes > (size_t)(maxSmem - dyn)) return false;
+    if (dyn && (!checked(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn)) ||
+                !checked(cudaFuncGetAttributes(&a, k)))) return false;
+    return a.maxDynamicSharedSizeBytes >= dyn;
+  }
+};
+bool attnReady(const KernelChecks& check);
+bool pairReady(const KernelChecks& check);
+bool transReady(const KernelChecks& check);
+#if defined(LF_AF3_MAIN_TU) && LF_ADA384 && !LF_PAIR_FP16
+inline bool ready(int cc = 0);
+inline bool captureReady(const std::string& pre, int n, bool pending);
+struct PackRelease {
+  int previous = -1;
+  PackRelease();
+  ~PackRelease();
+};
+#endif
+#endif
 using half = __half;
 using F8 = __nv_fp8_e4m3;
 constexpr int C = 384, HEADS = 12;

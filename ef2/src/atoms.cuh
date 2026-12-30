@@ -499,10 +499,14 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
     if (ctxh) ctxh += s * (size_t)A0 * C;
     if (ctx) ctx += s * (size_t)A0 * C;
   }
+#ifndef LF_EF2_SWA_SWZ64_FIX
+#define LF_EF2_SWA_SWZ64_FIX 1
+#endif
   int atoms[COPIES];
   #pragma unroll
   for (int i = 0; i < COPIES; ++i) {
-    int key = (i * WARPS + warp) * 8 + g, c = tig * 8, cs = c ^ ((key & 3) * 8);
+    int key = (i * WARPS + warp) * 8 + g, c = tig * 8;
+    int cs = c ^ ((LF_EF2_SWA_SWZ64_FIX ? ((key >> 1) & 3) : (key & 3)) * 8);
     bool live = (key < staged);
     int atom = live ? __ldg(valid + base + key) : -1;
     atoms[i] = atom;
@@ -513,7 +517,8 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
 #endif
   #pragma unroll
   for (int i = 0; i < COPIES; ++i) {
-    int key = (i * WARPS + warp) * 8 + g, c = tig * 8, cs = c ^ ((key & 3) * 8);
+    int key = (i * WARPS + warp) * 8 + g, c = tig * 8;
+    int cs = c ^ ((LF_EF2_SWA_SWZ64_FIX ? ((key >> 1) & 3) : (key & 3)) * 8);
     bool live = (atoms[i] >= 0);
     swaCpAsync16(Vs + key * 32 + cs, qkv16 + ((size_t)(live ? atoms[i] : 0) * 3 + 2) * C + head * 32 + c, live);
   }
@@ -543,12 +548,13 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
   // so even a non-finite V outside the original window cannot enter the product.
   auto slot = [&](int k) { return WARPS == 4 && first == 0 && k >= nKeys ? 128 : k; };
   uint32_t kb[2][4];
-  swaLdsm4(kb[0], Kw + (lane & 7) * 32 + ((lane >> 3) ^ (lane & 3)) * 8);
+  const int swL = LF_EF2_SWA_SWZ64_FIX ? ((lane >> 1) & 3) : (lane & 3);
+  swaLdsm4(kb[0], Kw + (lane & 7) * 32 + ((lane >> 3) ^ swL) * 8);
   #pragma unroll
   for (int nt = 0; nt < SWA_MMA_KT / 8; ++nt) {
     const int cur = nt & 1;
     if (nt + 1 < SWA_MMA_KT / 8)
-      swaLdsm4(kb[cur ^ 1], Kw + (slot((nt + 1) * 8) + (lane & 7)) * 32 + ((lane >> 3) ^ (lane & 3)) * 8);
+      swaLdsm4(kb[cur ^ 1], Kw + (slot((nt + 1) * 8) + (lane & 7)) * 32 + ((lane >> 3) ^ swL) * 8);
     sv[nt][0] = sv[nt][1] = sv[nt][2] = sv[nt][3] = 0.f;
     swaMma16816<BF16>(sv[nt], qa[0], kb[cur][0], kb[cur][1]);
     swaMma16816<BF16>(sv[nt], qa[1], kb[cur][2], kb[cur][3]);
@@ -599,14 +605,14 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
   if constexpr (WARPS == 1) __syncwarp(); else __syncthreads();
   float o[4][4] = {};
   uint32_t vb0[2][4], vb1[2][4];
-  swaLdsm4t(vb0[0], Vw + (((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ (lane & 3)) * 8);
-  swaLdsm4t(vb1[0], Vw + (((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+  swaLdsm4t(vb0[0], Vw + (((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ swL) * 8);
+  swaLdsm4t(vb1[0], Vw + (((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((2 + (lane >> 4)) ^ swL) * 8);
   #pragma unroll
   for (int t = 0; t < SWA_MMA_KT / 16; ++t) {
     const int cur = t & 1;
     if (t + 1 < SWA_MMA_KT / 16) {
-      swaLdsm4t(vb0[cur ^ 1], Vw + (slot((t + 1) * 16) + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ (lane & 3)) * 8);
-      swaLdsm4t(vb1[cur ^ 1], Vw + (slot((t + 1) * 16) + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      swaLdsm4t(vb0[cur ^ 1], Vw + (slot((t + 1) * 16) + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ swL) * 8);
+      swaLdsm4t(vb1[cur ^ 1], Vw + (slot((t + 1) * 16) + ((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((2 + (lane >> 4)) ^ swL) * 8);
     }
     const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
     swaMma16816<BF16>(o[0], pa, vb0[cur][0], vb0[cur][1]);

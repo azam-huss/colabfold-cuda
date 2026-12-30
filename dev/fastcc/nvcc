@@ -30,7 +30,7 @@ EXACT_THROUGH = {
     '--resource-usage', '-res-usage',
 }
 PREFIX_THROUGH = (
-    '-include', '--pre-include', '-isystem', '-iquote', '-idirafter', '--include-path',
+    '-include', '--pre-include', '-isystem', '--system-include', '-iquote', '-idirafter', '--include-path',
     '-optf', '--options-file', '@',
     '-ccbin', '--compiler-bindir',
     '-Xcompiler', '--compiler-options', '-Xpreprocessor', '--preprocessor-options',
@@ -70,6 +70,10 @@ while todo:
             filter_lf = False
         else:
             lf_names.update(re.findall(rb'\bLF_\w+\b', joined))
+    if re.search(
+        rb'(?:\*/[ \t]*(?:#|%:)|^[ \t]*%:|^[ \t]*#[ \t]*/\*[\s\S]*?\*/)(?:[ \t]|/\*[\s\S]*?\*/)*include(?:_next)?\b',
+        joined, re.M):
+        through()
     for m in re.finditer(rb'^[ \t]*#[ \t]*include(?:_next)?\b[ \t]*(.*)$', joined, re.M):
         q = re.match(rb'(["<])([^">]+)[">]', m[1])
         if not q: through()
@@ -98,7 +102,9 @@ for c in ([real, '--version'], ['g++', '--version']):
     h.update(vr.stdout + b'\0')
 for k in sorted(os.environ):
     if k.startswith(('NVCC_', 'CPATH', 'CPLUS_INCLUDE', 'C_INCLUDE')): h.update(f'{k}={os.environ[k]}\0'.encode())
-h.update('\0'.join([os.path.relpath(os.getcwd(), root)] + [rel(os.path.realpath(a)) if a == srcs[0] else a.replace(root, '@') for a in args if counts(a)]).encode())
+root_re = re.compile(r'(^|^-I|[=:"\'])' + re.escape(root) + r'(?=$|' + re.escape(os.sep) + r')')
+norm_arg = lambda a: root_re.sub(r'\1@', a)
+h.update('\0'.join([os.path.relpath(os.getcwd(), root)] + [rel(os.path.realpath(a)) if a == srcs[0] else norm_arg(a) for a in args if counts(a)]).encode())
 for f in sorted(seen, key=rel): h.update(f'\0{rel(f)} {seen[f]}'.encode())
 obj = os.path.join(cache, os.path.basename(src)[:-3] + '-' + h.hexdigest()[:32] + '.o')
 def note(w): print(f'fastcc {w} {os.path.basename(src)}', flush=True)

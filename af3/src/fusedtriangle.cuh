@@ -1942,7 +1942,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 // already take, extended to PT = __nv_bfloat16. Only when LF_ACC16 is off: that switch
 // halves the accumulator to two half2 words, which is the real reason bf16 was excluded.
 #ifndef LF_GOUT_M8_BF16
-#define LF_GOUT_M8_BF16 0
+#define LF_GOUT_M8_BF16 1
 #endif
 
 template <int C, int WD, int WARPS, class PT = float, int WQ = 1,

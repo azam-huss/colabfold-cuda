@@ -56,6 +56,7 @@
 #include <random>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
 #include "../af3/src/sampler.cuh"
@@ -527,11 +528,39 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   o.featureWidth = e.featureWidth;
   const int m = (int)keep.size(), D = e.dense;
   o.n = m;
-  auto tok = [&](const auto& v, size_t w) { std::remove_cv_t<std::remove_reference_t<decltype(v)>> r((size_t)m * w);
-    for (int a = 0; a < m; ++a) for (size_t q = 0; q < w; ++q) r[(size_t)a * w + q] = v[(size_t)keep[a] * w + q]; return r; };
-  auto pair = [&](const auto& v, size_t w) { std::remove_cv_t<std::remove_reference_t<decltype(v)>> r((size_t)m * m * w);
-    for (int a = 0; a < m; ++a) for (int b = 0; b < m; ++b) for (size_t q = 0; q < w; ++q)
-      r[((size_t)a * m + b) * w + q] = v[((size_t)keep[a] * e.n + keep[b]) * w + q]; return r; };
+  auto tok = [&](const auto& v, size_t w) {
+    using V = std::remove_cv_t<std::remove_reference_t<decltype(v)>>;
+    V r((size_t)m * w);
+    const auto* src = v.data();
+    auto* dst = r.data();
+    if (w == 1) {
+      for (int a = 0; a < m; ++a) dst[a] = src[keep[a]];
+    } else {
+      for (int a = 0; a < m; ++a) std::copy_n(src + (size_t)keep[a] * w, w, dst + (size_t)a * w);
+    }
+    return r;
+  };
+  auto pair = [&](const auto& v, size_t w) {
+    using V = std::remove_cv_t<std::remove_reference_t<decltype(v)>>;
+    V r((size_t)m * m * w);
+    const auto* src = v.data();
+    auto* dst = r.data();
+    const size_t en = (size_t)e.n;
+    if (w == 1) {
+      for (int a = 0; a < m; ++a) {
+        const size_t sr = (size_t)keep[a] * en, dr = (size_t)a * (size_t)m;
+        for (int b = 0; b < m; ++b) dst[dr + (size_t)b] = src[sr + (size_t)keep[b]];
+      }
+    } else {
+      for (int a = 0; a < m; ++a) {
+        const size_t sr = (size_t)keep[a] * en, dr = (size_t)a * (size_t)m;
+        for (int b = 0; b < m; ++b) {
+          std::copy_n(src + (sr + (size_t)keep[b]) * w, w, dst + (dr + (size_t)b) * w);
+        }
+      }
+    }
+    return r;
+  };
   o.aatype = tok(e.aatype, 1); o.profile = tok(e.profile, e.profW); o.delMean = tok(e.delMean, 1); o.seqMask = tok(e.seqMask, 1);
   o.ri = tok(e.ri, 1); o.ti = tok(e.ti, 1); o.asym = tok(e.asym, 1); o.keyAsym = tok(e.keyAsym, 1); o.ent = tok(e.ent, 1); o.sym = tok(e.sym, 1);
   o.isDna = tok(e.isDna, 1); o.isRna = tok(e.isRna, 1); o.isLigand = tok(e.isLigand, 1); o.isMod = tok(e.isMod, 1);
@@ -553,10 +582,15 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   if (!e.bonds.empty()) o.bonds = pair(e.bonds, 1);
   if (!e.orders.empty()) o.orders = pair(e.orders, 1);
   o.msaCode.assign((size_t)e.P * m, 0); o.msaDel.assign((size_t)e.P * m, 0); o.msaMask.assign((size_t)e.P * m, 0); o.msaPaired = e.msaPaired;
-  for (int r = 0; r < e.P; ++r) for (int a = 0; a < m; ++a) {
-    const size_t s = (size_t)r * e.n + keep[a], d = (size_t)r * m + a;
-    o.msaCode[d] = e.msaCode[s]; o.msaDel[d] = e.msaDel[s]; o.msaMask[d] = e.msaMask[s];
-    if (!e.msaPairedCell.empty()) o.msaPairedCell.push_back(e.msaPairedCell[s]);
+  const bool hasPairedCell = !e.msaPairedCell.empty();
+  if (hasPairedCell) o.msaPairedCell.resize((size_t)e.P * m);
+  for (int r = 0; r < e.P; ++r) {
+    const size_t sr = (size_t)r * (size_t)e.n, dr = (size_t)r * (size_t)m;
+    for (int a = 0; a < m; ++a) {
+      const size_t s = sr + (size_t)keep[a], d = dr + (size_t)a;
+      o.msaCode[d] = e.msaCode[s]; o.msaDel[d] = e.msaDel[s]; o.msaMask[d] = e.msaMask[s];
+      if (hasPairedCell) o.msaPairedCell[d] = e.msaPairedCell[s];
+    }
   }
   for (size_t k = 0; k < e.slots.size(); ++k) {
     auto& s = o.slots[k]; const auto& f = e.slots[k];
@@ -591,24 +625,42 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
   for (size_t k = 0; k < e.slots.size(); ++k) for (int r = 0; r < (int)std::lround(e.slots[k].repeat); ++r) concrete.push_back((int)k);
   const int total = (int)concrete.size();
   if (total == 0) return;
-  std::vector<int> chains; for (int t = 0; t < n; ++t) if (std::find(chains.begin(), chains.end(), e.asym[t]) == chains.end()) chains.push_back(e.asym[t]);
+  // Group tokens by chain in first-seen order in O(n).
+  std::vector<int> chains;
+  std::vector<std::vector<int>> chainToks;
+  std::unordered_map<int, size_t> chainIdx;
+  for (int t = 0; t < n; ++t) {
+    const int c = e.asym[t];
+    auto [it, ins] = chainIdx.emplace(c, chains.size());
+    if (ins) { chains.push_back(c); chainToks.emplace_back(); }
+    chainToks[it->second].push_back(t);
+  }
+  const size_t nChains = chains.size();
   const int GAP = 21;
   // per chain: the concrete slots that carry it (a pass with geometry for a residue of it)
-  std::map<int, std::vector<int>> drawn;
+  std::vector<std::vector<int>> drawn(nChains);
   bool any = false;
-  for (int c : chains) {
+  for (size_t ci = 0; ci < nChains; ++ci) {
+    const auto& toks = chainToks[ci];
     std::vector<int> avail;
+    avail.reserve((size_t)total);
     for (int j = 0; j < total; ++j) {
       const auto& sl = e.slots[concrete[j]];
       if (!sl.geo) continue;
-      bool has = false; for (int t = 0; t < n && !has; ++t) has = e.asym[t] == c && sl.pb[(size_t)t * n + t] + sl.bb[(size_t)t * n + t] > 0;
+      bool has = false;
+      for (int t : toks) {
+        if (sl.pb[(size_t)t * n + t] + sl.bb[(size_t)t * n + t] > 0) { has = true; break; }
+      }
       if (has) avail.push_back(j);
     }
     const int l = (int)avail.size();
-    int tokens = 0; for (int t = 0; t < n; ++t) tokens += e.asym[t] == c;
-    std::vector<int> chosen; for (int i : draw(l, tokens, rng)) chosen.push_back(avail[i]);
+    const int tokens = (int)toks.size();
+    std::vector<int> chosen;
+    const std::vector<int> picked = draw(l, tokens, rng);
+    chosen.reserve(picked.size());
+    for (int i : picked) chosen.push_back(avail[i]);
     if ((int)chosen.size() > total) chosen.resize(total);
-    drawn[c] = chosen;
+    drawn[ci] = std::move(chosen);
     any |= l > 0;
   }
   if (!any) {                                // (no chain has a template: the input's padding stands - cut to the four a
@@ -624,21 +676,23 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
   for (int j = 0; j < outSlots; ++j) {
     Example::Slot o; o.aatype.assign(n, GAP);
     bool filled = false;
-    for (int c : chains) filled |= (int)drawn[c].size() > j;
+    for (size_t ci = 0; ci < nChains; ++ci) filled |= (int)drawn[ci].size() > j;
     if (!filled) { ++padding; continue; }
     o.geo = true; o.repeat = 1;
     o.bin.assign(nn, -1); o.pb.assign(nn, 0); o.uv.assign(nn * 3, 0); o.bb.assign(nn, 0);
-    for (int c : chains) {
-      if ((int)drawn[c].size() <= j) continue;
-      const auto& src = e.slots[concrete[drawn[c][j]]];
-      for (int a = 0; a < n; ++a) {
-        if (e.asym[a] != c) continue;
+    for (size_t ci = 0; ci < nChains; ++ci) {
+      if ((int)drawn[ci].size() <= j) continue;
+      const auto& src = e.slots[concrete[drawn[ci][j]]];
+      const auto& toks = chainToks[ci];
+      for (int a : toks) {
         o.aatype[a] = src.aatype[a];
-        for (int b = 0; b < n; ++b) {
-          if (e.asym[b] != c) continue;
-          const size_t ab = (size_t)a * n + b;
+        const size_t row = (size_t)a * (size_t)n;
+        for (int b : toks) {
+          const size_t ab = row + (size_t)b;
           o.bin[ab] = src.bin[ab]; o.pb[ab] = src.pb[ab]; o.bb[ab] = src.bb[ab];
-          for (int q = 0; q < 3; ++q) o.uv[ab * 3 + q] = src.uv[ab * 3 + q];
+          o.uv[ab * 3 + 0] = src.uv[ab * 3 + 0];
+          o.uv[ab * 3 + 1] = src.uv[ab * 3 + 1];
+          o.uv[ab * 3 + 2] = src.uv[ab * 3 + 2];
         }
       }
     }
@@ -703,6 +757,102 @@ static void augmentConformers(Example& e, std::mt19937_64& rng, bool fromPool = 
   }
 }
 
+// Flat open-addressing 3D spatial grid for exact distance-cutoff queries without per-cell heap allocations.
+struct HostCellGrid {
+  struct CellEntry { int64_t x, y, z; uint32_t begin, end; };
+  std::vector<CellEntry> table;
+  std::vector<int> items;
+  std::vector<int> extreme;
+  size_t mask = 0;
+  double invCs = 1.0 / 15.01;
+  static constexpr double LIMIT = 1e9;
+
+  static uint64_t hash3(int64_t x, int64_t y, int64_t z) {
+    uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ULL;
+    h ^= (uint64_t)y * 0xbf58476d1ce4e5b9ULL;
+    h ^= (uint64_t)z * 0x94d049bb133111ebULL;
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
+    return h;
+  }
+  static bool isGridable(double x, double y, double z) {
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+           std::fabs(x) < LIMIT && std::fabs(y) < LIMIT && std::fabs(z) < LIMIT;
+  }
+  template <class PosFn>
+  void build(size_t count, double cellSize, PosFn&& posFn) {
+    invCs = 1.0 / cellSize;
+    table.clear(); items.clear(); extreme.clear(); mask = 0;
+    if (count == 0) return;
+    struct Rec { int64_t cx, cy, cz; int idx; };
+    std::vector<Rec> recs;
+    recs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      double x = 0, y = 0, z = 0;
+      const int idx = posFn(i, x, y, z);
+      if (!isGridable(x, y, z)) { extreme.push_back(idx); continue; }
+      recs.push_back({(int64_t)std::floor(x * invCs), (int64_t)std::floor(y * invCs),
+                      (int64_t)std::floor(z * invCs), idx});
+    }
+    if (recs.empty()) return;
+    std::sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) {
+      if (a.cx != b.cx) return a.cx < b.cx;
+      if (a.cy != b.cy) return a.cy < b.cy;
+      return a.cz < b.cz;
+    });
+    size_t nCells = 1;
+    for (size_t i = 1; i < recs.size(); ++i) {
+      if (recs[i].cx != recs[i - 1].cx || recs[i].cy != recs[i - 1].cy || recs[i].cz != recs[i - 1].cz) ++nCells;
+    }
+    size_t cap = 16;
+    while (cap < nCells * 2) cap <<= 1;
+    mask = cap - 1;
+    table.assign(cap, {0, 0, 0, 0, 0});
+    items.resize(recs.size());
+    for (size_t i = 0; i < recs.size();) {
+      const int64_t cx = recs[i].cx, cy = recs[i].cy, cz = recs[i].cz;
+      size_t j = i;
+      while (j < recs.size() && recs[j].cx == cx && recs[j].cy == cy && recs[j].cz == cz) {
+        items[j] = recs[j].idx;
+        ++j;
+      }
+      size_t slot = (size_t)hash3(cx, cy, cz) & mask;
+      while (table[slot].begin != table[slot].end) slot = (slot + 1) & mask;
+      table[slot] = {cx, cy, cz, (uint32_t)i, (uint32_t)j};
+      i = j;
+    }
+  }
+  template <class Fn>
+  bool anyNeighbor(double x, double y, double z, Fn&& pred) const {
+    if (!isGridable(x, y, z)) {
+      for (int idx : items) if (pred(idx)) return true;
+      for (int idx : extreme) if (pred(idx)) return true;
+      return false;
+    }
+    if (!table.empty()) {
+      const int64_t cx0 = (int64_t)std::floor(x * invCs);
+      const int64_t cy0 = (int64_t)std::floor(y * invCs);
+      const int64_t cz0 = (int64_t)std::floor(z * invCs);
+      for (int64_t dx = -1; dx <= 1; ++dx)
+        for (int64_t dy = -1; dy <= 1; ++dy)
+          for (int64_t dz = -1; dz <= 1; ++dz) {
+            const int64_t cx = cx0 + dx, cy = cy0 + dy, cz = cz0 + dz;
+            size_t slot = (size_t)hash3(cx, cy, cz) & mask;
+            for (;;) {
+              const CellEntry& ce = table[slot];
+              if (ce.begin == ce.end) break;
+              if (ce.x == cx && ce.y == cy && ce.z == cz) {
+                for (uint32_t k = ce.begin; k < ce.end; ++k) if (pred(items[k])) return true;
+                break;
+              }
+              slot = (slot + 1) & mask;
+            }
+          }
+    }
+    for (int idx : extreme) if (pred(idx)) return true;
+    return false;
+  }
+};
+
 // ---- OpenFold3's crops (core/data/primitives/structure/cropping.py), over the token centre atoms (CA, C1', an
 // atomised token's atom) the truth resolves
 struct CropWeights { double contiguous = 0.2, spatial = 0.4, interface = 0.4; };
@@ -718,12 +868,21 @@ static std::vector<int> cropTokens(const Example& e, const of3::Layout& L, int b
   std::vector<char> in(n, 0);
   if (strategy == "contiguous") {
     // AF-Multimer's Algorithm 1 as OpenFold3 fixed it: chains in a random order, each a random-length run
-    std::vector<int> chains; for (int t = 0; t < n; ++t) if (chains.empty() || chains.back() != e.asym[t]) chains.push_back(e.asym[t]);
-    std::sort(chains.begin(), chains.end()); chains.erase(std::unique(chains.begin(), chains.end()), chains.end());
-    std::shuffle(chains.begin(), chains.end(), rng);
+    std::vector<int> chains;
+    for (int t = 0; t < n; ++t) if (chains.empty() || chains.back() != e.asym[t]) chains.push_back(e.asym[t]);
+    std::sort(chains.begin(), chains.end());
+    chains.erase(std::unique(chains.begin(), chains.end()), chains.end());
+    std::vector<std::vector<int>> chainToks(chains.size());
+    for (int t = 0; t < n; ++t) {
+      const size_t ci = (size_t)(std::lower_bound(chains.begin(), chains.end(), e.asym[t]) - chains.begin());
+      chainToks[ci].push_back(t);
+    }
+    std::vector<size_t> order(chains.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::shuffle(order.begin(), order.end(), rng);
     int added = 0, remaining = n;
-    for (int c : chains) {
-      std::vector<int> toks; for (int t = 0; t < n; ++t) if (e.asym[t] == c) toks.push_back(t);
+    for (size_t ci : order) {
+      const auto& toks = chainToks[ci];
       const int len = (int)toks.size();
       remaining -= len;
       const int hi = std::min(budget - added, len), lo = std::min(len, std::max(0, budget - added - remaining));
@@ -735,42 +894,63 @@ static std::vector<int> cropTokens(const Example& e, const of3::Layout& L, int b
   } else {
     auto centre = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
     std::vector<int> centres;
-    for (int t = 0; t < n; ++t) { const int a = centre(t); if (a >= 0 && e.gm[a] > 0) centres.push_back(t); }
+    std::vector<double> cx(n, 0.0), cy(n, 0.0), cz(n, 0.0);
+    for (int t = 0; t < n; ++t) {
+      const int a = centre(t);
+      if (a >= 0 && e.gm[a] > 0) {
+        centres.push_back(t);
+        cx[t] = e.xt[(size_t)a * 3 + 0];
+        cy[t] = e.xt[(size_t)a * 3 + 1];
+        cz[t] = e.xt[(size_t)a * 3 + 2];
+      }
+    }
     if (centres.empty()) { fprintf(stderr, "%s: no resolved token centre atoms\n", e.input.c_str()); exit(1); }
-    auto pos = [&](int t) { const int a = centre(t); return std::array<double, 3>{e.xt[a * 3], e.xt[a * 3 + 1], e.xt[a * 3 + 2]}; };
-    auto d2 = [&](int s, int t) { auto p = pos(s), q = pos(t); double v = 0; for (int k = 0; k < 3; ++k) v += (p[k] - q[k]) * (p[k] - q[k]); return v; };
+    auto d2 = [&](int s, int t) {
+      const double dx = cx[s] - cx[t], dy = cy[s] - cy[t], dz = cz[s] - cz[t];
+      double v = 0;
+      v += dx * dx;
+      v += dy * dy;
+      v += dz * dz;
+      return v;
+    };
+    std::unordered_set<int> prefSet;
+    const bool usePrefSet = e.preferred.size() > 8;
+    if (usePrefSet) prefSet.insert(e.preferred.begin(), e.preferred.end());
+    auto isPref = [&](int asym) {
+      if (e.preferred.empty()) return true;
+      if (usePrefSet) return prefSet.count(asym) > 0;
+      for (int p : e.preferred) if (p == asym) return true;
+      return false;
+    };
     std::vector<int> pref;
-    for (int t : centres) if (e.preferred.empty() || std::count(e.preferred.begin(), e.preferred.end(), e.asym[t])) pref.push_back(t);
+    pref.reserve(centres.size());
+    for (int t : centres) if (isPref(e.asym[t])) pref.push_back(t);
     if (pref.empty()) pref = centres;
     bool multi = false; for (int t : centres) multi |= e.asym[t] != e.asym[centres[0]];
     const bool pairPreferred = e.preferred.size() == 2;
     if (pairPreferred || (strategy == "spatial_interface" && multi)) {
       // the preferred centres within 15 A of another chain's centre (between the pair, when a pair is preferred)
       const auto& pool = pairPreferred ? pref : centres;
-      // (the pool binned on a 15 A grid, so each centre asks the 27 cells around it rather than the whole pool: the
-      // same predicate in the same arithmetic, so the same set - and 96 ms of a 256-token step's host prep down to ~1 on
-      // 1AON's 8,000 centres, the device idle through all of it)
+      HostCellGrid grid;
+      grid.build(pool.size(), 15.01, [&](size_t i, double& x, double& y, double& z) {
+        const int t = pool[i]; x = cx[t]; y = cy[t]; z = cz[t]; return t;
+      });
       std::vector<int> face;
-      const double cs = 15.0;
-      auto cellOf = [&](int t, int k) { return (int64_t)std::floor(pos(t)[k] / cs); };
-      auto key = [](int64_t x, int64_t y, int64_t z) { return (x & 0x1fffff) | (y & 0x1fffff) << 21 | (z & 0x1fffff) << 42; };
-      std::unordered_map<int64_t, std::vector<int>> grid;
-      for (int t : pool) grid[key(cellOf(t, 0), cellOf(t, 1), cellOf(t, 2))].push_back(t);
+      face.reserve(pref.size());
       for (int s : pref) {
-        const int64_t x = cellOf(s, 0), y = cellOf(s, 1), z = cellOf(s, 2);
-        bool hit = false;
-        for (int64_t dx = -1; dx <= 1 && !hit; ++dx) for (int64_t dy = -1; dy <= 1 && !hit; ++dy) for (int64_t dz = -1; dz <= 1 && !hit; ++dz) {
-          auto it = grid.find(key(x + dx, y + dy, z + dz));
-          if (it == grid.end()) continue;
-          for (int t : it->second) if (e.asym[s] != e.asym[t] && d2(s, t) < 15.0 * 15.0) { hit = true; break; }
-        }
+        const int sa = e.asym[s];
+        const bool hit = grid.anyNeighbor(cx[s], cy[s], cz[s], [&](int t) {
+          return sa != e.asym[t] && d2(s, t) < 15.0 * 15.0;
+        });
         if (hit) face.push_back(s);
       }
-      if (!face.empty()) pref = face;
+      if (!face.empty()) pref = std::move(face);
     }
     const int ref = pref[std::uniform_int_distribution<size_t>(0, pref.size() - 1)(rng)];
     if (centreOut) *centreOut = ref;
-    std::vector<std::pair<double, int>> by; for (int t : centres) by.push_back({d2(ref, t), t});
+    std::vector<std::pair<double, int>> by;
+    by.reserve(centres.size());
+    for (int t : centres) by.push_back({d2(ref, t), t});
     std::stable_sort(by.begin(), by.end());
     for (int k = 0; k < std::min<int>(budget, (int)by.size()); ++k) in[by[k].second] = 1;
   }
@@ -801,57 +981,136 @@ static of3::PermInput subsetPerm(const of3::PermInput& P, const std::vector<int>
 // chains and every ligand chain within 5 A of a kept one (any atoms); all tokens when there are no more than 20
 static std::vector<int> chainCrop(const Example& e, const of3::Layout& L, std::mt19937_64& rng, int nChains = 20) {
   std::vector<int> all(e.n); for (int t = 0; t < e.n; ++t) all[t] = t;
-  std::set<int> poly, lig;
-  for (int t = 0; t < e.n; ++t) (e.isLigand[t] ? lig : poly).insert(e.asym[t]);
-  for (int c : lig) poly.erase(c);
+  std::vector<int> poly, lig;
+  poly.reserve(64); lig.reserve(64);
+  for (int t = 0; t < e.n; ++t) (e.isLigand[t] ? lig : poly).push_back(e.asym[t]);
+  std::sort(poly.begin(), poly.end()); poly.erase(std::unique(poly.begin(), poly.end()), poly.end());
+  std::sort(lig.begin(), lig.end()); lig.erase(std::unique(lig.begin(), lig.end()), lig.end());
+  if (!lig.empty() && !poly.empty()) {
+    size_t w = 0;
+    for (int c : poly) if (!std::binary_search(lig.begin(), lig.end(), c)) poly[w++] = c;
+    poly.resize(w);
+  }
   if ((int)poly.size() <= nChains) return all;
   auto centre = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
   std::vector<int> centres;
-  for (int t = 0; t < e.n; ++t) { const int a = centre(t); if (a >= 0 && e.gm[a] > 0) centres.push_back(t); }
+  std::vector<double> cx(e.n, 0.0), cy(e.n, 0.0), cz(e.n, 0.0);
+  for (int t = 0; t < e.n; ++t) {
+    const int a = centre(t);
+    if (a >= 0 && e.gm[a] > 0) {
+      centres.push_back(t);
+      cx[t] = e.xt[(size_t)a * 3 + 0];
+      cy[t] = e.xt[(size_t)a * 3 + 1];
+      cz[t] = e.xt[(size_t)a * 3 + 2];
+    }
+  }
   if (centres.empty()) {
-    std::set<int> keepChains;
+    std::unordered_set<int> keepChains;
     for (int c : poly) { if ((int)keepChains.size() >= nChains) break; keepChains.insert(c); }
     for (int c : e.preferred) keepChains.insert(c);
     std::vector<int> out;
     for (int t = 0; t < e.n; ++t) if (keepChains.count(e.asym[t])) out.push_back(t);
     return out.empty() ? all : out;
   }
-  auto d2 = [&](int s, int t) { double v = 0; for (int q = 0; q < 3; ++q) { double x = e.xt[centre(s) * 3 + q] - e.xt[centre(t) * 3 + q]; v += x * x; } return v; };
+  auto d2 = [&](int s, int t) {
+    const double dx = cx[s] - cx[t], dy = cy[s] - cy[t], dz = cz[s] - cz[t];
+    double v = 0;
+    v += dx * dx;
+    v += dy * dy;
+    v += dz * dz;
+    return v;
+  };
+  std::unordered_set<int> prefSet;
+  const bool usePrefSet = e.preferred.size() > 8;
+  if (usePrefSet) prefSet.insert(e.preferred.begin(), e.preferred.end());
+  auto isPref = [&](int asym) {
+    if (e.preferred.empty()) return true;
+    if (usePrefSet) return prefSet.count(asym) > 0;
+    for (int p : e.preferred) if (p == asym) return true;
+    return false;
+  };
   std::vector<int> pref;
-  for (int t : centres) if (e.preferred.empty() || std::count(e.preferred.begin(), e.preferred.end(), e.asym[t])) pref.push_back(t);
+  pref.reserve(centres.size());
+  for (int t : centres) if (isPref(e.asym[t])) pref.push_back(t);
   if (pref.empty()) pref = centres;
   if (e.preferred.size() == 2) {
+    HostCellGrid grid;
+    grid.build(pref.size(), 15.01, [&](size_t i, double& x, double& y, double& z) {
+      const int t = pref[i]; x = cx[t]; y = cy[t]; z = cz[t]; return t;
+    });
     std::vector<int> face;
-    for (int s : pref) for (int t : pref) if (e.asym[s] != e.asym[t] && d2(s, t) < 15.0 * 15.0) { face.push_back(s); break; }
-    if (!face.empty()) pref = face;
+    face.reserve(pref.size());
+    for (int s : pref) {
+      const int sa = e.asym[s];
+      const bool hit = grid.anyNeighbor(cx[s], cy[s], cz[s], [&](int t) {
+        return sa != e.asym[t] && d2(s, t) < 15.0 * 15.0;
+      });
+      if (hit) face.push_back(s);
+    }
+    if (!face.empty()) pref = std::move(face);
   }
   const int ref = pref[std::uniform_int_distribution<size_t>(0, pref.size() - 1)(rng)];
   std::vector<std::pair<double, int>> by;
+  by.reserve(centres.size());
   for (int t : centres) if (!e.isLigand[t]) by.push_back({d2(ref, t), t});
   std::stable_sort(by.begin(), by.end());
-  std::vector<int> chosen; std::set<int> seen;
-  for (auto& [d, t] : by) if (seen.insert(e.asym[t]).second) { chosen.push_back(e.asym[t]); if ((int)chosen.size() == nChains) break; }
-  std::set<int> keepChains(chosen.begin(), chosen.end());
+  std::vector<int> chosen;
+  std::unordered_set<int> seen;
+  for (auto& [d, t] : by) {
+    if (seen.insert(e.asym[t]).second) {
+      chosen.push_back(e.asym[t]);
+      if ((int)chosen.size() == nChains) break;
+    }
+  }
+  std::unordered_set<int> keepChains(chosen.begin(), chosen.end());
   for (int c : e.preferred) keepChains.insert(c);
-  for (int c : lig) {          // a ligand within 5 A of a kept polymer chain (resolved atoms)
-    bool near = false;
-    for (int t = 0; t < e.n && !near; ++t) {
-      if (e.asym[t] != c) continue;
-      for (int s = 0; s < e.n && !near; ++s) {
-        if (!std::count(chosen.begin(), chosen.end(), e.asym[s])) continue;
-        for (int a = 0; a < e.dense && !near; ++a) {
-          const size_t i = (size_t)t * e.dense + a; if (!(e.gm[i] > 0)) continue;
-          for (int b = 0; b < e.dense && !near; ++b) {
-            const size_t j = (size_t)s * e.dense + b; if (!(e.gm[j] > 0)) continue;
-            double v = 0; for (int q = 0; q < 3; ++q) { double x = e.xt[i * 3 + q] - e.xt[j * 3 + q]; v += x * x; }
-            near = v <= 25.0;
-          }
-        }
+  if (!lig.empty() && !chosen.empty()) {
+    // Bin resolved atoms of chosen polymer chains on a 5.01 A grid (matches exact v <= 25.0).
+    std::vector<int> chosenAtoms;
+    for (int s = 0; s < e.n; ++s) {
+      if (!seen.count(e.asym[s])) continue;
+      for (int b = 0; b < e.dense; ++b) {
+        const size_t j = (size_t)s * (size_t)e.dense + (size_t)b;
+        if (e.gm[j] > 0) chosenAtoms.push_back((int)j);
       }
     }
-    if (near) keepChains.insert(c);
+    HostCellGrid atomGrid;
+    atomGrid.build(chosenAtoms.size(), 5.01, [&](size_t i, double& x, double& y, double& z) {
+      const int j = chosenAtoms[i];
+      x = e.xt[(size_t)j * 3 + 0]; y = e.xt[(size_t)j * 3 + 1]; z = e.xt[(size_t)j * 3 + 2];
+      return j;
+    });
+    std::vector<std::vector<int>> ligToks(lig.size());
+    for (int t = 0; t < e.n; ++t) {
+      auto it = std::lower_bound(lig.begin(), lig.end(), e.asym[t]);
+      if (it != lig.end() && *it == e.asym[t]) ligToks[(size_t)(it - lig.begin())].push_back(t);
+    }
+    for (size_t li = 0; li < lig.size(); ++li) {
+      bool near = false;
+      for (int t : ligToks[li]) {
+        if (near) break;
+        for (int a = 0; a < e.dense && !near; ++a) {
+          const size_t i = (size_t)t * (size_t)e.dense + (size_t)a;
+          if (!(e.gm[i] > 0)) continue;
+          const double ax = e.xt[i * 3 + 0], ay = e.xt[i * 3 + 1], az = e.xt[i * 3 + 2];
+          near = atomGrid.anyNeighbor(ax, ay, az, [&](int j) {
+            const double dx = ax - e.xt[(size_t)j * 3 + 0];
+            const double dy = ay - e.xt[(size_t)j * 3 + 1];
+            const double dz = az - e.xt[(size_t)j * 3 + 2];
+            double v = 0;
+            v += dx * dx;
+            v += dy * dy;
+            v += dz * dz;
+            return v <= 25.0;
+          });
+        }
+      }
+      if (near) keepChains.insert(lig[li]);
+    }
   }
-  std::vector<int> keep; for (int t = 0; t < e.n; ++t) if (keepChains.count(e.asym[t])) keep.push_back(t);
+  std::vector<int> keep;
+  keep.reserve((size_t)e.n);
+  for (int t = 0; t < e.n; ++t) if (keepChains.count(e.asym[t])) keep.push_back(t);
   return keep;
 }
 

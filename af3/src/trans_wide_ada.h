@@ -1,15 +1,19 @@
 // trans_wide_ada.h - Ada Lovelace (sm_89) single-kernel fused FP8 wide-model pair transition
 // (C in {256, 320, 384, 448, 512}, I > 0 && I % 32 == 0: Protenix-2, Chai-1, Mol-1, OpenDDE, IntelliFold-2).
 //
-// Opt-in switch (default 0; default builds and existing paths stay 100% SASS-invariant):
-//   - LF_TRANS_WIDE_ADA=1 : --approx only, exact FP32-accum mma.sync.m16n8k32.f32.e4m3.e4m3.f32 (CUDA 12.4+)
+// LF_TRANS_WIDE_ADA=0 disables the kernel. With FP8 and --approx on sm_89,
+// LF_TRANS_WIDE_ADA_MODELS selects Protenix-2 (1), OpenDDE (2), other named
+// models (4). Only Protenix-2 is enabled by default. Variants use their own names.
 //
 // Eliminates all intermediate [rows, 2I] / [rows, I] HBM traffic and tr.gatedbf scratch VRAM, using exact FP32
 // per-row LN(x) scales, per-channel W1 scales, and exact FP32 block-32 dynamic scales on both SwiGLU h and W2.
 #pragma once
 
 #ifndef LF_TRANS_WIDE_ADA
-#define LF_TRANS_WIDE_ADA 0
+#define LF_TRANS_WIDE_ADA 1
+#endif
+#ifndef LF_TRANS_WIDE_ADA_MODELS
+#define LF_TRANS_WIDE_ADA_MODELS 1
 #endif
 
 #if LF_TRANS_WIDE_ADA

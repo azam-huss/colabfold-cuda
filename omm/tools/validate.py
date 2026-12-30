@@ -9,10 +9,58 @@ Drift is fitted as a line through the total energy sampled every --sample-ps and
 freedom; the first --equil-ps are dropped (OpenMM's arms equilibrate those in NVT first; omm-md runs them without a
 thermostat, from the export's positions).
 """
-import argparse, os, re, subprocess, sys
+import argparse, math, os, re, subprocess, sys
 import numpy as np
 
 here = os.path.dirname(os.path.abspath(__file__))
+
+VALID_ARMS = ('omm-md', 'omm', 'omm+int', 'stock')
+DEFAULT_ARMS = ('omm-md', 'omm', 'stock')
+
+
+def parse_arms(arms_arg, what):
+    if arms_arg is None:
+        return [arm for arm in DEFAULT_ARMS if not (what == 'npt' and arm == 'omm-md')]
+    arms = []
+    for raw in arms_arg.split(','):
+        arm = raw.strip()
+        if not arm:
+            raise ValueError(f'empty arm in --arms={arms_arg!r}; valid arms: {", ".join(VALID_ARMS)}')
+        if arm not in VALID_ARMS:
+            raise ValueError(f'unknown arm {arm!r}; valid arms: {", ".join(VALID_ARMS)}')
+        if arm not in arms:
+            arms.append(arm)
+    if what == 'npt' and 'omm-md' in arms:
+        raise ValueError('omm-md has no barostat: NPT runs through the plugin (the omm arm)')
+    return arms
+
+
+def resolve_schedule(dt_fs, ps, sample_ps, equil_ps):
+    for flag, val in (('--dt', dt_fs), ('--ps', ps), ('--sample-ps', sample_ps)):
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f'{flag} must be a finite positive number, got {val}')
+    if not math.isfinite(equil_ps) or equil_ps < 0:
+        raise ValueError(f'--equil-ps must be a finite non-negative number, got {equil_ps}')
+    dt = dt_fs * 1e-3
+    if not math.isfinite(dt) or dt <= 0:
+        raise ValueError(f'--dt is too small to represent in ps: {dt_fs}')
+    raw_steps = ps / dt
+    raw_sample = sample_ps / dt
+    raw_equil = equil_ps / dt
+    if not (math.isfinite(raw_steps) and math.isfinite(raw_sample) and math.isfinite(raw_equil)):
+        raise ValueError(
+            f'step count overflow for --dt={dt_fs}, --ps={ps}, --sample-ps={sample_ps}, --equil-ps={equil_ps}'
+        )
+    steps = int(round(raw_steps))
+    sample = int(round(raw_sample))
+    equil = int(round(raw_equil))
+    if steps < 1:
+        raise ValueError(f'--ps ({ps}) must span at least one --dt ({dt_fs} fs) step')
+    if sample < 1:
+        raise ValueError(f'--sample-ps ({sample_ps}) must span at least one --dt ({dt_fs} fs) step')
+    if sample > steps:
+        raise ValueError(f'--sample-ps ({sample_ps}) must not exceed --ps ({ps}) (sample={sample} > steps={steps})')
+    return dt, steps, sample, equil
 
 
 def ommmd_steps(steps, equil, sample):
@@ -53,12 +101,15 @@ def main(argv=None):
     ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None)
     ap.add_argument('--ps', type=float, default=200); ap.add_argument('--equil-ps', type=float, default=20); ap.add_argument('--sample-ps', type=float, default=1)
     ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
-    ap.add_argument('--arms', default='omm-md,omm,stock', help='which of omm-md (the standalone engine), omm (the plugin), omm+int (the plugin and its integrator), stock')
+    ap.add_argument('--arms', default=None, help='which of omm-md (the standalone engine), omm (the plugin), omm+int (the plugin and its integrator), stock (default: omm-md,omm,stock; omm,stock for npt)')
     ap.add_argument('--sys-file', default=None, help='the .ommsys export for the omm-md arm (default <system>.ommsys in the current directory)')
     a = ap.parse_args(argv)
 
-    dt = a.dt * 1e-3; steps = int(round(a.ps / dt)); sample = int(round(a.sample_ps / dt)); equil = int(round(a.equil_ps / dt))
-    arms = [arm for arm in a.arms.split(',') if not (a.what == 'npt' and arm == 'omm-md')]
+    try:
+        dt, steps, sample, equil = resolve_schedule(a.dt, a.ps, a.sample_ps, a.equil_ps)
+        arms = parse_arms(a.arms, a.what)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
 
     mm = u = systems = CUDA = None
     if any(arm != 'omm-md' for arm in arms):
@@ -115,7 +166,6 @@ def main(argv=None):
         tot = ommmd_steps(steps, equil, rep)
         args = [exe, f'--system={path}', f'--dt={dt}', f'--steps={tot}', f'--report={rep}']
         if a.what == 'nve': args.append('--friction=0')
-        if a.what == 'npt': raise SystemExit('omm-md has no barostat: NPT runs through the plugin (the omm arm)')
         out = subprocess.run(args, capture_output=True, text=True)
         if out.returncode != 0:
             raise SystemExit(f'omm-md failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()}')

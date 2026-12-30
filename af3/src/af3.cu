@@ -553,14 +553,27 @@ static int foldMain(int argc, char** argv) {
       }
     }
   }      // now, beside the cuBLAS warm-up (both are needed before any fold)
+  auto ownModelName = [&family]() -> std::string {
+    return family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+  };
+#if LF_TRANS_WIDE_ADA
+  // Set this before glu256_80 too. Score each variant under its own name.
+  trans_wide_ada::setModel(ownModelName());
+#endif
 #if LF_GLU256_80
   if (haveWeights && fast) glu256_80::prepare();
 #endif
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) triwa::prepareModel();
 #endif
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) tri8_sm89::prepareModel();
+#endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) trans_wide_ada::prepareModel();
+#endif
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) ti8f_sm89::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) gridwa::prepareModel();
@@ -568,7 +581,7 @@ static int foldMain(int argc, char** argv) {
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
   {
-    const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
+    const std::string m = ownModelName();
     DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde" || (LF_DIFF_I8_MOL1_ADA && m == "mol1");
     DIFF_E8_ADA_MODEL = m == "protenix2" || m == "rosettafold3";
     DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
@@ -595,14 +608,17 @@ static int foldMain(int argc, char** argv) {
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
-    CK(cudaStreamSynchronize(STREAM));
+#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8 || LF_DIFF_I8_RHT64
+    constexpr bool countSlabs = true;
+#elif LF_TRANS_WIDE_ADA
+    const bool countSlabs = trans_wide_ada::enabled();
+#else
+    constexpr bool countSlabs = false;
 #endif
+    if (countSlabs) CK(cudaStreamSynchronize(STREAM));
     uint64_t used = 0;
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
-    used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
-#endif
+    if (countSlabs) used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
     return used;
   };
   const uint64_t initialHeld = heldBytes();
@@ -634,14 +650,23 @@ static int foldMain(int argc, char** argv) {
     sideStreamGiveBack();                   // (64 MB of workspace: a job sizes its chunks by what is free)
     pdlClearPack();                         // (a pack marked on the stream just given back: all of it has finished)
     if (fast) warmSegmentHalf(0, skipWarmHalf);
+#if LF_TRANS_WIDE_ADA
+    trans_wide_ada::setModel(ownModelName());
+#endif
 #if LF_GLU256_80
     if (fast) glu256_80::prepare();
 #endif
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     if (fast) triwa::prepareModel();
 #endif
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+    if (fast) tri8_sm89::prepareModel();
+#endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     if (fast) trans_wide_ada::prepareModel();
+#endif
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+    if (fast) ti8f_sm89::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     if (fast) gridwa::prepareModel();
@@ -726,14 +751,24 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   resetTokenCyclicPeriod();
+#if LF_TRANS_WIDE_ADA
+  // Recheck ownership for each input, including served jobs, before any repacking.
+  trans_wide_ada::setModel(ownModelName());
+#endif
   foldsAlone();
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
   if (fast) {
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     triwa::prepareModel();
 #endif
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+    tri8_sm89::prepareModel();
+#endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     trans_wide_ada::prepareModel();
+#endif
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+    ti8f_sm89::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     gridwa::prepareModel();
@@ -973,6 +1008,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
     mx8tri12::warm();           // (prime sm_120a probe & opt-in SMEM attrs outside any capture)
 #endif
+#if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
+    if (ccOf() == 120 || ccOf() == 121) triprod8w::warm12();
+#endif
     grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "mol1";   // (Protenix-2 missed its score with it, OpenDDE-v2 has none: LF_GRID80_I8_SM89_ALL)
 #if LF_ADA384_ON
     ada384::MODEL_ON = m == "opendde";
@@ -1022,6 +1060,11 @@ static int foldMain(int argc, char** argv) {
 #endif
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif
+#endif
+#if LF_TRIBG16
+    tribg16::ON = lfmath::allowApprox() &&
+                  (LF_TRIBG16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
+                  tribg16::ready();
 #endif
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
@@ -1677,13 +1720,49 @@ static int foldMain(int argc, char** argv) {
 #endif
     bytes16::MODEL = bytes16::OWN && !seer16Job;    // (the selector's averages are written beside f16 queries alone)
 #if LF_FL_SEER_MEAN64
-    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob || seer16WideJob || seerD64Job;
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+    // Pick the consumer before allocating selector scratch or splitting graphs.
+    int bwAlign = 0;
+    if (fast && flSpLimit > 0 && t.C == 128 && t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
+        (t.n + 63) / 64 >= 4 && (ccOf() == 100 || ccOf() == 120 || ccOf() == 121) &&
+        fp8Attn() && approxAllowed(2) && lfmath::allowApprox() &&
+#if LF_FL_SP_QK
+        !qkJob &&
+#endif
+        !sharded(t) && recycleTolerance <= 0 && (MASK_ALL_ONES || !t.pairMask) &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        !M.flag("trunk.dialect.bf16TriAttBias") && gridFusedFits() &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.heads") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") == seer::SELECTOR_HEADS &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.dimension") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") == 32 &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+#if LF_FL8_SP_SEER_SM100
+      if (ccOf() == 100 && seer8Model && tc5a::ready()) bwAlign = 12;
+#endif
+#if LF_FL8_SP_SEER_SM12 && LF_FLASH8H_SM12 && LF_FP8_ATTN
+      // The FP32 grid path never enters flash8hSm12Dispatch.
+      if ((ccOf() == 120 || ccOf() == 121) && (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) &&
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
+          !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16) &&
+#endif
+          gridFp8Approx(128, t.n)) bwAlign = 4;
+#endif
+    }
+    const bool seerBwJob = bwAlign && blackwellSelectorReady(ccOf());
+#else
+    constexpr bool seerBwJob = false;
+#endif
+    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob || seer16WideJob || seerD64Job || seerBwJob;
     // A served job can unwind out of recyclePass. Capture has ended by
     // then, but the executable and the per-group metadata still belong here.
     struct SeerGuard {
       bool active;
       cudaGraphExec_t& graph;
       ~SeerGuard() {
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+        BW_SELECTOR = {};
+#endif
         if (!active) return;
         if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
         CK(cudaDeviceSynchronize());
@@ -1709,6 +1788,9 @@ static int foldMain(int argc, char** argv) {
       md.pendingN = t.n;
       md.prepare = fl90::prepareSeerD64;
     }
+#endif
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+    if (seerBwJob) BW_SELECTOR = {t.n, bwAlign};
 #endif
     if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
@@ -1759,6 +1841,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL64_SEER
       if (seerD64Job && (pass == 0 || seer::metaDevD64().used)) seerJob = true;
+#endif
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+      if (seerBwJob && (pass == 0 || BW_SELECTOR.used)) seerJob = true;
 #endif
       const bool wantFlSp = seerJob && pass < flSpLimit;
 #elif LF_FL_SP_QK
@@ -3263,6 +3348,9 @@ static int foldMain(int argc, char** argv) {
         tout90::FUSE_GIN = {};
 #if LF_TOUTW90_TIN8
         toutw90::FUSE_TIN8 = {};
+#endif
+#if LF_TOUTW90_GIN8
+        toutw90::DEFER_GIN8 = {};
 #endif
         toutw90::WIDE_T2_E8_PTR = nullptr;
         tin90::LNH = {};

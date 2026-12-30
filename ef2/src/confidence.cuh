@@ -206,36 +206,98 @@ __global__ void distanceEmbedRowsK(float* z, const float* x, const int* rep, con
   const float4* tb = reinterpret_cast<const float4*>(table + (size_t)bucket * C);
   for (int c = lane; c < C / 4; c += 32) { float4 v = row[c], w = tb[c]; v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w; row[c] = v; }
 }
-// row-attention pooling: pooled[i] = sum_j softmax_j(score[i, j]) z[i, j]   (a block per row, C <= 1024)
+// row-attention pooling: pooled[i] = sum_j softmax_j(score[i, j]) z[i, j]   (a block per row; blockDim.x a multiple of 32)
 __global__ void rowPoolK(const float* __restrict__ z, const float* __restrict__ score, float* __restrict__ pooled, int T, int C) {
-  int i = blockIdx.x;
-  __shared__ float m, s;
+  const int i = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (T <= 0) {
+    for (int c = tid; c < C; c += blockDim.x) pooled[(size_t)i * C + c] = 0.f;
+    return;
+  }
+  const int nWarps = blockDim.x >> 5;
+  __shared__ float warpBuf[32];
+  __shared__ float mSh, invSumSh;
   __shared__ float sw[2048];
   const float* sc = score + (size_t)i * T;
-  if (threadIdx.x == 0) {
-    float mx = -INFINITY;
-    for (int j = 0; j < T; ++j) mx = fmaxf(mx, sc[j]);
-    float sum = 0;
-    for (int j = 0; j < T; ++j) sum += expf(sc[j] - mx);
-    m = mx; s = sum;
+
+  float localMax = -INFINITY;
+  for (int j = tid; j < T; j += blockDim.x) localMax = fmaxf(localMax, __ldg(sc + j));
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, o));
+  if (lane == 0) warpBuf[warp] = localMax;
+  __syncthreads();
+  if (warp == 0) {
+    float v = lane < nWarps ? warpBuf[lane] : -INFINITY;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) mSh = v;
   }
   __syncthreads();
-  float mx = m, sum = s;
+  const float mx = mSh;
+
+  float localSum = 0.f;
   if (T <= 2048) {
-    for (int j = threadIdx.x; j < T; j += blockDim.x) sw[j] = expf(sc[j] - mx) / sum;
+    for (int j = tid; j < T; j += blockDim.x) {
+      float e = expf(__ldg(sc + j) - mx);
+      sw[j] = e;
+      localSum += e;
+    }
+  } else {
+    for (int j = tid; j < T; j += blockDim.x) localSum += expf(__ldg(sc + j) - mx);
+  }
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) localSum += __shfl_xor_sync(0xffffffffu, localSum, o);
+  if (lane == 0) warpBuf[warp] = localSum;
+  __syncthreads();
+  if (warp == 0) {
+    float v = lane < nWarps ? warpBuf[lane] : 0.f;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (lane == 0) invSumSh = 1.f / v;
+  }
+  __syncthreads();
+  const float invSum = invSumSh;
+
+  const float* zi = z + (size_t)i * T * C;
+  if (T <= 2048) {
+    for (int j = tid; j < T; j += blockDim.x) sw[j] *= invSum;
     __syncthreads();
-    for (int c = threadIdx.x; c < C; c += blockDim.x) {
-      float acc = 0;
-      const float* zr = z + (size_t)i * T * C + c;
-      for (int j = 0; j < T; ++j) acc += sw[j] * zr[(size_t)j * C];
+    for (int c = tid; c < C; c += blockDim.x) {
+      float acc = 0.f;
+      const float* zr = zi + c;
+      for (int j = 0; j < T; ++j) acc = fmaf(sw[j], __ldg(zr + (size_t)j * C), acc);
       pooled[(size_t)i * C + c] = acc;
     }
     return;
   }
-  for (int c = threadIdx.x; c < C; c += blockDim.x) {
-    float acc = 0;
-    for (int j = 0; j < T; ++j) acc += expf(sc[j] - mx) / sum * z[((size_t)i * T + j) * C + c];
-    pooled[(size_t)i * C + c] = acc;
+  // T > 2048: tile softmax weights in 2048-wide SMEM chunks so expf runs once per j instead of C times.
+  if (C <= (int)blockDim.x) {
+    float acc = 0.f;
+    const float* zr = zi + tid;
+    for (int j0 = 0; j0 < T; j0 += 2048) {
+      const int tile = min(2048, T - j0);
+      for (int k = tid; k < tile; k += blockDim.x) sw[k] = expf(__ldg(sc + j0 + k) - mx) * invSum;
+      __syncthreads();
+      if (tid < C) {
+        const float* zt = zr + (size_t)j0 * C;
+        for (int k = 0; k < tile; ++k) acc = fmaf(sw[k], __ldg(zt + (size_t)k * C), acc);
+      }
+      __syncthreads();
+    }
+    if (tid < C) pooled[(size_t)i * C + tid] = acc;
+  } else {
+    for (int c = tid; c < C; c += blockDim.x) pooled[(size_t)i * C + c] = 0.f;
+    for (int j0 = 0; j0 < T; j0 += 2048) {
+      const int tile = min(2048, T - j0);
+      for (int k = tid; k < tile; k += blockDim.x) sw[k] = expf(__ldg(sc + j0 + k) - mx) * invSum;
+      __syncthreads();
+      for (int c = tid; c < C; c += blockDim.x) {
+        float acc = pooled[(size_t)i * C + c];
+        const float* zt = zi + (size_t)j0 * C + c;
+        for (int k = 0; k < tile; ++k) acc = fmaf(sw[k], __ldg(zt + (size_t)k * C), acc);
+        pooled[(size_t)i * C + c] = acc;
+      }
+      __syncthreads();
+    }
   }
 }
 // per atom: logits over bins from its slot's table, then the expectation over [0, 1]

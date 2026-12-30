@@ -149,6 +149,62 @@ int main() {
     }
   }
 
+  // 7. Pocket pGrid must not drop a valid FP32 dist32 hit near the cell boundary (>512 binder tokens).
+  {
+    std::vector<Token> T;
+    T.reserve(520);
+    T.push_back(makeToken(0, 0, NONPOLYMER, {{{32.0f, 0.0f, 0.0f}}}));
+    for (int k = 1; k < 515; ++k) {
+      T.push_back(makeToken(0, k, NONPOLYMER, {{{120.0f, 0.0f, 0.0f}}}));
+    }
+    T.push_back(makeToken(1, 0, PROTEIN, {{{-0x1.fef9dcp-20f, 0.0f, 0.0f}}}));
+    const double cutoff = 32.0 + 1e-11;
+    const float exactD = dist32(T.back().atoms[0], T[0].atoms[0]);
+    if (!((double)exactD < cutoff)) {
+      fprintf(stderr, "FAIL: pocket witness precondition failed (d=%a cutoff=%.17g)\n", exactD, cutoff);
+      return 1;
+    }
+    Options o;
+    o.pocketProp = 0.5;
+    o.contactProp = 0.0;
+    o.cutoffMin = cutoff;
+    o.cutoffMax = cutoff;
+    o.geometricP = 0.0;
+    int calls = 0;
+    Rng r;
+    r.random = [&calls] {
+      const int c = calls++;
+      if (c == 0) return 0.1;  // enter pocket loop
+      if (c == 1) return 0.0;  // sampleD() -> cutoffMin
+      return 0.9;              // exit pocket loop
+    };
+    r.pick = [](int) { return 0; };
+    r.geometric = [](double) { return 1L; };
+    r.sample = [](int, int k) { std::vector<int> v(k); for (int i = 0; i < k; ++i) v[i] = i; return v; };
+    Conditioning c = sample(T, o, r);
+    const int qi = (int)T.size() - 1;
+    if (c.cls[(size_t)qi * (size_t)T.size() + 0] != POCKET_BINDER) {
+      fprintf(stderr, "FAIL: pGrid dropped valid FP32 pocket hit at cell boundary\n");
+      return 1;
+    }
+  }
+
+  // 8. atomWithin32Exact must match dist32's exact square-temporary / FMA-contraction order.
+  {
+    volatile float px = 3.0761707f, py = 2.5904605f, pz = 2.9709740f;
+    volatile float zx = 0.0f, zy = 0.0f, zz = 0.0f;
+    const std::array<float, 3> p = {px, py, pz};
+    const std::array<float, 3> z = {zx, zy, zz};
+    const double cutoff = 5.0;
+    const bool expectIn = (double)dist32(p, z) < cutoff;
+    const auto E = detail::CutEnv::make(cutoff);
+    const bool gotExact = detail::atomWithin32Exact(p[0], p[1], p[2], z[0], z[1], z[2], E);
+    if (gotExact != expectIn) {
+      fprintf(stderr, "FAIL: atomWithin32Exact(%d) != dist32(%d) at cutoff=5.0\n", (int)gotExact, (int)expectIn);
+      return 1;
+    }
+  }
+
   printf("PASS boltz2contact_safety_test\n");
   return 0;
 }

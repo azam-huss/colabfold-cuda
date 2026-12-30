@@ -15,6 +15,8 @@
 // weight decay by Boltz-2's names. The crop is Boltz-2's (boltz2crop.h, BoltzCropper: no chain crop, a neighbourhood of
 // 0-40, at most --crop tokens - 384, its max_tokens - and --crop-atoms atoms, 3,456); the data mix is not ported.
 #pragma once
+#include <string_view>
+#include <unordered_map>
 #include "cli.h"
 #include "boltz2loss.h"
 #include "boltz2sym.h"
@@ -105,11 +107,14 @@ struct Boltz2Recipe {
     os = &o;
     std::vector<g::real> wd(o.ps.all.size(), 0);
     int decayed = 0;
+    static constexpr std::string_view kExclude[7] = {
+        "norm", "rel_pos", ".s_init", ".z_init_", "token_bonds", "embed_atom_features", "dist_bin_pairwise_embed"};
     for (size_t i = 0; i < o.ps.all.size(); ++i) {
       const std::string& nm = o.ps.all[i]->name;
       bool exclude = false;
-      for (const char* k : {"norm", "rel_pos", ".s_init", ".z_init_", "token_bonds", "embed_atom_features", "dist_bin_pairwise_embed"})
-        exclude = exclude || nm.find(k) != std::string::npos;
+      for (const std::string_view k : kExclude) {
+        if (nm.find(k) != std::string::npos) { exclude = true; break; }
+      }
       if (!exclude) { wd[i] = (g::real)3e-3; ++decayed; }
     }
     o.opt.setDecay(wd);
@@ -161,12 +166,12 @@ struct Boltz2Recipe {
   // (override_method), else the entry's method, "other" (4) for one it lacks or the table does not name
   int methodId(const Example& e) const {
     if (e.set == "afdb") return 5;
-    static const std::map<std::string, int> ids = {{"md", 0}, {"x-ray_diffraction", 1}, {"electron_microscopy", 2},
-      {"solution_nmr", 3}, {"solid-state_nmr", 4}, {"neutron_diffraction", 4}, {"electron_crystallography", 4},
-      {"fiber_diffraction", 4}, {"powder_diffraction", 4}, {"infrared_spectroscopy", 4}, {"fluorescence_transfer", 4},
-      {"epr", 4}, {"theoretical_model", 4}, {"solution_scattering", 4}, {"other", 4}};
-    auto it = ids.find(e.method);
-    return it == ids.end() ? 4 : it->second;
+    const std::string_view m = e.method;
+    if (m == "md") return 0;
+    if (m == "x-ray_diffraction") return 1;
+    if (m == "electron_microscopy") return 2;
+    if (m == "solution_nmr") return 3;
+    return 4;
   }
   bool structureLosses() const { return structure; }
 
@@ -182,19 +187,42 @@ struct Boltz2Recipe {
     const int depth = U(gen) > 0.05 ? std::uniform_int_distribution<int>(1, 8193)(gen) : 1;
     std::vector<int> rows;
     if (e.P > depth) {
-      std::vector<int> rest(e.P - 1); for (int i = 0; i < e.P - 1; ++i) rest[i] = i + 1;
-      for (int i = 0; i < depth - 1; ++i) std::swap(rest[i], rest[std::uniform_int_distribution<int>(i, (int)rest.size() - 1)(gen)]);
-      rows.push_back(0); rows.insert(rows.end(), rest.begin(), rest.begin() + (depth - 1));
-    } else for (int r = 0; r < e.P; ++r) rows.push_back(r);
-    keepMsaRows(e, rows);
-    const int n = e.n, W = e.profW;
-    std::fill(e.profile.begin(), e.profile.end(), 0.f); std::fill(e.delMean.begin(), e.delMean.end(), 0.f);
-    for (int r = 0; r < e.P; ++r)
-      for (int t = 0; t < n; ++t) {
-        const int code = e.msaCode[(size_t)r * n + t];
-        if (code >= 0 && code < W) e.profile[(size_t)t * W + code] = (float)((double)e.profile[(size_t)t * W + code] + 1.0 / e.P);
-        e.delMean[t] = (float)((double)e.delMean[t] + e.msaDel[(size_t)r * n + t] / e.P);
+      rows.reserve((size_t)depth);
+      rows.push_back(0);
+      if (depth > 1) {
+        std::vector<int> rest((size_t)(e.P - 1));
+        for (int i = 0; i < e.P - 1; ++i) rest[(size_t)i] = i + 1;
+        for (int i = 0; i < depth - 1; ++i)
+          std::swap(rest[(size_t)i], rest[(size_t)std::uniform_int_distribution<int>(i, (int)rest.size() - 1)(gen)]);
+        rows.insert(rows.end(), rest.begin(), rest.begin() + (depth - 1));
       }
+    } else {
+      rows.reserve((size_t)e.P);
+      for (int r = 0; r < e.P; ++r) rows.push_back(r);
+    }
+    keepMsaRows(e, rows);
+    const int P = e.P, n = e.n, W = e.profW;
+    std::fill(e.profile.begin(), e.profile.end(), 0.f);
+    std::fill(e.delMean.begin(), e.delMean.end(), 0.f);
+    if (P <= 0 || n <= 0) return;
+    const float fP = (float)P;
+    const double invP = 1.0 / (double)P;
+    const int* codeData = e.msaCode.data();
+    const float* delData = e.msaDel.data();
+    float* prof = e.profile.data();
+    float* delMean = e.delMean.data();
+    for (int r = 0; r < P; ++r) {
+      const int* codeRow = codeData + (size_t)r * n;
+      const float* delRow = delData + (size_t)r * n;
+      for (int t = 0; t < n; ++t) {
+        const int code = codeRow[t];
+        if (code >= 0 && code < W) {
+          float& pCell = prof[(size_t)t * W + code];
+          pCell = (float)((double)pCell + invP);
+        }
+        delMean[t] = (float)((double)delMean[t] + (double)(delRow[t] / fP));
+      }
+    }
   }
   std::vector<int> cycleRows(const Example& e, std::mt19937_64&, int S) const {
     std::vector<int> r(std::min(S, e.P)); for (size_t i = 0; i < r.size(); ++i) r[i] = (int)i; return r;
@@ -239,10 +267,18 @@ struct Boltz2Recipe {
     // unconditioned (counted); the confidence stage draws only when asked (its proportions 0 by default), the drawn
     // conditioning into the trunk and the head both
     if (draw && (condOpt.pocketProp > 0 || condOpt.contactProp > 0)) {
-      std::vector<int> chain(e.n), mol(e.n); std::map<int, int> at;
+      std::vector<int> chain(e.n), mol(e.n);
+      std::unordered_map<int, int> at;
+      int lastAsym = 0, lastIdx = -1;
       for (int t = 0; t < e.n; ++t) {
-        if (!at.count(e.asym[t])) { const int k = (int)at.size(); at[e.asym[t]] = k; }
-        chain[t] = at[e.asym[t]]; mol[t] = Lay.ligand[t] ? 3 : Lay.dna[t] ? 1 : Lay.rna[t] ? 2 : 0;
+        const int asym = e.asym[t];
+        if (lastIdx < 0 || asym != lastAsym) {
+          const auto ins = at.emplace(asym, (int)at.size());
+          lastAsym = asym;
+          lastIdx = ins.first->second;
+        }
+        chain[t] = lastIdx;
+        mol[t] = Lay.ligand[t] ? 3 : Lay.dna[t] ? 1 : Lay.rna[t] ? 2 : 0;
       }
       const auto T = b2contact::tokens(e.n, e.dense, chain.data(), e.ri.data(), mol.data(), x.B.center, Lay.exists, e.xt, e.gm);
       try {
@@ -306,12 +342,36 @@ struct Boltz2Recipe {
     const auto sH = g::host(single, (size_t)n * Cs);
     const auto wH = g::host(os->bm.params[bfW].w, os->bm.params[bfW].n), bH = g::host(os->bm.params[bfB].w, bfBins);
     std::vector<double> lg((size_t)n * bfBins), gl(lg.size(), 0);
-    for (int t = 0; t < n; ++t)
-      for (int k = 0; k < bfBins; ++k) {
-        double v = bH[k];
-        for (int q = 0; q < Cs; ++q) v += (double)sH[(size_t)t * Cs + q] * wH[(size_t)k * Cs + q];
-        lg[(size_t)t * bfBins + k] = v;
+    const g::real* sData = sH.data();
+    const g::real* wData = wH.data();
+    const g::real* bData = bH.data();
+    double* lgData = lg.data();
+    for (int t = 0; t < n; ++t) {
+      const g::real* sRow = sData + (size_t)t * Cs;
+      double* lgRow = lgData + (size_t)t * bfBins;
+      int k = 0;
+      for (; k + 3 < bfBins; k += 4) {
+        const g::real* w0 = wData + (size_t)(k + 0) * Cs;
+        const g::real* w1 = wData + (size_t)(k + 1) * Cs;
+        const g::real* w2 = wData + (size_t)(k + 2) * Cs;
+        const g::real* w3 = wData + (size_t)(k + 3) * Cs;
+        double v0 = bData[k + 0], v1 = bData[k + 1], v2 = bData[k + 2], v3 = bData[k + 3];
+        for (int q = 0; q < Cs; ++q) {
+          const double sq = (double)sRow[q];
+          v0 += sq * w0[q];
+          v1 += sq * w1[q];
+          v2 += sq * w2[q];
+          v3 += sq * w3[q];
+        }
+        lgRow[k + 0] = v0; lgRow[k + 1] = v1; lgRow[k + 2] = v2; lgRow[k + 3] = v3;
       }
+      for (; k < bfBins; ++k) {
+        const g::real* wRow = wData + (size_t)k * Cs;
+        double v = bData[k];
+        for (int q = 0; q < Cs; ++q) v += (double)sRow[q] * wRow[q];
+        lgRow[k] = v;
+      }
+    }
     // (the AFDB set's B-factors zeroed - featurizerv2_train.py's override_bfactor, bfactor * 0.0 - so its loss masks
     // every token: an AFDB model's B-factor column is its pLDDT, not a B-factor; and so every predicted set's, whose
     // column make_of3_example.py keeps for RF3's pLDDT mask)
@@ -321,16 +381,63 @@ struct Boltz2Recipe {
     if (!train) return nullptr;
     bfGradW.assign(wH.size(), 0); bfGradB.assign(bfBins, 0);
     std::vector<double> ds((size_t)n * Cs, 0);
-    for (int t = 0; t < n; ++t)
-      for (int k = 0; k < bfBins; ++k) {
-        const double gk = gl[(size_t)t * bfBins + k];
-        if (gk == 0) continue;
-        bfGradB[k] += gk;
-        for (int q = 0; q < Cs; ++q) {
-          ds[(size_t)t * Cs + q] += gk * wH[(size_t)k * Cs + q];
-          bfGradW[(size_t)k * Cs + q] += gk * sH[(size_t)t * Cs + q];
+    const double* glData = gl.data();
+    double* dsData = ds.data();
+    double* gWData = bfGradW.data();
+    double* gBData = bfGradB.data();
+    for (int t = 0; t < n; ++t) {
+      const g::real* sRow = sData + (size_t)t * Cs;
+      const double* glRow = glData + (size_t)t * bfBins;
+      double* dsRow = dsData + (size_t)t * Cs;
+      int k = 0;
+      for (; k + 3 < bfBins; k += 4) {
+        const double g0 = glRow[k + 0], g1 = glRow[k + 1], g2 = glRow[k + 2], g3 = glRow[k + 3];
+        if (g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0) continue;
+        if (g0 != 0 && g1 != 0 && g2 != 0 && g3 != 0) {
+          gBData[k + 0] += g0; gBData[k + 1] += g1; gBData[k + 2] += g2; gBData[k + 3] += g3;
+          const g::real* w0 = wData + (size_t)(k + 0) * Cs;
+          const g::real* w1 = wData + (size_t)(k + 1) * Cs;
+          const g::real* w2 = wData + (size_t)(k + 2) * Cs;
+          const g::real* w3 = wData + (size_t)(k + 3) * Cs;
+          double* gw0 = gWData + (size_t)(k + 0) * Cs;
+          double* gw1 = gWData + (size_t)(k + 1) * Cs;
+          double* gw2 = gWData + (size_t)(k + 2) * Cs;
+          double* gw3 = gWData + (size_t)(k + 3) * Cs;
+          for (int q = 0; q < Cs; ++q) {
+            const double sq = (double)sRow[q];
+            double dq = dsRow[q];
+            dq += g0 * w0[q]; gw0[q] += g0 * sq;
+            dq += g1 * w1[q]; gw1[q] += g1 * sq;
+            dq += g2 * w2[q]; gw2[q] += g2 * sq;
+            dq += g3 * w3[q]; gw3[q] += g3 * sq;
+            dsRow[q] = dq;
+          }
+        } else {
+          for (int j = 0; j < 4; ++j) {
+            const double gk = glRow[k + j];
+            if (gk == 0) continue;
+            gBData[k + j] += gk;
+            const g::real* wRow = wData + (size_t)(k + j) * Cs;
+            double* gWRow = gWData + (size_t)(k + j) * Cs;
+            for (int q = 0; q < Cs; ++q) {
+              dsRow[q] += gk * wRow[q];
+              gWRow[q] += gk * sRow[q];
+            }
+          }
         }
       }
+      for (; k < bfBins; ++k) {
+        const double gk = glRow[k];
+        if (gk == 0) continue;
+        gBData[k] += gk;
+        const g::real* wRow = wData + (size_t)k * Cs;
+        double* gWRow = gWData + (size_t)k * Cs;
+        for (int q = 0; q < Cs; ++q) {
+          dsRow[q] += gk * wRow[q];
+          gWRow[q] += gk * sRow[q];
+        }
+      }
+    }
     std::vector<g::real> dr(ds.begin(), ds.end());
     g::real* bfDs = d.zeros(dr.size());
     GK(cudaMemcpyAsync(bfDs, dr.data(), dr.size() * sizeof(g::real), cudaMemcpyHostToDevice, STREAM));

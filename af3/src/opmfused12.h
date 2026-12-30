@@ -17,6 +17,9 @@
 #ifndef LF_OPM_CB2_SM12   // two c blocks of the left operand in a tile on a card under 114 SMs (same bytes); 0: one
 #define LF_OPM_CB2_SM12 1
 #endif
+#ifndef LF_OPM_FUSED_WIDE_SM12  // opt-in wide (C in {256,320,384,448,512}) single-kernel fused MXFP8 OPM on sm_120a/121a
+#define LF_OPM_FUSED_WIDE_SM12 0
+#endif
 #if LF_OPM_FUSED_SM12
 #include <cstdint>
 #include <cstddef>
@@ -28,6 +31,9 @@ namespace opm12 {
 // and 512 B alignment on all TMA SWIZZLE_64B buffers).
 inline constexpr size_t MX_SMEM  = 84048;
 inline constexpr size_t H16_SMEM = 99920;
+#if LF_OPM_FUSED_WIDE_SM12
+inline constexpr size_t MX_WIDE_SMEM = 91744;   // 3-stage sLR + 4-slab sP + 3-stage sW + sSfP + barriers
+#endif
 
 // Runtime capability probes (never called during CUDA graph capture):
 //   readyMx8() verifies sm_120a SASS via 32-thread launch-bound probe, raises MX_SMEM, and resolves TMA encoder.
@@ -51,5 +57,15 @@ void runMx8(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t*
 void runH16(bool pair16, const half* L, const half* R, half* lrBuf, const half* w16,
             const float* bias, const float* norm, float* pair, float* keep,
             int n, int S, float scL, float scR, float up, bool after, unsigned* ovf, cudaStream_t stream);
+
+#if LF_OPM_FUSED_WIDE_SM12
+// Opt-in wide (C in {256, 320, 384, 448, 512}) single-kernel fused MXFP8 OPM on sm_120a / sm_121a:
+//   Exact bit-for-bit column parity with C=128 opmFusedMx8K; 0 B stack/spills; no opm.Pt/Pp/X HBM traffic.
+bool readyWideMx8();
+void packWOutWideMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, int C, cudaStream_t stream, unsigned* ovf = nullptr);
+bool runWideMx8(int C, bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
+                const uint8_t* w8, const uint32_t* sfW, const float* bias, const float* norm,
+                float* pair, float* keep, int n, int S, bool after, unsigned* ovf, cudaStream_t stream);
+#endif
 }  // namespace opm12
 #endif

@@ -193,8 +193,9 @@ __global__ void layerNormK(const float* x, TY* y, size_t rows, int C, const floa
     float n = (xr[c] - mean) * inv;
     if (scale) n *= scale[c];
     if (offset) n += offset[c];
-    if constexpr (std::is_same_v<TY, half>) y[row * ldy + c] = __float2half(n);
-    else y[row * ldy + c] = n;
+    if constexpr (std::is_same_v<TY, half>) { y[row * ldy + c] = __float2half(n); }
+    else if constexpr (std::is_same_v<TY, __nv_bfloat16>) { y[row * ldy + c] = __float2bfloat16(n); }
+    else { y[row * ldy + c] = n; }
   }
 }
 template <int MAX_K, bool EXACT, class TY = float>
@@ -234,8 +235,9 @@ layerNormRegK(const float* x, TY* y, size_t rows, int C,
       float n = (xv[k] - mean) * inv;
       if (scale) n *= __ldg(scale + c);
       if (offset) n += __ldg(offset + c);
-      if constexpr (std::is_same_v<TY, half>) yr[c] = __float2half(n);
-      else yr[c] = n;
+      if constexpr (std::is_same_v<TY, half>) { yr[c] = __float2half(n); }
+      else if constexpr (std::is_same_v<TY, __nv_bfloat16>) { yr[c] = __float2bfloat16(n); }
+      else { yr[c] = n; }
     }
   }
 }
@@ -277,8 +279,9 @@ layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __re
     float n = (xv[k] - mean) * inv;
     if (yr1) yr1[c] = n * __ldg(scale1 + c) + __ldg(offset1 + c);
     float n2 = n * __ldg(scale2 + c) + __ldg(offset2 + c);
-    if constexpr (std::is_same_v<TY2, half>) yr2[c] = __float2half(n2);
-    else yr2[c] = n2;
+    if constexpr (std::is_same_v<TY2, half>) { yr2[c] = __float2half(n2); }
+    else if constexpr (std::is_same_v<TY2, __nv_bfloat16>) { yr2[c] = __float2bfloat16(n2); }
+    else { yr2[c] = n2; }
   }
 }
 // A wide row (C = 512 V, past the register kernels' 1,152): a block of 128 threads a row, V float4s a thread held in
@@ -319,7 +322,13 @@ __device__ __forceinline__ void layerNormWideStore(TY* yr, int c, float a, float
     __half2 lo = __floats2half2_rn(a, b), hi = __floats2half2_rn(c2, d);
     uint2 u; u.x = *reinterpret_cast<unsigned*>(&lo); u.y = *reinterpret_cast<unsigned*>(&hi);
     *reinterpret_cast<uint2*>(yr + c) = u;
-  } else *reinterpret_cast<float4*>(yr + c) = make_float4(a, b, c2, d);
+  } else if constexpr (std::is_same_v<TY, __nv_bfloat16>) {
+    __nv_bfloat162 lo = __floats2bfloat162_rn(a, b), hi = __floats2bfloat162_rn(c2, d);
+    uint2 u; u.x = *reinterpret_cast<unsigned*>(&lo); u.y = *reinterpret_cast<unsigned*>(&hi);
+    *reinterpret_cast<uint2*>(yr + c) = u;
+  } else {
+    *reinterpret_cast<float4*>(yr + c) = make_float4(a, b, c2, d);
+  }
 }
 template <int V, class TY>
 __global__ void __launch_bounds__(128) layerNormWideK(const float* x, TY* y, int ldx, int ldy,
@@ -437,7 +446,7 @@ __device__ __forceinline__ float geluF(float x) { return 0.5f * x * (1.f + erff(
 template <class TY = float>
 __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t rows, int F) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  constexpr uintptr_t gAlign = std::is_same_v<TY, half> ? 7 : 15;
+  constexpr uintptr_t gAlign = sizeof(TY) == 2 ? 7 : 15;
   if ((F & 3) == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)g & gAlign) == 0) {
     int f4 = F >> 2;
     size_t n4 = rows * (size_t)f4;
@@ -469,6 +478,11 @@ __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t 
       __half2 h1 = __floats2half2_rn(o2, o3);
       reinterpret_cast<uint2*>(g)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0),
                                                   *reinterpret_cast<const unsigned*>(&h1));
+    } else if constexpr (std::is_same_v<TY, __nv_bfloat16>) {
+      __nv_bfloat162 b0 = __floats2bfloat162_rn(o0, o1);
+      __nv_bfloat162 b1 = __floats2bfloat162_rn(o2, o3);
+      reinterpret_cast<uint2*>(g)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&b0),
+                                                  *reinterpret_cast<const unsigned*>(&b1));
     } else {
       reinterpret_cast<float4*>(g)[t] = make_float4(o0, o1, o2, o3);
     }
@@ -480,6 +494,7 @@ __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t 
     size_t r = i / (size_t)F; int c = (int)(i % (size_t)F);
     float v = siluF(h[r * 2 * (size_t)F + c]) * h[r * 2 * (size_t)F + (size_t)F + c];
     if constexpr (std::is_same_v<TY, half>) { g[i] = __float2half(v); }
+    else if constexpr (std::is_same_v<TY, __nv_bfloat16>) { g[i] = __float2bfloat16(v); }
     else { g[i] = v; }
   }
 }

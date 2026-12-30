@@ -1,7 +1,8 @@
-// ef2trans12host.cuh - Host dispatcher & weight cache for Blackwell cf-ef2 single-pass C=256 SwiGLU pair transition.
+// ef2trans12host.cuh - Host dispatcher & weight cache for Blackwell/Ada cf-ef2 single-pass C=256 SwiGLU pair transition.
 // Included inside ef2/src/trunk.cuh when LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU).
 #pragma once
 #include "ef2trans12.h"
+#include "ef2mx8.h"
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
 
 namespace ef2tr12 {
@@ -24,11 +25,17 @@ inline cudaEvent_t packSyncEvent() {
   return ev;
 }
 
-inline bool ensureReady() {
+inline bool ensureReady(bool sm89) {
+  static LF_TLS int stDev = -1;
   static LF_TLS int st = -1;
-  if (st < 0) {
+  static LF_TLS bool stSm89 = false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+  if (st < 0 || stDev != dev || stSm89 != sm89) {
     if (capturingNow()) return false;
-    st = ready() ? 1 : 0;
+    st = ready(sm89) ? 1 : 0;
+    stDev = dev;
+    stSm89 = sm89;
   }
   return st == 1;
 }
@@ -89,7 +96,7 @@ inline bool overflowed() {
   return v != 0u;
 }
 
-inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf) {
+inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf, bool sm89) {
   struct CacheEntry { PackedW pw; bool ok = false; };
   static LF_TLS std::map<std::string, CacheEntry> cache;
   static LF_TLS uint32_t* dTmp3 = nullptr;
@@ -106,7 +113,7 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf)
     hooked = true;
   }
   auto it = cache.find(Tn);
-  if (it != cache.end()) return (it->second.ok && it->second.pw.I == I) ? &it->second.pw : nullptr;
+  if (it != cache.end()) return (it->second.ok && it->second.pw.I == I && it->second.pw.sm89 == sm89) ? &it->second.pw : nullptr;
   if (capturingNow()) return nullptr;
 
   const half* dW1 = Fh(Tn + "transition1");
@@ -131,7 +138,7 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf)
   bool ok = false;
   {
     CaptureRelaxed scope;
-    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3);
+    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3, sm89);
   }
   if (!ok) {
     OVF_USED = true;  // preserve sticky overflow report if packWeights tripped *ovf
@@ -145,19 +152,32 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf)
 }
 
 inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
-  if (OVF_OFF || OVF_HOLD || ccMajor() != 12 || !PAIR16 || !fp8Tensor()) return false;
+  const bool sm89 = (LF_EF2_TRANS89 && ccOf() == 89);
+  if (OVF_OFF || OVF_HOLD || (!sm89 && ccMajor() != 12) || !PAIR16 || !fp8Tensor()) return false;
   if (C != C_WIDTH || I < 64 || (I & 63) != 0 || P == 0 || !pair) return false;
   const float* lnS = F(Tn + "inputLayerNormScale");
   const float* lnO = F(Tn + "inputLayerNormOffset");
   if (!lnS || !lnO) return false;
   if ((((uintptr_t)pair | (uintptr_t)lnS | (uintptr_t)lnO) & 15) != 0) return false;
-  if (!fitsSmem(SMEM) || !ensureReady()) return false;
+  const size_t needSmem = sm89 ? SMEM_89 : SMEM;
+  if (!fitsSmem(needSmem) || !ensureReady(sm89)) return false;
   unsigned* ovf = ovfDev();
   if (!ovf) return false;
-  const PackedW* pw = cachedWeights(Tn, I, ovf);
+  const PackedW* pw = cachedWeights(Tn, I, ovf, sm89);
   if (!pw) return false;
   OVF_USED = true;
-  launch(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
+#if LF_EF2_TRANS12_H16W1 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  const bool recycles = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
+  if (!OVF_OFF && !OVF_HOLD && recycles && ccOf() == 120 && approxAllowed(2)) {
+    launchH16W1(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
+    return true;
+  }
+#endif
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+  if (sm89 || !ef2mx8::launchEf2Trans1P(pw->tmW1, pw->tmW2, pw->invS1, pw->invS2,
+                                reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, pw->I, ovf, STREAM))
+#endif
+    launch(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
   return true;
 }
 

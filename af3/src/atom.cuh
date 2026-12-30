@@ -3301,7 +3301,9 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual, o.slotRope };
   static const bool aggr16 = hopperKernels();
   static const bool fuseHalve = true;
-  const bool useAggr16 = ATOM_HALF && (aggr16 || atom80::useAggr16()) && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
+  // RF3's chirality gradient can leave a large finite residual. Keep both the
+  // projection input and output in float. This also skips the fused FFN half store.
+  const bool useAggr16 = ATOM_HALF && !chiral && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (aggr16 || atom80::useAggr16()) && !(ATOM_S1 > ATOM_S0 && NS == 1) && (C & 3) == 0 && (o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024 && qRows == (size_t)NS * q1;
   half* act16 = useAggr16 ? scratch<half>("enc.aggr.x16", qRows * C) : nullptr;
   bool didAct16 = false;
   bool prevFolded = false;
@@ -3462,6 +3464,10 @@ inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   float* rows = scratch<float>("esm.rows", std::max<size_t>(1, total) * E);
   size_t row = 0, at = 0;
   std::vector<size_t> rowOf(chains), idsOf(chains);
+#if LF_ESM2_FP8_ENABLED
+  esm2::PersistFp8Scope fp8Scope(chains > 1);
+#endif
+#line 3465
   for (size_t c = 0; c < chains; ++c) {
     int L = lens[c];
     rowOf[c] = row; idsOf[c] = at;

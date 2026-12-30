@@ -31,6 +31,7 @@ constexpr float QMAX_E4M3 = 448.0f;
 static_assert(TRIIN_SMEM == 32768, "triIn 32 KB SMEM budget");
 static_assert((size_t)4 * 2 * 16 * 80 <= TRIIN_SMEM, "triIn a/b epilogue overlay fits");
 static_assert((size_t)4 * 16 * 80 <= TRIIN_SMEM, "triIn e4m3 t2 epilogue overlay fits");
+static_assert((size_t)4 * 16 * 144 <= (size_t)4 * 2 * 16 * 80, "triIn FP16 t2 overlay fits inside the a/b overlay's footprint");
 static_assert((size_t)3 * 64 * 64 <= triOutSmem(256), "triOut 3-stage W8 ring fits in Ps overlay");
 
 __device__ __forceinline__ int kperm(int k) {
@@ -334,7 +335,7 @@ template <int C, bool TR>
 static __global__ void __launch_bounds__(128, 2)
 triInGemmAdaK(const uint8_t* __restrict__ x8, const uint8_t* __restrict__ w8,
               const float* __restrict__ rowInv, const float* __restrict__ colInv,
-              const float* __restrict__ mask, F8* __restrict__ a8, F8* __restrict__ b8, F8* __restrict__ t2,
+              const float* __restrict__ mask, F8* __restrict__ a8, F8* __restrict__ b8, T2In* __restrict__ t2,
               int n, int np, size_t cs, size_t qBase, int liveAb, unsigned* __restrict__ ovf) {
 #if TRIWA_DEV
   constexpr int NK64 = C / 64, NAB = C / 32, WM = 64, MT = 4, NT = 8;
@@ -497,7 +498,11 @@ triInGemmAdaK(const uint8_t* __restrict__ x8, const uint8_t* __restrict__ w8,
     // 64-byte full-sector coalesced e4m3 t2 stores: 16 rows x 64 bytes buffered per mt in overlay SMEM (LDO=80).
     const int cBase = (t - NAB) * 128 + wn * 64;
     if (cBase < C) {
+#if LF_TRI_WIDE_ADA_HALFGATE
+      constexpr int LDO = 144;   // 64 FP16 gate columns = 128 B a row, +16 B pad
+#else
       constexpr int LDO = 80;
+#endif
       uint8_t* Os = sg + (size_t)warp * (16 * LDO);
       const int c16 = (lane & 3) * 16, rL = lane >> 2;
       auto t2Row = [&](size_t q) -> size_t {
@@ -525,19 +530,47 @@ triInGemmAdaK(const uint8_t* __restrict__ x8, const uint8_t* __restrict__ w8,
           const float g2 = fv[2] * (ir1 * sc[j].x), g3 = fv[3] * (ir1 * sc[j].y);
           if (live0) badEpi |= !(isfinite(g0) && isfinite(g1));
           if (live1) badEpi |= !(isfinite(g2) && isfinite(g3));
+#if LF_TRI_WIDE_ADA_HALFGATE
+          // Saturate to FP16's finite range as the E4M3 form saturates to its own (SATFINITE): +-Inf and large values
+          // clamp to +-65504, and a NaN stays NaN (fminf/fmaxf alone would return the finite bound for a NaN).
+          auto sat = [](float v) { return isnan(v) ? v : fminf(fmaxf(v, -65504.f), 65504.f); };
+          auto h2 = [&](float a, float b) { return __floats2half2_rn(sat(a), sat(b)); };
+          *reinterpret_cast<__half2*>(Os + g * LDO + col * 2)       = h2(g0, g1);
+          *reinterpret_cast<__half2*>(Os + (g + 8) * LDO + col * 2) = h2(g2, g3);
+#else
           *reinterpret_cast<uint16_t*>(Os + g * LDO + col)       = (uint16_t)e4x2(g0, g1);
           *reinterpret_cast<uint16_t*>(Os + (g + 8) * LDO + col) = (uint16_t)e4x2(g2, g3);
+#endif
         }
         __syncwarp();
-        if (cBase + c16 < C) {
+        {
+#if LF_TRI_WIDE_ADA_HALFGATE
+          // FP16 gate rows are 128 B: eight lanes a row, one 16-byte store each, so a warp store fills whole
+          // 32-byte sectors once (16 per store instead of 32). Drain layout from KITE's review of #1379.
+          (void)c16; (void)rL;
+          const int cH = 8 * (lane & 7), rH = lane >> 3;
 #pragma unroll
-          for (int k = 0; k < 2; ++k) {
-            const int rr = k * 8 + rL;
+          for (int k = 0; k < 4; ++k) {
+            const int rr = 4 * k + rH;
             const size_t q = qBaseMt + (size_t)rr;
-            if (q < pp)
-              *reinterpret_cast<uint4*>(t2 + t2Row(q) * (size_t)C + cBase + c16) =
-                  *reinterpret_cast<const uint4*>(Os + rr * LDO + c16);
+            if (q < pp && cBase + cH < C) {
+              *reinterpret_cast<uint4*>(t2 + t2Row(q) * (size_t)C + cBase + cH) =
+                  *reinterpret_cast<const uint4*>(Os + rr * LDO + 2 * cH);
+            }
           }
+#else
+          if (cBase + c16 < C) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+              const int rr = k * 8 + rL;
+              const size_t q = qBaseMt + (size_t)rr;
+              if (q < pp) {
+                *reinterpret_cast<uint4*>(t2 + t2Row(q) * (size_t)C + cBase + c16) =
+                    *reinterpret_cast<const uint4*>(Os + rr * LDO + c16);
+              }
+            }
+          }
+#endif
         }
         if (mt < MT - 1) __syncwarp();
       }
@@ -996,7 +1029,7 @@ static bool launchTriInWidth(bool pair16, const float* pair, const float* mask,
                              const float* lnScale, const float* lnOffset,
                              const uint8_t* w8, const float* colInv,
                              uint8_t* x8, float* rowInv, int rChunk,
-                             F8* a8, F8* b8, F8* t2,
+                             F8* a8, F8* b8, T2In* t2,
                              int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream) {
   constexpr int NT2 = (C + 127) / 128;
   const int ntLive = liveAb + NT2;
@@ -1021,7 +1054,7 @@ bool launchTriIn(bool pair16, bool tr, int C,
                  const float* lnScale, const float* lnOffset,
                  const uint8_t* w8, const float* colInv,
                  uint8_t* x8, float* rowInv, int rChunk,
-                 F8* a8, F8* b8, F8* t2,
+                 F8* a8, F8* b8, T2In* t2,
                  int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream) {
   auto go = [&](auto cTag) -> bool {
     constexpr int CC = decltype(cTag)::value;

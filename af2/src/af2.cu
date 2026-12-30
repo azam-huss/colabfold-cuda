@@ -1158,6 +1158,16 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
 #endif
+#if LF_AF2_FLASH80
+  if (flash80::on()) (void)fl90::pvOvfDev();
+#endif
+#if LF_AF2_MSA_SM8X
+  (void)msa8x::on();
+  (void)msa8x::onF8();
+#endif
+#if LF_AF2_ATTN89
+  af2W8h::prepareModel();
+#endif
   // A later pass can fail while earlier callbacks still borrow hAsym and the other host arrays.
   struct PassGuard {
     bool active;
@@ -1552,6 +1562,16 @@ static int foldMain(int argc, char** argv) {
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
 #endif
+#if LF_AF2_FLASH80
+  if (flash80::on()) (void)fl90::pvOvfDev();
+#endif
+#if LF_AF2_MSA_SM8X
+  (void)msa8x::on();
+  (void)msa8x::onF8();
+#endif
+#if LF_AF2_ATTN89
+  af2W8h::prepareModel();
+#endif
   if (!warmShape.empty()) {
     int wl = 0, wn = 1, we = 1, wt = 0;
     if (sscanf(warmShape.c_str(), "%d,%d,%d,%d", &wl, &wn, &we, &wt) < 1 || wl < 1) { fprintf(stderr, "--warm=L,N,E,T\n"); return 1; }
@@ -1623,6 +1643,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
         af2_pair_ada::FUSE_TIN = {};
         af2_pair_ada::FUSE_TRANS = {};
+#endif
+#if LF_AF2_GRID12 && LF_GATE_OUT_SM12
+        go12::GATE_OUT12 = go12::GateOut12{};
+        af2grid12::STATE = af2grid12::GateState{};
 #endif
         releaseScratch();
       }

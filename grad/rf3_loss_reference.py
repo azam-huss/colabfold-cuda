@@ -33,6 +33,7 @@ sigma = vals[9]
 exists = rd("exists").astype(bool).reshape(n, dense)
 tok = rd("tok").reshape(n, 7)
 slots = [t * dense + k for t in range(n) for k in range(dense) if exists[t, k]]
+slot_at = {s_: a_ for a_, s_ in enumerate(slots)}
 tok_of = torch.tensor([s // dense for s in slots])
 flat = lambda v, w: v.reshape(n * dense, w)[slots]
 T = lambda v: torch.tensor(np.asarray(v, dtype=np.float64))
@@ -125,7 +126,6 @@ if os.path.exists(f"{D}/capCases.bin"):
 
 # ---- the chirality term: RF3's own calc_chiral_grads_flat_impl (the denoiser's input, rf3chiral.cuh) on two samples -
 # the case's prediction and truth at 1/16 - with the input's centres and ideal angles, in float64
-import os
 if os.path.exists(f"{D}/chGrad.bin"):
     from rf3.loss.loss import calc_chiral_grads_flat_impl
     pos = torch.tensor(rd("chPos").reshape(2, n * dense, 3))
@@ -142,14 +142,12 @@ if os.path.exists(f"{D}/chGrad.bin"):
 
 # ---- the confidence losses: RF3's own ConfidenceLoss (confidence_loss.yaml's settings) on the case's prediction, truth and
 # logits, the frames ours (rf3_frames.py's atomised ones, by name the polymers') put in its own form
-import os
 from types import SimpleNamespace
 if os.path.exists(f"{D}/rf3Conf.bin"):
     from rf3.loss.af3_confidence_loss import ConfidenceLoss
     from rf3.chemical import NHEAVY
     cv = rd("rf3Conf")
     fr = rd("rf3Frames").reshape(n, 5).astype(int)
-    slot_at = {s_: a_ for a_, s_ in enumerate(slots)}
     counts = np.bincount(tok_of.numpy(), minlength=n)
     first = np.concatenate([[0], np.cumsum(counts)[:-1]])
     is_real = torch.zeros(n, 36, dtype=torch.bool)
@@ -204,7 +202,7 @@ if os.path.exists(f"{D}/rf3Conf.bin"):
     pae64 = (cl.cce(lg64, binned) * valid).sum() / (valid.sum() + cl.eps)     # (its forward's two lines after calc_pae)
     pae64.backward()
     check("PAE", cv[2], float(pae64), 1e-9)
-    print(f"  (PAE, RF3 in float32   C++ {cv[2]:.10f}  RF3 {pae32:.10f}  rel {abs(cv[2] - pae32) / abs(pae32):.2e} - its precision's floor)")
+    print(f"  (PAE, RF3 in float32   C++ {cv[2]:.10f}  RF3 {pae32:.10f}  rel {abs(cv[2] - pae32) / max(abs(pae32), 1e-12):.2e} - its precision's floor)")
     def back(g, K):   # (its [I, NHEAVY, K] gradient onto our dense slots)
         out = np.zeros((A, K))
         for a_ in range(A): out[a_] = g[tok_of[a_], a_ - first[tok_of[a_]]].numpy()
@@ -219,7 +217,12 @@ if os.path.exists(f"{D}/rf3Conf.bin"):
 if os.path.exists(f"{D}/symX.bin"):
     from rf3.loss.af3_losses import ResidueSymmetryResolution, SubunitSymmetryResolution
     xs = T(flat(rd("symX"), 3))[None]
-    entity = np.fromfile(f"{D}/entity.bin", dtype=np.float64).astype(int) if os.path.exists(f"{D}/entity.bin") else None
+    entity_path = f"{D}/entity.bin"
+    if not os.path.exists(entity_path):
+        raise FileNotFoundError(f"{entity_path}: required for symmetry resolution when symX.bin is present")
+    entity = np.fromfile(entity_path, dtype=np.float64).astype(int)
+    if len(entity) != n:
+        raise ValueError(f"{entity_path}: expected {n} entries, got {len(entity)}")
     mol_iid = torch.tensor(tok[:, 4].astype(int))[tok_of]
     first_ent = {}                                       # (a molecule's entity its first token's and its atom count, rf3sym.h's)
     for t in range(n): first_ent.setdefault(int(tok[t, 4]), int(entity[t]))

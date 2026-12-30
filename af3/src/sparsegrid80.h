@@ -43,9 +43,13 @@
 //   LF_SPARSE_GRID80_WIDE_K      : kept keys for wide kernel when N <= 1536, multiple of 64 in [64, 256] (default 128)
 //   LF_SPARSE_GRID80_WIDE_K_LONG : kept keys for wide kernel when N > 1536 (e.g. 2x structural.refine),
 //                                  multiple of 64 in [64, 256] (default 192)
+//   LF_SPARSE_GRID80_WIDE_REUSE_BIAS: reuse private bias summaries across row chunks in one grid (default 0)
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 (default) opens the wide form on sm_86 too, the same kernel and choice as on sm_80
 //   LF_SPARSE_GRID80_WIDE_SM89   : 1 tries fixed K on Ada for Boltz-2 and RF3 with --no-fp8 --approx (default 0)
+//   LF_SPARSE_GRID80_SBLK_REG    : 1 replaces __shared__ int sBlk[<=32] with 1 register/lane + __shfl_sync
+//                                  in sparseFlash80K/sparseFlash80AdaptK (0 B static SMEM -> 4 CTAs/SM
+//                                  on 164 KB sm_80 with 1 KB/CTA reserved). Default 1 for sm_80 code, 0 elsewhere.
 //   LF_SPARSE_GRID80_WIDE_S32    : 1 enables CuBeans-evolved 4-lane register pooler (4.54x), 4-QB-tiled
 //                                  warp-bsearch top-K (3.35x), and sm_86 20 KB 4-CTA/SM BK_SLAB=32
 //                                  sparseFlash80S32K (1.30x vs 40 KB on 100 KB sm_86) for sm_80/sm_86
@@ -118,6 +122,9 @@
 #ifndef LF_SPARSE_GRID80_WIDE_K_LONG
 #define LF_SPARSE_GRID80_WIDE_K_LONG 192
 #endif
+#ifndef LF_SPARSE_GRID80_WIDE_REUSE_BIAS
+#define LF_SPARSE_GRID80_WIDE_REUSE_BIAS 0
+#endif
 #ifndef LF_SPARSE_GRID80_WIDE_HYB_EXP
 #define LF_SPARSE_GRID80_WIDE_HYB_EXP 2
 #endif
@@ -139,6 +146,13 @@
 // and 3 keep the 64-key attention kernel on both devices.
 #ifndef LF_SPARSE_GRID80_WIDE_S32
 #define LF_SPARSE_GRID80_WIDE_S32 3
+#endif
+#ifndef LF_SPARSE_GRID80_SBLK_REG
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+#define LF_SPARSE_GRID80_SBLK_REG 1
+#else
+#define LF_SPARSE_GRID80_SBLK_REG 0
+#endif
 #endif
 #ifndef LF_SPARSE_GRID80_ADAPTIVE
 #define LF_SPARSE_GRID80_ADAPTIVE 0
@@ -452,24 +466,42 @@ void recallCheck(float* dest, bool pair16, int n, int C, int r0, bool tr, int nq
 void launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, unsigned* pvOvf, cudaStream_t stream);
 
+// One grid invocation can carry the row-independent bias tables forward.
+// Storage is set only when the caller can keep it live between launches.
+struct WideBiasReuse {
+  void* storage = nullptr;
+  std::size_t capacity = 0;
+  bool ready = false;
+
+  constexpr std::size_t layoutRows(std::size_t rows) const {
+    return capacity > rows ? capacity : rows;
+  }
+
+  constexpr void retain(void* next, std::size_t rows) {
+    if (storage != next || capacity != rows) ready = false;
+    storage = next;
+    capacity = rows;
+  }
+};
+
 // Launch zero-PairBias_sel fused selector + pure-16-bit Tensor Core sparse attention kernel.
 // Supports H in [4..16], D=32, both half and __nv_bfloat16 output, row or direct-transposed col output.
 bool launchWideF16(const half* qkvg, const half* bias, int stride, half* out,
                    int n, int heads, size_t rows, float scale, bool trOut,
-                   void* metaBuf, unsigned* pvOvf, cudaStream_t stream);
+                   void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
 bool launchWideBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
                     int n, int heads, size_t rows, float scale, bool trOut,
-                    void* metaBuf, unsigned* pvOvf, cudaStream_t stream);
+                    void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
 
 template <class OT>
 inline bool launchWide(const half* qkvg, const half* bias, int stride, OT* out,
                        int n, int heads, size_t rows, float scale, bool trOut,
-                       void* metaBuf, unsigned* pvOvf, cudaStream_t stream) {
+                       void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr) {
   static_assert(std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>, "OT must be half or __nv_bfloat16");
   if constexpr (std::is_same_v<OT, half>)
-    return launchWideF16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
+    return launchWideF16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
   else
-    return launchWideBf16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream);
+    return launchWideBf16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
 }
 }  // namespace sparsegrid80
 #endif

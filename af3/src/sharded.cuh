@@ -192,6 +192,111 @@ inline void releaseIfShort(int n, int C, std::initializer_list<const char*> name
   cudaStreamCaptureStatus cap; CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone && !roomFor((size_t)4 * maxStored(n) * n * C * 2)) releaseScratch(names);
 }
+
+// In-place transpose of `gc` square [np][np] 1-byte FP8 planes in `pA` (and optionally `pB` in the same launch).
+// Uses a 32x32 shared-memory tile swap over upper-triangular tile pairs (tx <= ty) folded into a compact grid with
+// zero wasted blocks; requires blockDim == dim3(32, 8) and np >= 1. Uses conflict-free XOR-swizzled 32-bit loads/stores
+// when np and base pointers are 4-byte aligned (always true for FP8 triangle planes, where np % 16 == 0), with a
+// bank-conflict-free 1-byte fallback otherwise.
+__global__ void __launch_bounds__(256)
+transposePlanesF8InplaceK(uint8_t* __restrict__ pA, uint8_t* __restrict__ pB, int np, int gc) {
+  __shared__ union {
+    struct { uint32_t a[32][8], b[32][8]; } u;
+    struct { uint8_t a[32][36], b[32][36]; } s;
+  } sm;
+  const int nt = (np + 31) >> 5;
+  const int bx = (int)blockIdx.x, by = (int)blockIdx.y;
+  int tx, ty;
+  if (bx >= by && bx < nt) {
+    tx = by; ty = bx;
+  } else if (bx == nt) {
+    tx = nt - 1 - by; ty = tx;
+  } else {
+    tx = ((nt & 1) ? nt : (nt - 1)) - by;
+    ty = nt - 1 - bx;
+  }
+  const int lx = (int)threadIdx.x, ly = (int)threadIdx.y;
+  const int r0 = tx << 5, c0 = ty << 5;
+  const size_t plane = (size_t)np * np;
+  const int totalPlanes = pB ? (2 * gc) : gc;
+  const bool aligned4 = ((np & 3) == 0) && ((((uintptr_t)pA | (uintptr_t)pB) & 3u) == 0u);
+  if (aligned4) {
+    const int tid = (ly << 5) | lx;
+    const int vr = tid >> 3, vc4 = tid & 7;
+    const int swiz = vc4 ^ (vr >> 2);
+    const int sh = (vr & 3) << 3;
+    const int np4 = np >> 2, r04 = tx << 3, c04 = ty << 3;
+    auto pack = [&](const uint32_t (&arr)[32][8]) -> uint32_t {
+      const int br = vc4 << 2;
+      return ((arr[br + 0][swiz] >> sh) & 0xffu)
+           | (((arr[br + 1][swiz] >> sh) & 0xffu) << 8)
+           | (((arr[br + 2][swiz] >> sh) & 0xffu) << 16)
+           | (((arr[br + 3][swiz] >> sh) & 0xffu) << 24);
+    };
+    for (int pid = (int)blockIdx.z; pid < totalPlanes; pid += (int)gridDim.z) {
+      uint32_t* P4 = reinterpret_cast<uint32_t*>((pid < gc ? pA : pB) + (size_t)(pid < gc ? pid : pid - gc) * plane);
+      if (tx == ty) {
+        const int r = r0 + vr, c4 = c04 + vc4;
+        if (r < np && c4 < np4) sm.u.a[vr][swiz] = P4[(size_t)r * np4 + c4];
+        __syncthreads();
+        if (r < np && c4 < np4) P4[(size_t)r * np4 + c4] = pack(sm.u.a);
+      } else {
+        const int rA = r0 + vr, cA4 = c04 + vc4;
+        const int rB = c0 + vr, cB4 = r04 + vc4;
+        if (rA < np && cA4 < np4) sm.u.a[vr][swiz] = P4[(size_t)rA * np4 + cA4];
+        if (rB < np && cB4 < np4) sm.u.b[vr][swiz] = P4[(size_t)rB * np4 + cB4];
+        __syncthreads();
+        if (rB < np && cB4 < np4) P4[(size_t)rB * np4 + cB4] = pack(sm.u.a);
+        if (rA < np && cA4 < np4) P4[(size_t)rA * np4 + cA4] = pack(sm.u.b);
+      }
+      __syncthreads();
+    }
+    return;
+  }
+  for (int pid = (int)blockIdx.z; pid < totalPlanes; pid += (int)gridDim.z) {
+    uint8_t* P = (pid < gc ? pA : pB) + (size_t)(pid < gc ? pid : pid - gc) * plane;
+    if (tx == ty) {
+#pragma unroll
+      for (int k = 0; k < 32; k += 8) {
+        const int r = r0 + ly + k, c = c0 + lx;
+        if (r < np && c < np) sm.s.a[ly + k][lx] = P[(size_t)r * np + c];
+      }
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < 32; k += 8) {
+        const int r = r0 + ly + k, c = c0 + lx;
+        if (r < np && c < np) P[(size_t)r * np + c] = sm.s.a[lx][ly + k];
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 32; k += 8) {
+        const int rA = r0 + ly + k, cA = c0 + lx;
+        if (rA < np && cA < np) sm.s.a[ly + k][lx] = P[(size_t)rA * np + cA];
+        const int rB = c0 + ly + k, cB = r0 + lx;
+        if (rB < np && cB < np) sm.s.b[ly + k][lx] = P[(size_t)rB * np + cB];
+      }
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < 32; k += 8) {
+        const int rB = c0 + ly + k, cB = r0 + lx;
+        if (rB < np && cB < np) P[(size_t)rB * np + cB] = sm.s.a[lx][ly + k];
+        const int rA = r0 + ly + k, cA = c0 + lx;
+        if (rA < np && cA < np) P[(size_t)rA * np + cA] = sm.s.b[lx][ly + k];
+      }
+    }
+    __syncthreads();
+  }
+}
+inline void launchTransposePlanesF8Inplace(void* pA, void* pB, int np, int gc) {
+  if (np <= 1 || gc <= 0) return;
+  const int nt = (np + 31) >> 5;
+  const unsigned gx = (unsigned)((nt & 1) ? nt : (nt + 1));
+  const unsigned gy = (unsigned)((nt + 1) >> 1);
+  const int totalPlanes = pB ? (2 * gc) : gc;
+  const unsigned gz = (unsigned)std::min(totalPlanes, 65535);
+  transposePlanesF8InplaceK<<<dim3(gx, gy, gz), dim3(32, 8), 0, STREAM>>>(
+      reinterpret_cast<uint8_t*>(pA), reinterpret_cast<uint8_t*>(pB), np, gc);
+}
 // the triangle multiplication's outgoing form on a slab (z, or z^T with the incoming weights), its contraction split by
 // CHANNEL: p[c][i][j] = sum_k a[c][i][k] b[c][j][k] is independent in c, so rank s takes its share of the channels over
 // EVERY row - each rank builds a, b and the gate for its own rows (one pass of the input kernel), rank s pulls its
@@ -218,8 +323,9 @@ inline size_t wholeFormBytes(int n, int C, size_t tqBytes) {
   return 2 * slab * tqBytes + slab * 2 + 4 * gw * plane * tqBytes + 2 * gw * plane * 2 + mine * 2 + ((size_t)1 << 30);
 }
 template <class TQ>
-// INCOMING (bf16): the incoming form on z itself, p[c][i][j] = sum_k a[c][k][j] b[c][k][i] - the planes a rank gathers
-// are whole, so only the GEMM's operands turn (no z^T: two of a block's four transposes gone)
+// INCOMING (bf16 and fp8): the incoming form on z itself, p[c][i][j] = sum_k a[c][k][j] b[c][k][i] - the planes a
+// rank gathers are whole, so bf16 flips the GEMM's operands and fp8 transposes its local 1-byte planes in-place before
+// the TN contraction (no z^T: two of a block's four all-to-all transposes gone)
 inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength,
                        bool incoming = false) {
   using B16 = __nv_bfloat16;
@@ -275,7 +381,6 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   // tokens on 4, for one more read of the rows and the gating linear again)
   const int gateRows = rounds ? std::max(16, (rows + div - 1) / div) : std::max(rows, 1);
   half* t2 = scratch<half>("trib.t2", (size_t)gateRows * np * C);
-  if (F8 && incoming) { fprintf(stderr, "sharded triangle: the FP8 GEMM takes the outgoing (TN) form only\n"); lfExit(1); }
   // every rank's channels (the plain form: a share of C each, a group at a time)
   int cLo[mg::MAX_RANKS], cHi[mg::MAX_RANKS], maxCg = 0;
   for (int r = 0; r < mg::WORLD; ++r) { mg::shareOf(C, 1, r, cLo[r], cHi[r]); maxCg = std::max(maxCg, cHi[r] - cLo[r]); }
@@ -321,10 +426,19 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   const int vecsP = (int)((size_t)np * sizeof(B16) / 16);
   const int vecsW = (int)((size_t)np * sizeof(TQ) / 16);   // (16-byte pieces of a slot's row, as sent)
   // (at function scope: an if constexpr inside the generic lambdas below does not discard its other branch)
-  auto gemmAll = [&](int gc, const TQ* A, const TQ* Bm, B16* P) {
-    if constexpr (F8) fp8GemmTN(np, np, np, alpha, Bm, np, (long long)plane, A, np, (long long)plane, P, np, (long long)plane, gc);
-    else if (incoming) bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, A, np, (long long)plane, Bm, np, (long long)plane, P, np, (long long)plane, gc);
-    else bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, Bm, np, (long long)plane, A, np, (long long)plane, P, np, (long long)plane, gc);
+  auto gemmAll = [&](int gc, TQ* A, TQ* Bm, B16* P) {
+    if constexpr (F8) {
+      if (incoming) {
+        launchTransposePlanesF8Inplace(A, Bm, np, gc);
+        fp8GemmTN(np, np, np, alpha, A, np, (long long)plane, Bm, np, (long long)plane, P, np, (long long)plane, gc);
+      } else {
+        fp8GemmTN(np, np, np, alpha, Bm, np, (long long)plane, A, np, (long long)plane, P, np, (long long)plane, gc);
+      }
+    } else if (incoming) {
+      bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, A, np, (long long)plane, Bm, np, (long long)plane, P, np, (long long)plane, gc);
+    } else {
+      bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, Bm, np, (long long)plane, A, np, (long long)plane, P, np, (long long)plane, gc);
+    }
   };
   // step q's channels for rank r: [from, to), and where they start in this rank's a and b
   auto range = [&](int q, int r, int& from, int& to) {
@@ -388,7 +502,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           const int gc = m1 - m0;
           if (gc > 0) {
             if (used[sp]) CK(cudaStreamWaitEvent(STREAM, pushed[sp], 0));    // (the last pushes from this product done)
-            const TQ *A = (const TQ*)slotA[sl]->local, *Bm = (const TQ*)slotB[sl]->local;
+            TQ *A = (TQ*)slotA[sl]->local, *Bm = (TQ*)slotB[sl]->local;
             gemmAll(gc, A, Bm, pAll[sp]);
             CK(cudaEventRecord(gemmed[sp], STREAM));
             CK(cudaStreamWaitEvent(pushS, gemmed[sp], 0));
@@ -598,14 +712,44 @@ inline void columnAttentionRing(const mg::Shared& z, const float* mask, int n, i
                           &mg::shared("sh.zTc1", std::max<size_t>((size_t)Pmax * n * C * elem(), 1)) };
   const PeerSlabs back = peerSlabs(z, n);
   size_t R = std::max<size_t>(1, std::min<size_t>(std::max(P, 1), CHUNK / ((size_t)n * 4 * Wd)));
+  static LF_TLS cudaStream_t pushS = nullptr, xS = nullptr;
+  static LF_TLS cudaEvent_t xFenced = nullptr, xFilled = nullptr, pDone = nullptr;
+  static LF_TLS std::vector<cudaEvent_t> evs;
+  if (!pushS) {
+    CK(cudaStreamCreateWithFlags(&pushS, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&xS, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&xFenced, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&xFilled, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&pDone, cudaEventDisableTiming));
+  }
+  auto ev = [&](size_t idx) {
+    while (evs.size() <= idx) { cudaEvent_t e; CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); evs.push_back(e); }
+    return evs[idx];
+  };
+  auto fillChunk = [&](int k, cudaStream_t st) {
+    if (!rowsHere) return;
+    const mg::Shared& sl = *slot[k % 2];
+    const size_t threads = (size_t)mg::WORLD * Pmax * rowsHere * vecs;
+    pushTransposeChunkK<<<st != STREAM ? sideBlocks(threads) : blocks(threads), 256, 0, st>>>(
+      peerSlabs(sl, n), (const uint4*)z.local, n, lo, rowsHere, vecs, k, XC, Pmax, mg::RANK, true);
+  };
+  // Overlap chunk k+1's z -> slot[(k+1)%2] push on xS (disjoint columns of z from chunk k) and chunk k's finished
+  // sub-chunk pushes back to z on pushS while STREAM runs attention + transition on slot[k%2]. Halves ring fences
+  // from 2*XC + 1 to XC + 1: one fence after copyBias + fill(0), one between chunks after pushS/xS join, one at end.
+  fillChunk(0, STREAM);
+  mg::fence();                                    // (every rank's bias AND chunk-0 columns in slot[0]; slot[1] free)
   for (int k = 0; k < XC; ++k) {
     const mg::Shared& sl = *slot[k % 2];
-    mg::fence();     // (k = 0: every rank's bias pushed; then every rank done with this slot's last chunk, k - 2)
-    if (rowsHere) pushTransposeChunkK<<<blocks((size_t)mg::WORLD * Pmax * rowsHere * vecs), 256, 0, STREAM>>>(
-      peerSlabs(sl, n), (const uint4*)z.local, n, lo, rowsHere, vecs, k, XC, Pmax, mg::RANK, true);
-    mg::fence();                                  // (every rank's columns of chunk k in this rank's slot)
-    const int j0 = k * P, cols = std::min(P, rowsHere - j0);
+    const bool hasNext = k + 1 < XC;
+    if (hasNext) {
+      CK(cudaEventRecord(xFenced, STREAM));
+      CK(cudaStreamWaitEvent(xS, xFenced, 0));
+      fillChunk(k + 1, xS);
+      CK(cudaEventRecord(xFilled, xS));
+    }
+    const int j0 = k * P, cols = std::max(0, std::min(P, rowsHere - j0));
     float* sbase = baseOf(sl.local, lo + j0, n, C);  // (indexed by the global pair, z^T's rows)
+    size_t pushes = 0;
     for (int c0 = 0; c0 < cols; c0 += (int)R) {
       const size_t r0 = (size_t)(lo + j0 + c0), rows = std::min<size_t>(R, cols - c0), prs = rows * n;
       half* qkvgOut = scratch<half>("grid.qkvg", (R * n + 128) * 4 * Wd);
@@ -616,8 +760,19 @@ inline void columnAttentionRing(const mg::Shared& z, const float* mask, int n, i
       else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, false, scale);
       gridOut128(gathered, pre + ".outputProjection", into(sbase), n, r0 * n, prs, false);
       transition<half>(pairRow((float*)sl.local, (size_t)c0 * n, C), prs, C, transitionFactor, transitionPre);
-      pushTransposeK<<<blocks((size_t)n * rows * vecs), 256, 0, STREAM>>>(back, (const uint4*)sl.local + (size_t)c0 * n * vecs, n,
-                                                                        (int)r0, (int)rows, vecs);
+      cudaEvent_t e = ev(pushes++);
+      CK(cudaEventRecord(e, STREAM));
+      CK(cudaStreamWaitEvent(pushS, e, 0));
+      pushTransposeK<<<sideBlocks((size_t)n * rows * vecs), 256, 0, pushS>>>(
+        back, (const uint4*)sl.local + (size_t)c0 * n * vecs, n, (int)r0, (int)rows, vecs);
+    }
+    if (pushes) {
+      CK(cudaEventRecord(pDone, pushS));
+      CK(cudaStreamWaitEvent(STREAM, pDone, 0));
+    }
+    if (hasNext) {
+      CK(cudaStreamWaitEvent(STREAM, xFilled, 0));
+      mg::fence();  // (every rank's chunk k+1 in slot[(k+1)%2] AND every rank done reading slot[k%2])
     }
   }
   mg::fence();                                    // (every rank's columns home)
@@ -790,10 +945,10 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
   if (!isDeadTriangle(pre + ".triangleMultiplicationOutgoing"))
     tri(z, pre + ".triangleMultiplicationOutgoing");
   stage("tri.out");
-  // the incoming form straight on z where the fused bf16 triangle runs (no transposes); else as the outgoing form on z^T
+  // the incoming form straight on z where the fused bf16/fp8 triangle runs (no transposes); else as the outgoing form on z^T
   if (!isDeadTriangle(pre + ".triangleMultiplicationIncoming")) {
     bool direct = false;
-    if constexpr (std::is_same_v<T, half>) direct = PAIR16 && (C == 128 || C == 256) && blockedFused(n, C) && !fp8Tensor();
+    if constexpr (std::is_same_v<T, half>) { direct = PAIR16 && (C == 128 || C == 256) && blockedFused(n, C); }
     if (direct) triangleSharded<T>(z, mask, n, C, pre + ".triangleMultiplicationIncoming", divide, true);
     else {
       const mg::Shared& zT = zTof();

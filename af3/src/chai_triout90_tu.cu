@@ -385,9 +385,9 @@ __global__ void verifySharedWeightsK(const uint32_t* __restrict__ gi1, const uin
   for (int i = tid; i < CZ * CZ; i += 256) {
     diff |= (uint32_t)(wg1[i] ^ wg2[i]) | (uint32_t)(wo1[i] ^ wo2[i]);
   }
-  if (__any_sync(0xffffffffu, diff != 0u)) {
-    if ((tid & 31) == 0) atomicOr(dDiff, 1u);
-  }
+  // All 256 threads participate. One CTA owns the flag and always overwrites it.
+  const int anyDiff = __syncthreads_or(diff != 0u);
+  if (tid == 0) *dDiff = (uint32_t)anyDiff;
 }
 
 bool verifySharedDeviceWeights(const float* gi1, const float* gi2,
@@ -396,42 +396,30 @@ bool verifySharedDeviceWeights(const float* gi1, const float* gi2,
                                const float* bo1, const float* bo2,
                                const half* wg1, const half* wg2,
                                const half* wo1, const half* wo2,
-                               cudaStream_t s) {
-  if (!gi1 || !gi2 || !bi1 || !bi2 || !go1 || !go2 || !bo1 || !bo2 || !wg1 || !wg2 || !wo1 || !wo2) return false;
+                               uint32_t* dDiff, cudaStream_t s) {
+  if (!gi1 || !gi2 || !bi1 || !bi2 || !go1 || !go2 || !bo1 || !bo2 || !wg1 || !wg2 || !wo1 || !wo2 || !dDiff) return false;
   if (gi1 == gi2 && bi1 == bi2 && go1 == go2 && bo1 == bo2 && wg1 == wg2 && wo1 == wo2) return true;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
     cudaGetLastError();
     return false;
   }
-  uint32_t* dDiff = nullptr;
-  if (cudaMalloc(&dDiff, sizeof(uint32_t)) != cudaSuccess) {
-    cudaGetLastError();
-    return false;
-  }
-  bool ok = false;
+  verifySharedWeightsK<<<1, 256, 0, s>>>(
+      reinterpret_cast<const uint32_t*>(gi1), reinterpret_cast<const uint32_t*>(gi2),
+      reinterpret_cast<const uint32_t*>(bi1), reinterpret_cast<const uint32_t*>(bi2),
+      reinterpret_cast<const uint32_t*>(go1), reinterpret_cast<const uint32_t*>(go2),
+      reinterpret_cast<const uint32_t*>(bo1), reinterpret_cast<const uint32_t*>(bo2),
+      reinterpret_cast<const uint16_t*>(wg1), reinterpret_cast<const uint16_t*>(wg2),
+      reinterpret_cast<const uint16_t*>(wo1), reinterpret_cast<const uint16_t*>(wo2),
+      dDiff);
   uint32_t hDiff = 1u;
-  if (cudaMemsetAsync(dDiff, 0, sizeof(uint32_t), s) == cudaSuccess) {
-    verifySharedWeightsK<<<1, 256, 0, s>>>(
-        reinterpret_cast<const uint32_t*>(gi1), reinterpret_cast<const uint32_t*>(gi2),
-        reinterpret_cast<const uint32_t*>(bi1), reinterpret_cast<const uint32_t*>(bi2),
-        reinterpret_cast<const uint32_t*>(go1), reinterpret_cast<const uint32_t*>(go2),
-        reinterpret_cast<const uint32_t*>(bo1), reinterpret_cast<const uint32_t*>(bo2),
-        reinterpret_cast<const uint16_t*>(wg1), reinterpret_cast<const uint16_t*>(wg2),
-        reinterpret_cast<const uint16_t*>(wo1), reinterpret_cast<const uint16_t*>(wo2),
-        dDiff);
-    if (cudaGetLastError() == cudaSuccess &&
-        cudaMemcpyAsync(&hDiff, dDiff, sizeof(uint32_t), cudaMemcpyDeviceToHost, s) == cudaSuccess &&
-        cudaStreamSynchronize(s) == cudaSuccess) {
-      ok = (hDiff == 0u);
-    } else {
-      cudaGetLastError();
-    }
-  } else {
-    cudaGetLastError();
+  if (cudaGetLastError() == cudaSuccess &&
+      cudaMemcpyAsync(&hDiff, dDiff, sizeof(uint32_t), cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+      cudaStreamSynchronize(s) == cudaSuccess) {
+    return hDiff == 0u;
   }
-  if (cudaFree(dDiff) != cudaSuccess) cudaGetLastError();
-  return ok;
+  cudaGetLastError();
+  return false;
 }
 
 static lf_tu::TmaEncodeFn getTmaEncoder() {

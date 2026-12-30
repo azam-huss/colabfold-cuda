@@ -1,5 +1,11 @@
 // OFold's MSA stack, trunk pass, coordinate denoiser, confidence head and distogram (colabfold-jax network/ofold.py).
 #pragma once
+#ifndef LF_OFOLD_MSA_ROWCHUNK
+#define LF_OFOLD_MSA_ROWCHUNK 0
+#endif
+#ifndef LF_OFOLD_MSA_ROWCHUNK_MIB
+#define LF_OFOLD_MSA_ROWCHUNK_MIB 256
+#endif
 #include "ofold_net.cuh"
 #include "ofold_pairfuse80.cuh"
 
@@ -138,6 +144,42 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
   const Wp wL = p("left_projection/weight"), wR = p("right_projection/weight"), wO = p("output_projection/weight");
   if (!EXACT && wL.h && wR.h && wO.h) {
     if (const half* wLR = lin80::getConcat2Half(wL.h, K, wR.h, K, Cm)) {
+#if LF_OFOLD_MSA_ROWCHUNK
+      const size_t opmRowBytes = (size_t)T * (size_t)(Cm + 2 * K) * sizeof(half);
+      const size_t opmBudget = (size_t)std::max(1, LF_OFOLD_MSA_ROWCHUNK_MIB) << 20;
+      const int opmCs = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(0, S), opmBudget / std::max<size_t>(1, opmRowBytes)));
+      const bool opmSaves = opmCs < S &&
+                            R * (size_t)(2 * K) + (size_t)opmCs * (size_t)T * (size_t)(Cm + 2 * K) <
+                            R * (size_t)std::max(Cm + 2 * K, 4 * K);
+      half *lH = nullptr, *rH = nullptr;
+      if (opmSaves) {
+        lH = tmp<half>(R * (size_t)K);
+        rH = tmp<half>(R * (size_t)K);
+        const size_t rSubMax = (size_t)opmCs * (size_t)T;
+        half* xH = tmp<half>(rSubMax * (size_t)Cm);
+        half* lrH = tmp<half>(rSubMax * (size_t)(2 * K));
+        for (int s0 = 0; s0 < S; s0 += opmCs) {
+          const int ns = std::min(opmCs, S - s0);
+          const size_t rn = (size_t)ns * (size_t)T;
+          ln(m + (size_t)s0 * (size_t)T * (size_t)Cm, xH, rn, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
+          lin80::gemmHalfOutRaw(xH, wLR, lrH, rn, Cm, 2 * K);
+          lin80::scaleSplitToHalfK<<<blocks(rn * (size_t)K), 256, 0, STREAM>>>(
+              lH + (size_t)s0 * (size_t)T * (size_t)K, rH + (size_t)s0 * (size_t)T * (size_t)K,
+              lrH, mm + (size_t)s0 * (size_t)T, rn, K);
+        }
+        fr(xH); fr(lrH);
+      } else {
+        half* xH = tmp<half>(R * (size_t)Cm);
+        half* lrH = tmp<half>(R * (size_t)(2 * K));
+        ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
+        lin80::gemmHalfOutRaw(xH, wLR, lrH, R, Cm, 2 * K);
+        fr(xH);
+        lH = tmp<half>(R * (size_t)K);
+        rH = tmp<half>(R * (size_t)K);
+        lin80::scaleSplitToHalfK<<<blocks(R * (size_t)K), 256, 0, STREAM>>>(lH, rH, lrH, mm, R, K);
+        fr(lrH);
+      }
+#else
       half* xH = tmp<half>(R * (size_t)Cm);
       half* lrH = tmp<half>(R * (size_t)(2 * K));
       ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
@@ -147,6 +189,7 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
       half* rH = tmp<half>(R * (size_t)K);
       lin80::scaleSplitToHalfK<<<blocks(R * (size_t)K), 256, 0, STREAM>>>(lH, rH, lrH, mm, R, K);
       fr(lrH);
+#endif
       const size_t rowBytes = (size_t)K * (size_t)T * (size_t)K * 4;
       const int ci = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / rowBytes));
       float* O = tmpf((size_t)ci * (size_t)K * (size_t)T * (size_t)K);
@@ -225,6 +268,59 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
     half* wH = tmp<half>(P * (size_t)H);
     toHalfRowsK<float><<<blocks(P * (size_t)H), 256, 0, STREAM>>>(w, wH, P, H, H);
     fr(w);
+#if LF_OFOLD_MSA_ROWCHUNK
+    const size_t pwaRowBytes = (size_t)T * ((size_t)Cm * sizeof(half) + (size_t)inner * (2 * sizeof(float) + sizeof(half)));
+    const size_t pwaBudget = (size_t)std::max(1, LF_OFOLD_MSA_ROWCHUNK_MIB) << 20;
+    const int pwaCs = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(0, S), pwaBudget / std::max<size_t>(1, pwaRowBytes)));
+    bool wFreed = false;
+    for (int s0 = 0; s0 < S; s0 += pwaCs) {
+      const int ns = std::min(pwaCs, S - s0);
+      const size_t Rn = (size_t)ns * (size_t)T;
+      float* ms = m + (size_t)s0 * (size_t)T * (size_t)Cm;
+      half* xH = tmp<half>(Rn * (size_t)Cm);
+      float* v = tmpf(Rn * (size_t)inner);
+      ln(ms, xH, Rn, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
+      lin(xH, wV, v, Rn, Cm, inner);
+      half* vhH = tmp<half>(Rn * (size_t)inner);
+#if LF_OFOLD_LIN80_PWA4
+      // All operands are arena or cudaMalloc temporaries, aligned to 256 bytes.
+      const size_t n4 = Rn * (size_t)inner / 4;
+      const bool vec = hs > 0 && hs * H == inner && !(hs & 3) && n4 > 0 && n4 <= 0xffffffffu;
+      if (vec) {
+        lin80::pairHead4K<false><<<blocks(n4), 256, 0, STREAM>>>(vhH, v, nullptr, (unsigned)n4, ns, T, inner / 4, hs / 4);
+        fr(v);
+      } else
+#endif
+      {
+        lin80::perm4ToHalfK<<<blocks(Rn * (size_t)inner), 256, 0, STREAM>>>(
+            vhH, v, T, ns, hs, hs, inner, (long long)T * inner, 1, Rn * (size_t)inner);
+      }
+      float* oh = tmpf(Rn * (size_t)inner);
+      bgemm16(wH, vhH, oh, T, ns * hs, T, H, (long long)P, (long long)T * ns * hs, (long long)T * ns * hs,
+              false, false, T, ns * hs, ns * hs);
+      if (s0 + ns >= S) { fr(wH); wFreed = true; }
+      fr(vhH);
+#if LF_OFOLD_LIN80_PWA4
+      if (vec) std::swap(v, oh);  // v was released after packing, keep the batched buffer for the gate
+      else
+#endif
+        perm4(v, oh, ns, T, H, hs, hs, (long long)ns * hs, (long long)T * ns * hs, 1);
+      fr(oh);
+      float* g = tmpf(Rn * (size_t)inner);
+      lin(xH, wG, g, Rn, Cm, inner);
+      fr(xH);
+      half* vH = tmp<half>(Rn * (size_t)inner);
+#if LF_OFOLD_LIN80_PWA4
+      if (vec) lin80::pairHead4K<true><<<blocks(n4), 256, 0, STREAM>>>(vH, v, g, (unsigned)n4, ns, T, inner / 4, hs / 4);
+      else
+#endif
+        lin80::gateSigToHalf(vH, g, v, Rn * (size_t)inner);
+      fr(g); fr(v);
+      lin(vH, wO, ms, Rn, inner, Cm, nullptr, 1.f);
+      fr(vH);
+    }
+    if (!wFreed) fr(wH);
+#else
     half* xH = tmp<half>(R * (size_t)Cm);
     float* v = tmpf(R * (size_t)inner);
     ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
@@ -265,6 +361,7 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
     fr(g); fr(v);
     lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
     fr(vH);
+#endif
     return;
   }
 #endif
@@ -344,6 +441,55 @@ __global__ void outerMaskK(float* mm, const float* root, const float* tokMask, i
 }
 // the per-pass MSA: rows (S of the pool), drawn on the host
 struct MsaPass { int S; int *tok, *del; int* groups; float* valid; };
+#if LF_OFOLD_MSA_ROWCHUNK
+inline void msaRowGate(const Ctx& c, const L& g, float* query, const float* m, const int* tok, const int* del,
+                       int S, int T, int Cm, int Hg, float* score, float* root, bool freeQuery) {
+  const size_t row = (size_t)T * (size_t)Hg;
+  const size_t gRowBytes = (size_t)T * (size_t)(Cm + Hg) * sizeof(float);
+  const size_t gBudget = (size_t)std::max(1, LF_OFOLD_MSA_ROWCHUNK_MIB) << 20;
+  const int gCs = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(0, S), gBudget / std::max<size_t>(1, gRowBytes)));
+  if (gCs < S) {
+    maskRows(query, query, c.polyMask, T, Cm);
+    ln(query, query, T, Cm, g("query_norm/weight"), g("query_norm/bias"));
+    float* q = tmpf(row);
+    lin(query, g("query_projection/weight"), q, T, Cm, Hg);
+    if (freeQuery) fr(query);
+    const size_t rSubMax = (size_t)gCs * (size_t)T;
+    float* mz = tmpf(rSubMax * (size_t)Cm);
+    float* hid = tmpf(rSubMax * (size_t)Hg);
+    for (int s0 = 0; s0 < S; s0 += gCs) {
+      const int ns = std::min(gCs, S - s0);
+      const size_t Rn = (size_t)ns * (size_t)T;
+      maskRows(mz, m + (size_t)s0 * (size_t)T * (size_t)Cm, c.polyMask, Rn, Cm, T);
+      ln(mz, mz, Rn, Cm, g("msa_norm/weight"), g("msa_norm/bias"));
+      lin(mz, g("msa_projection/weight"), hid, Rn, Cm, Hg, g("msa_projection/bias"));
+      if (ns > 0 && row) {
+        const unsigned gy = (unsigned)std::min(ns, 65535);
+#if LF_OFOLD_FUSE_ELEM
+        if ((row & 3u) == 0 && isAligned16(q) && isAligned16(hid)) {
+          msaQuerySiluK<<<dim3(blocks(row / 4), gy), 256, 0, STREAM>>>(
+              reinterpret_cast<float4*>(hid), reinterpret_cast<const float4*>(q), row / 4, (unsigned)ns);
+        } else
+#endif
+        {
+          msaQuerySiluK<<<dim3(blocks(row), gy), 256, 0, STREAM>>>(hid, q, row, (unsigned)ns);
+        }
+      }
+      rowGateK<<<ns, 256, 0, STREAM>>>(hid, tok + (size_t)s0 * T, del + (size_t)s0 * T,
+                                       c.queryTok, c.polyMask, c.tokMask, ns, T, Hg,
+                                       g("score_projection/weight"), g("score_projection/bias"), score + s0);
+    }
+    fr(mz); fr(hid); fr(q);
+  } else {
+    float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
+    if (freeQuery) fr(query);
+    rowGateK<<<S, 256, 0, STREAM>>>(hid, tok, del, c.queryTok, c.polyMask, c.tokMask, S, T, Hg,
+                                    g("score_projection/weight"), g("score_projection/bias"), score);
+    fr(hid);
+  }
+  rowWeightsK<<<1, 256, 0, STREAM>>>(score, root, S, c.anyPolymer ? 1 : 0);
+}
+#endif
 template <class PT>
 inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, int Ce, int Cz, const float* mask2T) {
   const L p{"msa_trunk/"};
@@ -357,6 +503,10 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
   // the row gate (scoring columns: polymer tokens, token mask)
   const L g = p.sub("row_gate");
   const int Hg = rowGateWidth(g);
+#if LF_OFOLD_MSA_ROWCHUNK
+  float* score = tmpf(S); float* root = tmpf(S);
+  msaRowGate(c, g, query, m, mp.tok, mp.del, S, T, Cm, Hg, score, root, true);
+#else
   float* hid = msaGateHidden(c, g, query, m, S, Cm, Hg);
   fr(query);
   float* score = tmpf(S); float* root = tmpf(S);
@@ -364,6 +514,7 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
                                   g("score_projection/bias"), score);
   rowWeightsK<<<1, 256, 0, STREAM>>>(score, root, S, c.anyPolymer ? 1 : 0);
   fr(hid);
+#endif
   // the outer product mean's row-weighted mask and pair counts (the same for every block of the pass)
   float* mm = tmpf(R); float* count = tmpf(P);
   outerMaskK<<<blocks(R), 256, 0, STREAM>>>(mm, root, c.tokMask, S, T);

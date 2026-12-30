@@ -33,15 +33,25 @@ TIM = ("APRKFFVGGNWKMNGKRKSLGELIHTLDGAKLSADTEVVCGAPSIYLDFARQKLDAKIGVAAQNCYKVPKGA
 
 def chains(pdb):
     out = {}
-    for line in open(pdb):
-        if line.startswith("ATOM") and line[12:16].strip() == "CA":
-            out.setdefault(line[21], []).append(THREE.get(line[17:20], "X"))
+    with open(pdb) as fh:
+        for line in fh:
+            if line.startswith("ATOM") and line[12:16].strip() == "CA":
+                out.setdefault(line[21], []).append(THREE.get(line[17:20], "X"))
     return {k: "".join(v) for k, v in out.items()}
+
+
+_GPU_TOKEN = re.compile(r"[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+(?:/[0-9]+/[0-9]+)?")
 
 
 def gpu_count():
     v = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if v is not None: return len([x for x in v.split(",") if x.strip()])
+    if v is not None:
+        n = 0
+        for raw in v.split(","):
+            if not _GPU_TOKEN.fullmatch(raw.strip()):
+                break
+            n += 1
+        return n
     r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
     return len([l for l in r.stdout.splitlines() if l.startswith("GPU")])
 
@@ -120,6 +130,14 @@ def main():
                      "run on a machine with the GPUs, every GPU a rank (--gpus=N)")
     if args.gpus < 0:
         ap.error("--gpus must be non-negative")
+    if args.big < 0:
+        ap.error("--big must be non-negative")
+    try:
+        sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
+    except ValueError:
+        ap.error(f"invalid --sizes={args.sizes!r}: expected comma-separated positive integers")
+    if any(c < 1 for c in sizes):
+        ap.error("--sizes entries must be positive integers")
     most = args.gpus or gpu_count()
     if most < 1:
         ap.error("no visible GPUs (set --gpus>=1 or check CUDA_VISIBLE_DEVICES)")
@@ -152,7 +170,7 @@ def main():
     # scaling
     steps, recycles = (100, 3) if args.full else (25, 0)
     seen = {}
-    for copies in [int(x) for x in args.sizes.split(",") if x]:
+    for copies in sizes:
         seq = ":".join([TIM] * copies)
         seen[copies] = seen.get(copies, 0) + 1
         suffix = "" if seen[copies] == 1 else f"-run{seen[copies]}"

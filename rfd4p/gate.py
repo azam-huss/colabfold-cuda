@@ -60,6 +60,10 @@ if METAL:
     import gate_baseline  # noqa: E402
     BASELINE = gate_baseline.baseline(HERE, write="--write" in sys.argv)
     TMP = tmp_dir("/tmp/metal-native-rfd4p-gate")
+else:   # (this card's own baseline, else the A100's: gate_baseline.py cuda_baseline)
+    sys.path.insert(0, REPO)
+    import gate_baseline
+    BASELINE = gate_baseline.cuda_baseline(HERE, write="--write" in sys.argv)
 TOL_CACA, TOL_MOTIF = 0.02, 0.05          # (A) a --fast fold reorders sums; a right change still moves last digits
 
 # the converged jobs, scored as designs
@@ -125,7 +129,17 @@ REFUSALS = [
 
 
 def option(name, default=""):
-    return next((a.split("=", 1)[1] for a in sys.argv if a.startswith(f"--{name}=")), default)
+    flags = [a for a in sys.argv[1:] if a == f"--{name}" or a.startswith(f"--{name}=")]
+    if not flags:
+        return default
+    if len(flags) > 1:
+        sys.exit(f"duplicate --{name} flag")
+    if flags[0] == f"--{name}":
+        sys.exit(f"--{name} requires a value (--{name}=<value>)")
+    val = flags[0].split("=", 1)[1]
+    if not val:
+        sys.exit(f"--{name} requires a value (--{name}=<value>)")
+    return val
 
 
 def job_path(job):
@@ -162,7 +176,25 @@ def design(bundle, job, out, *flags, metrics=None):
 
 
 def atoms(pdb):
-    return [ln for ln in open(pdb).read().splitlines() if ln.startswith(("ATOM", "HETATM"))] if os.path.exists(pdb) else []
+    if not os.path.exists(pdb):
+        return []
+    with open(pdb) as f:
+        return [ln for ln in f.read().splitlines() if ln.startswith(("ATOM", "HETATM"))]
+
+
+def atom_xyz(ln):
+    try:
+        return tuple(float(ln[30 + 8 * k:38 + 8 * k]) for k in range(3))
+    except ValueError:
+        return None
+
+
+def all_coords_finite(rows):
+    for ln in rows:
+        xyz = atom_xyz(ln)
+        if xyz is None or not all(math.isfinite(v) for v in xyz):
+            return False
+    return True
 
 
 def ca_steps(pdb):
@@ -170,24 +202,36 @@ def ca_steps(pdb):
     ca, steps = {}, []
     for ln in atoms(pdb):
         if ln[12:16].strip() == "CA" and ln.startswith("ATOM"):
-            ca.setdefault(ln[21], []).append(tuple(float(ln[30 + 8 * k:38 + 8 * k]) for k in range(3)))
+            xyz = atom_xyz(ln)
+            ca.setdefault(ln[21:22], []).append(xyz if xyz is not None else (math.nan, math.nan, math.nan))
     for chain in ca.values():
         for a, b in zip(chain, chain[1:]):
-            steps.append(sum((p - q) ** 2 for p, q in zip(a, b)) ** 0.5)
+            steps.append(math.dist(a, b))
     return steps
+
+
+def is_chain(pdb):
+    rows = atoms(pdb)
+    if not rows or not all_coords_finite(rows):
+        return False
+    steps = ca_steps(pdb)
+    return bool(steps) and all(math.isfinite(s) for s in steps) and 3.4 <= sum(steps) / len(steps) <= 4.1 and min(steps) > 2.8
 
 
 def signature(pdb, metrics):
     rows = atoms(pdb)
     steps = ca_steps(pdb)
-    got = {"residues": len({(ln[21], ln[22:27]) for ln in rows}), "atoms": len(rows)}
+    got = {"residues": len({(ln[21:22], ln[22:27]) for ln in rows}), "atoms": len(rows)}
+    if rows and not all_coords_finite(rows):
+        got["coords"] = math.nan
     if steps:
         if all(math.isfinite(s) for s in steps):
             got["caca_mean"], got["caca_min"] = round(sum(steps) / len(steps), 3), round(min(steps), 3)
         else:
             got["caca_mean"], got["caca_min"] = math.nan, math.nan
     if metrics and os.path.exists(metrics):
-        m = json.load(open(metrics))
+        with open(metrics) as f:
+            m = json.load(f)
         rmsd = m.get("metrics", {}).get("design_motif_allatom_rmsd.rmsd")
         if type(rmsd) in (int, float):
             got["motif_rmsd"] = round(rmsd, 3) if math.isfinite(rmsd) else math.nan
@@ -198,6 +242,8 @@ def signature(pdb, metrics):
 
 def held(got, want):
     """Whether a signature is its baseline's: counts and filters exactly, distances finite and within tolerances."""
+    if any(type(v) is float and not math.isfinite(v) for v in got.values()):
+        return False
     for k, v in want.items():
         if k not in got:
             return False
@@ -259,17 +305,21 @@ def main():
         sys.exit(f"no RFD4-Proteina weights at {bundle} (af3-any-model's rfd4p*.bin.zst and config.json)")
     if not os.access(BINARY, os.X_OK):
         sys.exit(f"{os.path.relpath(BINARY, REPO)} is not built - bash build.sh rfd4p")
-    base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
+    base = {}
+    if os.path.exists(BASELINE):
+        with open(BASELINE, encoding="utf-8") as f:
+            base = json.load(f)
     os.makedirs(TMP, exist_ok=True)
     wanted = lambda name, arm: not only or arm in only or name in only
-    failed = 0
+    failed, recorded = 0, 0
 
     def report(name, got, extra_ok=True, extra=""):
-        nonlocal failed
+        nonlocal failed, recorded
         want = base.get(name)
         if write:
             if extra_ok:
                 base[name] = got
+                recorded += 1
                 verdict = "recorded"
             else:
                 verdict = "not recorded: " + extra
@@ -317,7 +367,11 @@ def main():
             out = os.path.join(TMP, f"pair.{ext}")
             _, code = design(bundle, job_path("gate-pair"), out)
             pair_ok = pair_ok and code == 0
-            text = open(out).read() if os.path.exists(out) else ""
+            if os.path.exists(out):
+                with open(out) as f:
+                    text = f.read()
+            else:
+                text = ""
             seen[ext] = sorted({ln[21] for ln in text.splitlines() if ln.startswith("ATOM")} if ext == "pdb" else
                                {ln.split()[6] for ln in text.splitlines() if ln.startswith("ATOM ")})
         ok = pair_ok and seen.get("pdb") == ["A", "B"] and seen.get("cif") == ["A", "B"]
@@ -328,8 +382,11 @@ def main():
         out = os.path.join(TMP, "campaign.pdb")
         _, code = design(bundle, job_path("gate-fold"), out, "--designs=3")
         made = design_outputs(out)
-        chains = all((lambda s: s and 3.4 <= sum(s) / len(s) <= 4.1)(ca_steps(f)) for f in made)
-        texts = [open(f).read() for f in made]
+        chains = all(is_chain(f) for f in made)
+        texts = []
+        for path in made:
+            with open(path) as f:
+                texts.append(f.read())
         ok = code == 0 and len(made) == 3 and chains and len(set(texts)) == 3
         failed += not ok
         print(f"{'designs=3':32s} wrote {len(made)} structures, "
@@ -351,7 +408,8 @@ def main():
         probe, bad = os.path.join(JOBS, "gate-refusal.json"), []
         try:
             for text, why in REFUSALS:
-                open(probe, "w").write(text)
+                with open(probe, "w") as f:
+                    f.write(text)
                 out, code = design(bundle, probe, os.path.join(TMP, "refused.pdb"))
                 if code == 0 or why not in out:
                     bad.append(why)
@@ -365,10 +423,17 @@ def main():
     if write:
         if failed:
             print(f"not writing {os.path.relpath(BASELINE, REPO)} ({failed} case(s) failed)")
-        else:
+        elif recorded:
             text = json.dumps(base, indent=1, sort_keys=True, allow_nan=False) + "\n"   # (whole, before the file opens)
-            with open(BASELINE, "w") as f:
-                f.write(text)
+            tmp = BASELINE + ".part"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.replace(tmp, BASELINE)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
             print(f"wrote {os.path.relpath(BASELINE, REPO)}")
     print(f"{failed} case(s) failed" if failed else "rfd4p gate: ok")
     sys.exit(1 if failed else 0)

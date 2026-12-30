@@ -35,6 +35,14 @@
 #include <vector>
 #include "of3loss.h"
 
+#if !defined(__CUDACC__)
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#endif
+
 namespace of3 {
 
 struct PermInput {
@@ -84,6 +92,91 @@ inline size_t tableCap(size_t count) {
   while (cap < count * 2 + 2) cap <<= 1;
   return cap;
 }
+
+inline bool rigidFinite(const Rigid& r) {
+  for (int q = 0; q < 3; ++q) {
+    if (!std::isfinite(r.t[q])) return false;
+    for (int c = 0; c < 3; ++c) if (!std::isfinite(r.R[q][c])) return false;
+  }
+  return true;
+}
+
+// Pack non-empty 1..8 byte ASCII/non-NUL atom names into big-endian uint64_t (preserves unsigned lexicographic order).
+inline bool packAtomName(const std::string& s, uint64_t& key) {
+  const size_t n = s.size();
+  if (n == 0 || n > 8) return false;
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+  uint64_t k = 0;
+  switch (n) {
+    case 1:
+      if (!p[0]) return false;
+      k = (uint64_t)p[0] << 56;
+      break;
+    case 2:
+      if (!p[0] || !p[1]) return false;
+      k = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48);
+      break;
+    case 3:
+      if (!p[0] || !p[1] || !p[2]) return false;
+      k = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40);
+      break;
+    case 4:
+      if (!p[0] || !p[1] || !p[2] || !p[3]) return false;
+      k = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32);
+      break;
+    default:
+      for (size_t i = 0; i < n; ++i) {
+        if (!p[i]) return false;
+        k |= (uint64_t)p[i] << (56 - 8 * i);
+      }
+      break;
+  }
+  key = k;
+  return true;
+}
+
+// Generation-stamped open-addressed table for packed uint64_t atom names (O(1) clear between components).
+struct NameHash {
+  std::vector<uint64_t> keys;
+  std::vector<int> vals;
+  std::vector<uint32_t> gens;
+  size_t mask = 0;
+  uint32_t gen = 0;
+
+  void reset(size_t expected) {
+    const size_t need = tableCap(expected);
+    if (need > keys.size()) {
+      keys.assign(need, 0);
+      vals.assign(need, -1);
+      gens.assign(need, 0);
+      mask = need - 1;
+      gen = 1;
+    } else if (++gen == 0) {
+      std::fill(gens.begin(), gens.end(), 0);
+      gen = 1;
+    }
+  }
+  // Returns false if key already present in current generation.
+  bool insertUnique(uint64_t k, int v) {
+    size_t idx = (size_t)((k * 0x9e3779b97f4a7c15ULL) >> 32) & mask;
+    while (gens[idx] == gen) {
+      if (keys[idx] == k) return false;
+      idx = (idx + 1) & mask;
+    }
+    gens[idx] = gen;
+    keys[idx] = k;
+    vals[idx] = v;
+    return true;
+  }
+  int find(uint64_t k) const {
+    size_t idx = (size_t)((k * 0x9e3779b97f4a7c15ULL) >> 32) & mask;
+    while (gens[idx] == gen) {
+      if (keys[idx] == k) return vals[idx];
+      idx = (idx + 1) & mask;
+    }
+    return -1;
+  }
+};
 
 struct PairSet {
   std::vector<uint64_t> keys;
@@ -229,63 +322,91 @@ struct Tuple3Map {
   }
 };
 
-inline std::vector<int> swappableEntitiesImpl(const PermInput& P, int& numKindsOut) {
+struct CopySlice {
+  int origEnt;
+  int kind;
+  int sym;
+  int lo, hi;
+  uint64_t hash;
+};
+
+inline std::vector<int> swappableEntitiesImpl(const PermInput& P, int& numKindsOut,
+                                              std::vector<CopySlice>* slicesOut = nullptr,
+                                              std::vector<int>* orderOut = nullptr,
+                                              bool* identityOrderOut = nullptr) {
   numKindsOut = 0;
+  if (slicesOut) slicesOut->clear();
+  if (orderOut) orderOut->clear();
+  if (identityOrderOut) *identityOrderOut = true;
   if (P.n <= 0) return {};
-  std::vector<int> order(P.n);
+
   bool alreadySorted = true;
-  order[0] = 0;
   for (int t = 1; t < P.n; ++t) {
-    order[t] = t;
-    if (P.ent[t] < P.ent[t - 1] || (P.ent[t] == P.ent[t - 1] && P.sym[t] < P.sym[t - 1])) alreadySorted = false;
+    if (P.ent[t] < P.ent[t - 1] || (P.ent[t] == P.ent[t - 1] && P.sym[t] < P.sym[t - 1])) {
+      alreadySorted = false;
+      break;
+    }
   }
+  std::vector<int> localOrder;
+  std::vector<int>& order = orderOut ? *orderOut : localOrder;
   if (!alreadySorted) {
+    order.resize((size_t)P.n);
+    for (int t = 0; t < P.n; ++t) order[(size_t)t] = t;
     std::sort(order.begin(), order.end(), [&](int a, int b) {
       if (P.ent[a] != P.ent[b]) return P.ent[a] < P.ent[b];
       if (P.sym[a] != P.sym[b]) return P.sym[a] < P.sym[b];
       return a < b;
     });
   }
+  if (identityOrderOut) *identityOrderOut = alreadySorted;
 
-  struct Slice { int origEnt, lo, hi; uint64_t hash; };
-  std::vector<Slice> slices;
+  auto tokAt = [&](int i) { return alreadySorted ? i : order[(size_t)i]; };
+
+  std::vector<CopySlice> localSlices;
+  std::vector<CopySlice>& slices = slicesOut ? *slicesOut : localSlices;
+  slices.clear();
   for (int lo = 0; lo < P.n;) {
-    const int e0 = P.ent[order[lo]], s0 = P.sym[order[lo]];
+    const int t0 = tokAt(lo);
+    const int e0 = P.ent[t0], s0 = P.sym[t0];
     int hi = lo + 1;
-    while (hi < P.n && P.ent[order[hi]] == e0 && P.sym[order[hi]] == s0) ++hi;
+    while (hi < P.n) {
+      const int ti = tokAt(hi);
+      if (P.ent[ti] != e0 || P.sym[ti] != s0) break;
+      ++hi;
+    }
     uint64_t h = mix64(packPair(e0, hi - lo));
     for (int i = lo; i < hi; ++i) {
-      const int t = order[i];
-      h = mix64(h ^ (packPair(P.molTok[t], P.ri[t]) + 0x9e3779b97f4a7c15ULL));
+      const int t = tokAt(i);
+      h = (h * 0x9e3779b97f4a7c15ULL) ^ (packPair(P.molTok[t], P.ri[t]) + 0x9e3779b97f4a7c15ULL);
     }
-    slices.push_back({e0, lo, hi, h});
+    h = mix64(h);
+    slices.push_back({e0, 0, s0, lo, hi, h});
     lo = hi;
   }
 
   const size_t cap = tableCap(slices.size());
   const size_t mask = cap - 1;
   std::vector<int> table(cap, -1);
-  std::vector<int> sliceKind(slices.size(), 0);
-  std::vector<int> ent(P.n);
+  std::vector<int> ent((size_t)P.n);
 
-  auto sameSlice = [&](const Slice& x, const Slice& y) {
+  auto sameSlice = [&](const CopySlice& x, const CopySlice& y) {
     if (x.origEnt != y.origEnt || (x.hi - x.lo) != (y.hi - y.lo)) return false;
     const int len = x.hi - x.lo;
     for (int k = 0; k < len; ++k) {
-      const int tx = order[x.lo + k], ty = order[y.lo + k];
+      const int tx = tokAt(x.lo + k), ty = tokAt(y.lo + k);
       if (P.molTok[tx] != P.molTok[ty] || P.ri[tx] != P.ri[ty]) return false;
     }
     return true;
   };
 
   for (size_t c = 0; c < slices.size(); ++c) {
-    const Slice& cur = slices[c];
+    CopySlice& cur = slices[c];
     size_t idx = (size_t)cur.hash & mask;
     int kind = 0;
     while (table[idx] >= 0) {
       const int prev = table[idx];
-      if (slices[prev].hash == cur.hash && sameSlice(slices[prev], cur)) {
-        kind = sliceKind[prev];
+      if (slices[(size_t)prev].hash == cur.hash && sameSlice(slices[(size_t)prev], cur)) {
+        kind = slices[(size_t)prev].kind;
         break;
       }
       idx = (idx + 1) & mask;
@@ -294,10 +415,59 @@ inline std::vector<int> swappableEntitiesImpl(const PermInput& P, int& numKindsO
       kind = ++numKindsOut;
       table[idx] = (int)c;
     }
-    sliceKind[c] = kind;
-    for (int i = cur.lo; i < cur.hi; ++i) ent[order[i]] = kind;
+    cur.kind = kind;
+    if (alreadySorted) {
+      for (int i = cur.lo; i < cur.hi; ++i) ent[(size_t)i] = kind;
+    } else {
+      for (int i = cur.lo; i < cur.hi; ++i) ent[(size_t)order[(size_t)i]] = kind;
+    }
   }
   return ent;
+}
+
+// Compute squared distance matrix d2[p * gCnt + g] = |pd[p] - gt[g]|^2 with exact mul+add order (0-ULP vs scalar under -ffp-contract=off).
+inline void computeDist2Matrix(const double* px, const double* py, const double* pz, size_t pCnt,
+                               const double* gx, const double* gy, const double* gz, size_t gCnt,
+                               double* d2Out) {
+  for (size_t p = 0; p < pCnt; ++p) {
+    const double x = px[p], y = py[p], z = pz[p];
+    double* row = d2Out + p * gCnt;
+    size_t g = 0;
+#if !defined(__CUDACC__) && defined(__AVX512F__)
+    const __m512d vx = _mm512_set1_pd(x), vy = _mm512_set1_pd(y), vz = _mm512_set1_pd(z);
+    for (; g + 8 <= gCnt; g += 8) {
+      const __m512d dx = _mm512_sub_pd(vx, _mm512_loadu_pd(gx + g));
+      const __m512d dy = _mm512_sub_pd(vy, _mm512_loadu_pd(gy + g));
+      const __m512d dz = _mm512_sub_pd(vz, _mm512_loadu_pd(gz + g));
+      const __m512d s = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                      _mm512_mul_pd(dz, dz));
+      _mm512_storeu_pd(row + g, s);
+    }
+#elif !defined(__CUDACC__) && defined(__AVX2__)
+    const __m256d vx = _mm256_set1_pd(x), vy = _mm256_set1_pd(y), vz = _mm256_set1_pd(z);
+    for (; g + 4 <= gCnt; g += 4) {
+      const __m256d dx = _mm256_sub_pd(vx, _mm256_loadu_pd(gx + g));
+      const __m256d dy = _mm256_sub_pd(vy, _mm256_loadu_pd(gy + g));
+      const __m256d dz = _mm256_sub_pd(vz, _mm256_loadu_pd(gz + g));
+      const __m256d s = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                      _mm256_mul_pd(dz, dz));
+      _mm256_storeu_pd(row + g, s);
+    }
+#elif !defined(__CUDACC__) && defined(__ARM_NEON) && defined(__aarch64__)
+    const float64x2_t vx = vdupq_n_f64(x), vy = vdupq_n_f64(y), vz = vdupq_n_f64(z);
+    for (; g + 2 <= gCnt; g += 2) {
+      const float64x2_t dx = vsubq_f64(vx, vld1q_f64(gx + g));
+      const float64x2_t dy = vsubq_f64(vy, vld1q_f64(gy + g));
+      const float64x2_t dz = vsubq_f64(vz, vld1q_f64(gz + g));
+      const float64x2_t s = vaddq_f64(vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy)), vmulq_f64(dz, dz));
+      vst1q_f64(row + g, s);
+    }
+#endif
+    for (; g < gCnt; ++g) {
+      const double dx = x - gx[g], dy = y - gy[g], dz = z - gz[g];
+      row[g] = (dx * dx + dy * dy) + dz * dz;
+    }
+  }
 }
 
 struct NamedSlot {
@@ -350,83 +520,145 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   }
 
   int numKinds = 0;
-  const std::vector<int> ent = detail::swappableEntitiesImpl(P, numKinds);
+  std::vector<detail::CopySlice> slices;
+  std::vector<int> sliceOrder;
+  bool identityOrder = true;
+  const std::vector<int> ent = detail::swappableEntitiesImpl(P, numKinds, &slices, &sliceOrder, &identityOrder);
+  auto sliceTok = [&](int i) { return identityOrder ? i : sliceOrder[(size_t)i]; };
 
-  detail::PairSet cropPos, cropMol;
-  cropPos.init((size_t)m);
-  if (spatial) cropMol.init((size_t)m);
+  // Active entities in crop + dense molTok spans for O(1) cropPos checks.
+  std::vector<char> inPdEnt((size_t)numKinds + 1, 0);
+  std::vector<int> entMinMt((size_t)numKinds + 1, std::numeric_limits<int>::max());
+  std::vector<int> entMaxMt((size_t)numKinds + 1, std::numeric_limits<int>::min());
   for (int t : keep) {
-    cropPos.insert(ent[t], P.molTok[t]);
-    if (spatial) cropMol.insert(ent[t], P.sym[t]);
+    const int e = ent[(size_t)t];
+    inPdEnt[(size_t)e] = 1;
+    const int mt = P.molTok[(size_t)t];
+    if (mt < entMinMt[(size_t)e]) entMinMt[(size_t)e] = mt;
+    if (mt > entMaxMt[(size_t)e]) entMaxMt[(size_t)e] = mt;
   }
 
+  std::vector<size_t> entSpan((size_t)numKinds + 1, 0);
+  std::vector<size_t> cropPosOff((size_t)numKinds + 1, 0);
+  bool useDenseCropPos = true;
+  size_t totalCropPosSpan = 0;
+  for (int e = 1; e <= numKinds; ++e) {
+    if (!inPdEnt[(size_t)e]) continue;
+    const int64_t sp = (int64_t)entMaxMt[(size_t)e] - (int64_t)entMinMt[(size_t)e] + 1;
+    if (sp <= 0 || sp > 65536 || totalCropPosSpan + (size_t)sp > 131072) {
+      useDenseCropPos = false;
+      break;
+    }
+    entSpan[(size_t)e] = (size_t)sp;
+    cropPosOff[(size_t)e] = totalCropPosSpan;
+    totalCropPosSpan += (size_t)sp;
+  }
+
+  std::vector<uint8_t> cropPosDense;
+  detail::PairSet cropPosSet, cropMol;
+  if (useDenseCropPos) {
+    cropPosDense.assign(totalCropPosSpan, 0);
+    for (int t : keep) {
+      const int e = ent[(size_t)t];
+      cropPosDense[cropPosOff[(size_t)e] + (size_t)(P.molTok[(size_t)t] - entMinMt[(size_t)e])] = 1;
+    }
+  } else {
+    cropPosSet.init((size_t)m);
+    for (int t : keep) cropPosSet.insert(ent[(size_t)t], P.molTok[(size_t)t]);
+  }
+  if (spatial) {
+    cropMol.init((size_t)m);
+    for (int t : keep) cropMol.insert(ent[(size_t)t], P.sym[(size_t)t]);
+  }
+  auto inCropPos = [&](int e, int mt) {
+    if (useDenseCropPos) {
+      if (mt < entMinMt[(size_t)e] || mt > entMaxMt[(size_t)e]) return false;
+      return cropPosDense[cropPosOff[(size_t)e] + (size_t)(mt - entMinMt[(size_t)e])] != 0;
+    }
+    return cropPosSet.contains(e, mt);
+  };
+
   auto hasCentre = [&](int t) {
-    return (size_t)t < P.centre.size() && P.centre[t] >= 0 && D > 0 && P.centre[t] / D == t;
+    return (size_t)t < P.centre.size() && P.centre[(size_t)t] >= 0 && D > 0 && P.centre[(size_t)t] / D == t;
   };
   using Point = std::array<double, 3>;
-  std::vector<char> inTruth(P.n, 0), hasGtCentre(P.n, 0), resolved(P.n, 0);
-  std::vector<Point> gtCentre(P.n);
-  std::vector<char> isLigandEnt((size_t)numKinds + 1, 1);
+  std::vector<char> hasPdCentre((size_t)m, 0);
+  std::vector<Point> pdCentre((size_t)m);
+  const size_t xpPoints = xp.size() / 3;
+  for (int k = 0; k < m; ++k) {
+    const int tk = keep[(size_t)k];
+    if (hasCentre(tk)) {
+      const size_t a = (size_t)k * (size_t)D + (size_t)(P.centre[(size_t)tk] % D);
+      if (a < xpPoints) {
+        hasPdCentre[(size_t)k] = 1;
+        pdCentre[(size_t)k] = Point{xp[3 * a], xp[3 * a + 1], xp[3 * a + 2]};
+      }
+    }
+  }
 
+  // ---- single slice-wise pass: inTruth, centres, resolved counts, anchor selection (slices of each kind are sorted by sym)
   const size_t xtPoints = P.xt.size() / 3;
-  std::vector<std::pair<int, int>> resPairs;
-  resPairs.reserve((size_t)P.n);
-  for (int t = 0; t < P.n; ++t) {
-    const int e = ent[t];
-    if (!P.ligand[t]) isLigandEnt[e] = 0;
-    const bool inT = cropPos.contains(e, P.molTok[t]) && (!spatial || cropMol.contains(e, P.sym[t]));
-    inTruth[t] = inT;
-    if (inT && hasCentre(t)) {
-      const size_t a = (size_t)P.centre[t];
-      if (a < P.gm.size() && a < xtPoints) {
-        hasGtCentre[t] = 1;
-        gtCentre[t] = Point{P.xt[3 * a], P.xt[3 * a + 1], P.xt[3 * a + 2]};
-        if (P.gm[a] > 0) {
-          resolved[t] = 1;
-          resPairs.push_back({e, P.sym[t]});
+  std::vector<uint8_t> tokFlags((size_t)P.n, 0);  // bit 0: inTruth, bit 1: hasGtCentre, bit 2: resolved
+  std::vector<char> isLigandEnt((size_t)numKinds + 1, 1);
+  std::vector<int> entCopies((size_t)numKinds + 1, 0);
+  std::vector<int> entBestSym((size_t)numKinds + 1, -1);
+  std::vector<int> entBestRes((size_t)numKinds + 1, -1);
+  std::vector<int> entBestSlice((size_t)numKinds + 1, -1);
+  std::vector<int> entSliceCount((size_t)numKinds + 1, 0);
+  std::vector<int> sliceInTruth((size_t)slices.size(), 0);
+  std::vector<int> sliceResCount((size_t)slices.size(), 0);
+
+  for (size_t c = 0; c < slices.size(); ++c) {
+    const auto& sl = slices[c];
+    const int e = sl.kind;
+    if (!inPdEnt[(size_t)e]) continue;
+    // Check ligand flag across all tokens of active entity e (even outside inTruth, matching ref_of3).
+    if (isLigandEnt[(size_t)e]) {
+      for (int i = sl.lo; i < sl.hi; ++i) {
+        if (!P.ligand[(size_t)sliceTok(i)]) { isLigandEnt[(size_t)e] = 0; break; }
+      }
+    }
+    if (spatial && !cropMol.contains(e, sl.sym)) continue;
+    int cntInT = 0, cntRes = 0;
+    for (int i = sl.lo; i < sl.hi; ++i) {
+      const int t = sliceTok(i);
+      if (!inCropPos(e, P.molTok[(size_t)t])) continue;
+      ++cntInT;
+      uint8_t fl = 1;
+      if (hasCentre(t)) {
+        const size_t a = (size_t)P.centre[(size_t)t];
+        if (a < P.gm.size() && a < xtPoints) {
+          fl |= 2;
+          if (P.gm[a] > 0) { fl |= 4; ++cntRes; }
+        }
+      }
+      tokFlags[(size_t)t] = fl;
+    }
+    if (cntInT > 0) {
+      sliceInTruth[c] = cntInT;
+      sliceResCount[c] = cntRes;
+      ++entSliceCount[(size_t)e];
+      if (cntRes > 0) {
+        ++entCopies[(size_t)e];
+        if (cntRes > entBestRes[(size_t)e]) {
+          entBestRes[(size_t)e] = cntRes;
+          entBestSym[(size_t)e] = sl.sym;
+          entBestSlice[(size_t)e] = (int)c;
         }
       }
     }
   }
 
-  std::vector<char> hasPdCentre(m, 0);
-  std::vector<Point> pdCentre(m);
-  const size_t xpPoints = xp.size() / 3;
-  for (int k = 0; k < m; ++k) {
-    if (hasCentre(keep[k])) {
-      const size_t a = (size_t)k * (size_t)D + (size_t)(P.centre[keep[k]] % D);
-      if (a < xpPoints) {
-        hasPdCentre[k] = 1;
-        pdCentre[k] = Point{xp[3 * a], xp[3 * a + 1], xp[3 * a + 2]};
-      }
-    }
-  }
-
-  // ---- the anchor
-  if (!std::is_sorted(resPairs.begin(), resPairs.end())) std::sort(resPairs.begin(), resPairs.end());
-  std::vector<int> entCopies((size_t)numKinds + 1, 0);
-  std::vector<int> entBestSym((size_t)numKinds + 1, -1);
-  std::vector<int> entBestRes((size_t)numKinds + 1, -1);
   bool polymers = false, ligands = false;
-  for (size_t i = 0; i < resPairs.size();) {
-    const int e = resPairs[i].first, s = resPairs[i].second;
-    size_t j = i + 1;
-    while (j < resPairs.size() && resPairs[j].first == e && resPairs[j].second == s) ++j;
-    const int r = (int)(j - i);
-    ++entCopies[e];
-    if (r > entBestRes[e]) {
-      entBestRes[e] = r;
-      entBestSym[e] = s;
-    }
-    (isLigandEnt[e] ? ligands : polymers) = true;
-    i = j;
+  for (int e = 1; e <= numKinds; ++e) {
+    if (entCopies[(size_t)e] > 0) (isLigandEnt[(size_t)e] ? ligands : polymers) = true;
   }
 
-  struct Cand { int ent = -1, sym = -1, resolved = -1; };
+  struct Cand { int ent = -1, sym = -1, resolved = -1, slice = -1; };
   auto leastAmbiguous = [&](bool wantLig) {
     std::vector<std::pair<int, int>> countEnt;
     for (int e = 1; e <= numKinds; ++e) {
-      if (entCopies[e] > 0 && (isLigandEnt[e] != 0) == wantLig) countEnt.push_back({entCopies[e], e});
+      if (entCopies[(size_t)e] > 0 && (isLigandEnt[(size_t)e] != 0) == wantLig) countEnt.push_back({entCopies[(size_t)e], e});
     }
     std::sort(countEnt.begin(), countEnt.end());
     Cand best;
@@ -437,7 +669,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       Cand c;
       while (j < countEnt.size() && countEnt[j].first == cnt) {
         const int e = countEnt[j].second;
-        if (entBestRes[e] > c.resolved) c = {e, entBestSym[e], entBestRes[e]};
+        if (entBestRes[(size_t)e] > c.resolved) c = {e, entBestSym[(size_t)e], entBestRes[(size_t)e], entBestSlice[(size_t)e]};
         ++j;
       }
       if (c.resolved > 3) return c;
@@ -452,307 +684,743 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     if (ligands) { Cand l = leastAmbiguous(true); if (l.resolved > 3 || !polymers) anchor = l; }
   }
 
-  // ---- the candidate alignments: the anchor's centres onto each predicted copy of its entity
-  std::vector<std::pair<int, int>> anchorPd;
-  for (int k = 0; k < m; ++k) if (ent[keep[k]] == anchor.ent) anchorPd.push_back({P.sym[keep[k]], k});
-  std::sort(anchorPd.begin(), anchorPd.end());
-
+  // ---- candidate alignments: anchor slice's resolved centres onto each predicted copy of anchor.ent
+  std::vector<double> fitA, fitB, fitW;
   std::vector<Rigid> cands;
-  if (!anchorPd.empty()) {
-    std::vector<int> anchorGtToks;
-    for (int t = 0; t < P.n; ++t) if (ent[t] == anchor.ent && P.sym[t] == anchor.sym) anchorGtToks.push_back(t);
-    detail::IntMap<int> anchorGtAt;
-    anchorGtAt.init(anchorGtToks.size());
-    for (int t : anchorGtToks) anchorGtAt.set(P.molTok[t], t);
-
-    std::vector<Point> a, b;
-    std::vector<double> w;
-    for (size_t i = 0; i < anchorPd.size();) {
-      const int s = anchorPd[i].first;
-      size_t j = i;
-      a.clear(); b.clear(); w.clear();
-      while (j < anchorPd.size() && anchorPd[j].first == s) {
-        const int k = anchorPd[j].second;
-        const int* gtT = anchorGtAt.find(P.molTok[keep[k]]);
-        if (gtT && hasGtCentre[*gtT] && hasPdCentre[k]) {
-          a.push_back(gtCentre[*gtT]);
-          b.push_back(pdCentre[k]);
-          w.push_back(resolved[*gtT] ? 1.0 : 0.0);
+  if (anchor.ent > 0 && anchor.slice >= 0) {
+    std::vector<std::pair<int, int>> anchorPd;
+    for (int k = 0; k < m; ++k) if (ent[(size_t)keep[(size_t)k]] == anchor.ent) anchorPd.push_back({P.sym[(size_t)keep[(size_t)k]], k});
+    if (!anchorPd.empty()) {
+      if (!std::is_sorted(anchorPd.begin(), anchorPd.end())) std::sort(anchorPd.begin(), anchorPd.end());
+      const auto& asl = slices[(size_t)anchor.slice];
+      const int ae = anchor.ent;
+      const bool denseAnc = useDenseCropPos && entSpan[(size_t)ae] > 0;
+      std::vector<int> ancGtDense;
+      detail::IntMap<int> ancGtMap;
+      if (denseAnc) {
+        ancGtDense.assign(entSpan[(size_t)ae], -1);
+        for (int i = asl.lo; i < asl.hi; ++i) {
+          const int t = sliceTok(i);
+          const int mt = P.molTok[(size_t)t];
+          if (mt >= entMinMt[(size_t)ae] && mt <= entMaxMt[(size_t)ae]) {
+            ancGtDense[(size_t)(mt - entMinMt[(size_t)ae])] = t;
+          }
         }
-        ++j;
+      } else {
+        ancGtMap.init((size_t)(asl.hi - asl.lo));
+        for (int i = asl.lo; i < asl.hi; ++i) {
+          const int t = sliceTok(i);
+          ancGtMap.set(P.molTok[(size_t)t], t);
+        }
       }
-      if (!a.empty()) cands.push_back(fit(a, b, w));
-      i = j;
+      fitA.reserve((size_t)m * 3);
+      fitB.reserve((size_t)m * 3);
+      fitW.reserve((size_t)m);
+      for (size_t i = 0; i < anchorPd.size();) {
+        const int s = anchorPd[i].first;
+        size_t j = i;
+        fitA.clear(); fitB.clear(); fitW.clear();
+        while (j < anchorPd.size() && anchorPd[j].first == s) {
+          const int k = anchorPd[j].second;
+          const int mt = P.molTok[(size_t)keep[(size_t)k]];
+          int gtT = -1;
+          if (denseAnc) {
+            if (mt >= entMinMt[(size_t)ae] && mt <= entMaxMt[(size_t)ae]) gtT = ancGtDense[(size_t)(mt - entMinMt[(size_t)ae])];
+          } else {
+            if (const int* p = ancGtMap.find(mt)) gtT = *p;
+          }
+          if (gtT >= 0 && (tokFlags[(size_t)gtT] & 2) && hasPdCentre[(size_t)k]) {
+            const size_t a = (size_t)P.centre[(size_t)gtT];
+            fitA.push_back(P.xt[3 * a]); fitA.push_back(P.xt[3 * a + 1]); fitA.push_back(P.xt[3 * a + 2]);
+            fitB.push_back(pdCentre[(size_t)k][0]); fitB.push_back(pdCentre[(size_t)k][1]); fitB.push_back(pdCentre[(size_t)k][2]);
+            fitW.push_back((tokFlags[(size_t)gtT] & 4) ? 1.0 : 0.0);
+          }
+          ++j;
+        }
+        if (!fitW.empty()) {
+          Rigid r;
+          weightedAlign(fitA, fitB, fitW, r.R, r.t);
+          cands.push_back(r);
+        }
+        i = j;
+      }
     }
   }
   if (cands.empty()) cands.push_back(Rigid{});
 
-  // ---- precompute per-entity predicted and truth copy structures once across all candidate transforms
-  std::vector<char> inPdEnt((size_t)numKinds + 1, 0);
-  for (int k = 0; k < m; ++k) inPdEnt[ent[keep[k]]] = 1;
-
-  struct GtCopy {
-    int sym;
-    int resBegin, resEnd;  // slice into EntityMatchData::resMolTok / resGtPt
-  };
-  struct PdCopy {
-    int sym;
-    std::vector<int> uniqueMolToks;
-    detail::IntMap<Point> pdAt;
-  };
-  struct PairOverlap {
-    double pc[3] = {0, 0, 0};
-    double cnt = 0;
-    int matchBegin = 0, matchEnd = 0;  // slice into EntityMatchData::matchedRi
-  };
-  struct EntityMatchData {
-    int entId;
-    std::vector<GtCopy> gtCopies;
-    std::vector<int> resMolTok;
-    std::vector<Point> resGtPt;
-    std::vector<PdCopy> pdCopies;
-    std::vector<int> order;  // indices into pdCopies, sorted by resolved overlap descending
-    bool hasPairTable = false;
-    std::vector<PairOverlap> pairTable;  // [pdCopies.size() * gtCopies.size()]
-    std::vector<int> matchedRi;
-  };
-
+  // ---- group active slices and crop tokens by entity
+  std::vector<int> entToDataIdx((size_t)numKinds + 1, -1);
   struct EntSymIdx { int e, s, idx; };
   auto entSymLess = [](const EntSymIdx& x, const EntSymIdx& y) {
     if (x.e != y.e) return x.e < y.e;
     if (x.s != y.s) return x.s < y.s;
     return x.idx < y.idx;
   };
-  std::vector<EntSymIdx> gtEntToks;
-  gtEntToks.reserve((size_t)P.n);
-  for (int t = 0; t < P.n; ++t) {
-    if (inTruth[t] && inPdEnt[ent[t]]) gtEntToks.push_back({ent[t], P.sym[t], t});
-  }
-  if (!std::is_sorted(gtEntToks.begin(), gtEntToks.end(), entSymLess)) {
-    std::sort(gtEntToks.begin(), gtEntToks.end(), entSymLess);
-  }
-
-  std::vector<EntSymIdx> pdEntToks(m);
-  for (int k = 0; k < m; ++k) pdEntToks[k] = {ent[keep[k]], P.sym[keep[k]], k};
+  std::vector<EntSymIdx> pdEntToks((size_t)m);
+  for (int k = 0; k < m; ++k) pdEntToks[(size_t)k] = {ent[(size_t)keep[(size_t)k]], P.sym[(size_t)keep[(size_t)k]], k};
   if (!std::is_sorted(pdEntToks.begin(), pdEntToks.end(), entSymLess)) {
     std::sort(pdEntToks.begin(), pdEntToks.end(), entSymLess);
   }
 
+  std::vector<std::vector<int>> entSlices((size_t)numKinds + 1);
+  for (int e = 1; e <= numKinds; ++e) if (entSliceCount[(size_t)e] > 0) entSlices[(size_t)e].reserve((size_t)entSliceCount[(size_t)e]);
+  for (size_t c = 0; c < slices.size(); ++c) {
+    if (sliceInTruth[c] > 0) entSlices[(size_t)slices[c].kind].push_back((int)c);
+  }
+
+  struct PdPtEntry { int localMt; double x, y, z; };
+  struct PairStats {
+    double pDiv[3] = {0, 0, 0};
+    double gtDiv[3] = {0, 0, 0};
+    double gtAbsDiv[3] = {0, 0, 0};
+    double pcErr[3] = {0, 0, 0};
+    double cScaled = 0;
+    double epsMul = 0;
+    bool hasPts = false;
+    bool finite = true;
+  };
+  auto finalizePairStats = [](const double pc[3], const double pcAbs[3], const double gtSum[3],
+                              const double gtAbs[3], double cnt) -> PairStats {
+    PairStats out;
+    if (!(cnt > 0)) return out;
+    out.hasPts = true;
+    const double denom = cnt + 1e-4;
+    const double invDenom = 1.0 / denom;
+    const double epsMul = 8.0 * (cnt + 8.0) * 1.12e-16;
+    out.cScaled = cnt * invDenom;
+    out.epsMul = epsMul;
+    bool ok = std::isfinite(out.cScaled) && std::isfinite(epsMul);
+    for (int q = 0; q < 3; ++q) {
+      out.pDiv[q] = pc[q] / denom;
+      out.gtDiv[q] = gtSum[q] * invDenom;
+      out.gtAbsDiv[q] = gtAbs[q] * invDenom;
+      out.pcErr[q] = epsMul * (pcAbs[q] * invDenom) + 1e-300;
+      if (!std::isfinite(out.pDiv[q]) || !std::isfinite(out.gtDiv[q]) || !std::isfinite(out.gtAbsDiv[q]) ||
+          !std::isfinite(out.pcErr[q]) || !std::isfinite(pcAbs[q]) || !std::isfinite(gtAbs[q])) {
+        ok = false;
+      }
+    }
+    out.finite = ok;
+    return out;
+  };
+  struct GtCopy {
+    int sym;
+    int sliceIdx;
+  };
+  struct PdCopy {
+    int sym;
+    std::vector<PdPtEntry> densePts;      // populated when ed.useDense
+    std::vector<int> uniqueMolToks;       // populated when !ed.useDense
+    detail::IntMap<Point> pdAt;           // populated when !ed.useDense
+  };
+  struct EntityMatchData {
+    int entId = 0;
+    bool useDense = false;
+    bool dupGtMolTok = false;
+    int minMt = 0;
+    size_t span = 0;
+    std::vector<GtCopy> gtCopies;
+    std::vector<int> gtTokAt;             // [nG * span], token index for inTruth tokens (-1 none)
+    std::vector<PdCopy> pdCopies;
+    std::vector<int> order;
+    bool hasPairStats = false;
+    std::vector<PairStats> pairStats;     // [nP * nG]
+  };
+
   std::vector<EntityMatchData> entData;
-  size_t gi = 0, pi = 0;
-  size_t totalPairs = 0, maxResInEnt = 0, maxGtCopies = 0;
+  size_t pi = 0, totalPairs = 0, maxGtCopies = 0;
+  std::vector<int> resCountDense;
+  std::vector<uint32_t> pdSeenGen;
+  std::vector<int> pdSeenPos;
+  uint32_t curPdGen = 0;
+
   for (int e = 1; e <= numKinds; ++e) {
-    if (!inPdEnt[e]) continue;
+    if (!inPdEnt[(size_t)e]) continue;
     EntityMatchData ed;
     ed.entId = e;
-    while (gi < gtEntToks.size() && gtEntToks[gi].e == e) {
-      const int gs = gtEntToks[gi].s;
-      const int rb = (int)ed.resMolTok.size();
-      while (gi < gtEntToks.size() && gtEntToks[gi].e == e && gtEntToks[gi].s == gs) {
-        const int t = gtEntToks[gi].idx;
-        if (resolved[t]) {
-          ed.resMolTok.push_back(P.molTok[t]);
-          ed.resGtPt.push_back(gtCentre[t]);
+    const auto& slList = entSlices[(size_t)e];
+    const size_t nG = slList.size();
+    ed.gtCopies.reserve(nG);
+
+    const bool canDense = useDenseCropPos && entSpan[(size_t)e] > 0 && entSpan[(size_t)e] <= 8192 &&
+                          (nG == 0 || nG * entSpan[(size_t)e] <= 262144);
+    ed.useDense = canDense;
+    ed.minMt = entMinMt[(size_t)e];
+    ed.span = entSpan[(size_t)e];
+
+    if (canDense) {
+      ed.gtTokAt.assign(nG * ed.span, -1);
+      resCountDense.assign(ed.span, 0);
+      for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+        const int c = slList[gIdx];
+        const auto& sl = slices[(size_t)c];
+        int* gtRow = ed.gtTokAt.data() + gIdx * ed.span;
+        for (int i = sl.lo; i < sl.hi; ++i) {
+          const int t = sliceTok(i);
+          const uint8_t fl = tokFlags[(size_t)t];
+          if (!(fl & 1)) continue;
+          const int lmt = P.molTok[(size_t)t] - ed.minMt;
+          if (gtRow[(size_t)lmt] >= 0) ed.dupGtMolTok = true;
+          gtRow[(size_t)lmt] = t;
+          if (fl & 4) ++resCountDense[(size_t)lmt];
         }
-        ++gi;
+        ed.gtCopies.push_back({sl.sym, c});
       }
-      ed.gtCopies.push_back({gs, rb, (int)ed.resMolTok.size()});
-    }
-
-    detail::IntMap<int> resCountByMolTok;
-    resCountByMolTok.init(ed.resMolTok.size());
-    for (int mt : ed.resMolTok) {
-      if (const int* prev = resCountByMolTok.find(mt)) resCountByMolTok.set(mt, *prev + 1);
-      else resCountByMolTok.set(mt, 1);
-    }
-
-    while (pi < pdEntToks.size() && pdEntToks[pi].e == e) {
-      const int ps = pdEntToks[pi].s;
-      const size_t pStart = pi;
-      while (pi < pdEntToks.size() && pdEntToks[pi].e == e && pdEntToks[pi].s == ps) ++pi;
-      PdCopy pc;
-      pc.sym = ps;
-      pc.pdAt.init(pi - pStart);
-      for (size_t u = pStart; u < pi; ++u) {
-        const int k = pdEntToks[u].idx;
-        if (hasPdCentre[k]) {
-          const int mt = P.molTok[keep[k]];
-          if (!pc.pdAt.find(mt)) pc.uniqueMolToks.push_back(mt);
-          pc.pdAt.set(mt, pdCentre[k]);
-        }
+      if (pdSeenGen.size() < ed.span) {
+        pdSeenGen.assign(ed.span, 0);
+        pdSeenPos.assign(ed.span, -1);
+        curPdGen = 0;
       }
-      ed.pdCopies.push_back(std::move(pc));
-    }
-
-    std::vector<std::pair<int, int>> ord(ed.pdCopies.size());
-    for (size_t pIdx = 0; pIdx < ed.pdCopies.size(); ++pIdx) {
-      int r = 0;
-      for (int mt : ed.pdCopies[pIdx].uniqueMolToks) {
-        if (const int* c = resCountByMolTok.find(mt)) r += *c;
-      }
-      ord[pIdx] = {r, (int)pIdx};
-    }
-    std::stable_sort(ord.begin(), ord.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
-    ed.order.resize(ord.size());
-    for (size_t i = 0; i < ord.size(); ++i) ed.order[i] = ord[i].second;
-
-    // When multiple candidate transforms exist and copy-pair table fits comfortably, precompute (pc, cnt, matched ri)
-    // once so candidate evaluation skips hash lookups and predicted-point summation completely.
-    const size_t nP = ed.pdCopies.size(), nG = ed.gtCopies.size();
-    if (cands.size() > 1 && nP * nG <= 4096) {
-      ed.hasPairTable = true;
-      ed.pairTable.resize(nP * nG);
-      for (size_t pIdx = 0; pIdx < nP; ++pIdx) {
-        const auto& pdAt = ed.pdCopies[pIdx].pdAt;
-        for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
-          const auto& gcInfo = ed.gtCopies[gIdx];
-          PairOverlap po;
-          po.matchBegin = (int)ed.matchedRi.size();
-          for (int ri = gcInfo.resBegin; ri < gcInfo.resEnd; ++ri) {
-            const Point* p = pdAt.find(ed.resMolTok[ri]);
-            if (!p) continue;
-            for (int q = 0; q < 3; ++q) po.pc[q] += (*p)[q];
-            po.cnt += 1;
-            ed.matchedRi.push_back(ri);
+      while (pi < pdEntToks.size() && pdEntToks[pi].e == e) {
+        const int ps = pdEntToks[pi].s;
+        const size_t pStart = pi;
+        while (pi < pdEntToks.size() && pdEntToks[pi].e == e && pdEntToks[pi].s == ps) ++pi;
+        PdCopy pc;
+        pc.sym = ps;
+        pc.densePts.reserve(pi - pStart);
+        if (++curPdGen == 0) { std::fill(pdSeenGen.begin(), pdSeenGen.end(), 0); curPdGen = 1; }
+        for (size_t u = pStart; u < pi; ++u) {
+          const int k = pdEntToks[u].idx;
+          if (!hasPdCentre[(size_t)k]) continue;
+          const int lmt = P.molTok[(size_t)keep[(size_t)k]] - ed.minMt;
+          const Point& pt = pdCentre[(size_t)k];
+          if (pdSeenGen[(size_t)lmt] == curPdGen) {
+            pc.densePts[(size_t)pdSeenPos[(size_t)lmt]] = {lmt, pt[0], pt[1], pt[2]};
+          } else {
+            pdSeenGen[(size_t)lmt] = curPdGen;
+            pdSeenPos[(size_t)lmt] = (int)pc.densePts.size();
+            pc.densePts.push_back({lmt, pt[0], pt[1], pt[2]});
           }
-          po.matchEnd = (int)ed.matchedRi.size();
-          ed.pairTable[pIdx * nG + gIdx] = po;
+        }
+        ed.pdCopies.push_back(std::move(pc));
+      }
+      std::vector<std::pair<int, int>> ord(ed.pdCopies.size());
+      for (size_t pIdx = 0; pIdx < ed.pdCopies.size(); ++pIdx) {
+        int r = 0;
+        for (const auto& pt : ed.pdCopies[pIdx].densePts) r += resCountDense[(size_t)pt.localMt];
+        ord[pIdx] = {r, (int)pIdx};
+      }
+      std::stable_sort(ord.begin(), ord.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+      ed.order.resize(ord.size());
+      for (size_t i = 0; i < ord.size(); ++i) ed.order[i] = ord[i].second;
+    } else {
+      size_t totalRes = 0;
+      for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+        const int c = slList[gIdx];
+        totalRes += (size_t)sliceResCount[(size_t)c];
+        ed.gtCopies.push_back({slices[(size_t)c].sym, c});
+      }
+      detail::IntMap<int> resCountByMolTok;
+      resCountByMolTok.init(totalRes);
+      for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+        const auto& sl = slices[(size_t)slList[gIdx]];
+        for (int i = sl.lo; i < sl.hi; ++i) {
+          const int t = sliceTok(i);
+          if (tokFlags[(size_t)t] & 4) {
+            const int mt = P.molTok[(size_t)t];
+            if (const int* prev = resCountByMolTok.find(mt)) resCountByMolTok.set(mt, *prev + 1);
+            else resCountByMolTok.set(mt, 1);
+          }
+        }
+      }
+      while (pi < pdEntToks.size() && pdEntToks[pi].e == e) {
+        const int ps = pdEntToks[pi].s;
+        const size_t pStart = pi;
+        while (pi < pdEntToks.size() && pdEntToks[pi].e == e && pdEntToks[pi].s == ps) ++pi;
+        PdCopy pc;
+        pc.sym = ps;
+        pc.pdAt.init(pi - pStart);
+        for (size_t u = pStart; u < pi; ++u) {
+          const int k = pdEntToks[u].idx;
+          if (hasPdCentre[(size_t)k]) {
+            const int mt = P.molTok[(size_t)keep[(size_t)k]];
+            if (!pc.pdAt.find(mt)) pc.uniqueMolToks.push_back(mt);
+            pc.pdAt.set(mt, pdCentre[(size_t)k]);
+          }
+        }
+        ed.pdCopies.push_back(std::move(pc));
+      }
+      std::vector<std::pair<int, int>> ord(ed.pdCopies.size());
+      for (size_t pIdx = 0; pIdx < ed.pdCopies.size(); ++pIdx) {
+        int r = 0;
+        for (int mt : ed.pdCopies[pIdx].uniqueMolToks) {
+          if (const int* c = resCountByMolTok.find(mt)) r += *c;
+        }
+        ord[pIdx] = {r, (int)pIdx};
+      }
+      std::stable_sort(ord.begin(), ord.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+      ed.order.resize(ord.size());
+      for (size_t i = 0; i < ord.size(); ++i) ed.order[i] = ord[i].second;
+    }
+
+    const size_t nP = ed.pdCopies.size();
+    // Precompute affine pair sums (pc, pcAbs, gtSum, gtAbs, cnt) for O(1) certified distance evaluation across candidates.
+    if (nP * nG > 0 && nP * nG <= 4096) {
+      ed.hasPairStats = true;
+      ed.pairStats.resize(nP * nG);
+      if (ed.useDense && !ed.dupGtMolTok) {
+        // Gather each GT copy's resolved centres once into L1-resident arrays, then score all PD copies against it.
+        std::vector<uint8_t> gtHasRes(ed.span, 0);
+        std::vector<double> gtRx(ed.span), gtRy(ed.span), gtRz(ed.span);
+        for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+          const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
+          for (int i = sl.lo; i < sl.hi; ++i) {
+            const int t = sliceTok(i);
+            if (!(tokFlags[(size_t)t] & 4)) continue;
+            const size_t lmt = (size_t)(P.molTok[(size_t)t] - ed.minMt);
+            const size_t a = (size_t)P.centre[(size_t)t];
+            gtHasRes[lmt] = 1;
+            gtRx[lmt] = P.xt[3 * a + 0];
+            gtRy[lmt] = P.xt[3 * a + 1];
+            gtRz[lmt] = P.xt[3 * a + 2];
+          }
+          const uint8_t* hasPtr = gtHasRes.data();
+          const double *gxPtr = gtRx.data(), *gyPtr = gtRy.data(), *gzPtr = gtRz.data();
+          for (size_t pIdx = 0; pIdx < nP; ++pIdx) {
+            const auto& pts = ed.pdCopies[pIdx].densePts;
+            const size_t nPts = pts.size();
+            const PdPtEntry* ptData = pts.data();
+            double pc[3] = {0, 0, 0}, pcAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
+            for (size_t i = 0; i < nPts; ++i) {
+              const auto& pt = ptData[i];
+              const size_t lmt = (size_t)pt.localMt;
+              if (!hasPtr[lmt]) continue;
+              const double gx = gxPtr[lmt], gy = gyPtr[lmt], gz = gzPtr[lmt];
+              pc[0] += pt.x; pc[1] += pt.y; pc[2] += pt.z;
+              pcAbs[0] += std::fabs(pt.x); pcAbs[1] += std::fabs(pt.y); pcAbs[2] += std::fabs(pt.z);
+              gtSum[0] += gx; gtSum[1] += gy; gtSum[2] += gz;
+              gtAbs[0] += std::fabs(gx); gtAbs[1] += std::fabs(gy); gtAbs[2] += std::fabs(gz);
+              cnt += 1.0;
+            }
+            ed.pairStats[pIdx * nG + gIdx] = finalizePairStats(pc, pcAbs, gtSum, gtAbs, cnt);
+          }
+          for (int i = sl.lo; i < sl.hi; ++i) {
+            const int t = sliceTok(i);
+            if (tokFlags[(size_t)t] & 4) gtHasRes[(size_t)(P.molTok[(size_t)t] - ed.minMt)] = 0;
+          }
+        }
+      } else if (ed.useDense) {
+        std::vector<int> pdIdxByMt(ed.span, -1);
+        for (size_t pIdx = 0; pIdx < nP; ++pIdx) {
+          const auto& pts = ed.pdCopies[pIdx].densePts;
+          for (size_t i = 0; i < pts.size(); ++i) pdIdxByMt[(size_t)pts[i].localMt] = (int)i;
+          for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+            const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
+            double pc[3] = {0, 0, 0}, pcAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
+            for (int i = sl.lo; i < sl.hi; ++i) {
+              const int t = sliceTok(i);
+              if (!(tokFlags[(size_t)t] & 4)) continue;
+              const int idx = pdIdxByMt[(size_t)(P.molTok[(size_t)t] - ed.minMt)];
+              if (idx < 0) continue;
+              const auto& pt = pts[(size_t)idx];
+              const size_t a = (size_t)P.centre[(size_t)t];
+              const double gx = P.xt[3 * a], gy = P.xt[3 * a + 1], gz = P.xt[3 * a + 2];
+              pc[0] += pt.x; pc[1] += pt.y; pc[2] += pt.z;
+              pcAbs[0] += std::fabs(pt.x); pcAbs[1] += std::fabs(pt.y); pcAbs[2] += std::fabs(pt.z);
+              gtSum[0] += gx; gtSum[1] += gy; gtSum[2] += gz;
+              gtAbs[0] += std::fabs(gx); gtAbs[1] += std::fabs(gy); gtAbs[2] += std::fabs(gz);
+              cnt += 1.0;
+            }
+            ed.pairStats[pIdx * nG + gIdx] = finalizePairStats(pc, pcAbs, gtSum, gtAbs, cnt);
+          }
+          for (size_t i = 0; i < pts.size(); ++i) pdIdxByMt[(size_t)pts[i].localMt] = -1;
+        }
+      } else {
+        for (size_t pIdx = 0; pIdx < nP; ++pIdx) {
+          const auto& pdAt = ed.pdCopies[pIdx].pdAt;
+          for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+            const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
+            double pc[3] = {0, 0, 0}, pcAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
+            for (int i = sl.lo; i < sl.hi; ++i) {
+              const int t = sliceTok(i);
+              if (!(tokFlags[(size_t)t] & 4)) continue;
+              const Point* p = pdAt.find(P.molTok[(size_t)t]);
+              if (!p) continue;
+              const size_t a = (size_t)P.centre[(size_t)t];
+              const double gx = P.xt[3 * a], gy = P.xt[3 * a + 1], gz = P.xt[3 * a + 2];
+              pc[0] += (*p)[0]; pc[1] += (*p)[1]; pc[2] += (*p)[2];
+              pcAbs[0] += std::fabs((*p)[0]); pcAbs[1] += std::fabs((*p)[1]); pcAbs[2] += std::fabs((*p)[2]);
+              gtSum[0] += gx; gtSum[1] += gy; gtSum[2] += gz;
+              gtAbs[0] += std::fabs(gx); gtAbs[1] += std::fabs(gy); gtAbs[2] += std::fabs(gz);
+              cnt += 1.0;
+            }
+            ed.pairStats[pIdx * nG + gIdx] = finalizePairStats(pc, pcAbs, gtSum, gtAbs, cnt);
+          }
         }
       }
     }
 
     totalPairs += nP;
-    maxResInEnt = std::max(maxResInEnt, ed.resGtPt.size());
     maxGtCopies = std::max(maxGtCopies, nG);
+    entToDataIdx[(size_t)e] = (int)entData.size();
     entData.push_back(std::move(ed));
   }
 
-  // ---- the greedy matching under each candidate
-  const double BIG = std::numeric_limits<double>::max();
-  double bestRmsd = BIG;
-  bool haveBest = false;
-  struct MatchEntry { int e, s, gs; };
-  std::vector<MatchEntry> best, curPerm;
-  best.reserve(totalPairs);
-  curPerm.reserve(totalPairs);
-  std::vector<double> dists;
-  dists.reserve(totalPairs);
-  std::vector<Point> alignedRes(maxResInEnt);
+  // ---- greedy matching under each candidate with certified affine-linearity bounds and exact fallback
+  constexpr double BIG = std::numeric_limits<double>::max();
+  struct MatchEntry { int e, s, gs, gIdx; };
   std::vector<uint8_t> usedGt(maxGtCopies, 0);
+  std::vector<int> pdMapScratch;
 
-  for (const Rigid& T : cands) {
-    dists.clear();
-    curPerm.clear();
+  auto exactPairD2 = [&](const Rigid& T, const EntityMatchData& ed, int pIdx, size_t gIdx) -> double {
+    const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
+    double gc[3] = {0, 0, 0}, pc[3] = {0, 0, 0}, cnt = 0;
+    if (ed.useDense) {
+      const auto& pts = ed.pdCopies[(size_t)pIdx].densePts;
+      if (pdMapScratch.size() < ed.span) pdMapScratch.assign(ed.span, -1);
+      for (size_t i = 0; i < pts.size(); ++i) pdMapScratch[(size_t)pts[i].localMt] = (int)i;
+      for (int i = sl.lo; i < sl.hi; ++i) {
+        const int t = sliceTok(i);
+        if (!(tokFlags[(size_t)t] & 4)) continue;
+        const int idx = pdMapScratch[(size_t)(P.molTok[(size_t)t] - ed.minMt)];
+        if (idx < 0) continue;
+        const auto& pt = pts[(size_t)idx];
+        const size_t a = (size_t)P.centre[(size_t)t];
+        const Point g = applyRigid(T, Point{P.xt[3 * a], P.xt[3 * a + 1], P.xt[3 * a + 2]});
+        gc[0] += g[0]; gc[1] += g[1]; gc[2] += g[2];
+        pc[0] += pt.x; pc[1] += pt.y; pc[2] += pt.z;
+        cnt += 1.0;
+      }
+      for (size_t i = 0; i < pts.size(); ++i) pdMapScratch[(size_t)pts[i].localMt] = -1;
+    } else {
+      const auto& pdAt = ed.pdCopies[(size_t)pIdx].pdAt;
+      for (int i = sl.lo; i < sl.hi; ++i) {
+        const int t = sliceTok(i);
+        if (!(tokFlags[(size_t)t] & 4)) continue;
+        const Point* p = pdAt.find(P.molTok[(size_t)t]);
+        if (!p) continue;
+        const size_t a = (size_t)P.centre[(size_t)t];
+        const Point g = applyRigid(T, Point{P.xt[3 * a], P.xt[3 * a + 1], P.xt[3 * a + 2]});
+        for (int q = 0; q < 3; ++q) { gc[q] += g[q]; pc[q] += (*p)[q]; }
+        cnt += 1.0;
+      }
+    }
+    if (cnt > 0) {
+      double d2 = 0;
+      for (int q = 0; q < 3; ++q) {
+        const double v = pc[q] / (cnt + 1e-4) - gc[q] / (cnt + 1e-4);
+        d2 += v * v;
+      }
+      return d2;
+    }
+    return BIG;
+  };
+
+  auto evalCandidateExact = [&](const Rigid& T, MatchEntry* outPerm) -> double {
+    std::vector<double> dists;
+    dists.reserve(totalPairs);
+    size_t permBase = 0;
     for (const auto& ed : entData) {
-      const size_t nRes = ed.resGtPt.size();
-      for (size_t i = 0; i < nRes; ++i) alignedRes[i] = applyRigid(T, ed.resGtPt[i]);
       const size_t nG = ed.gtCopies.size();
       std::fill(usedGt.begin(), usedGt.begin() + (ptrdiff_t)nG, 0);
-      const size_t permBase = curPerm.size();
-      curPerm.resize(permBase + ed.pdCopies.size());
-
       for (int pIdx : ed.order) {
-        const auto& pdCopy = ed.pdCopies[pIdx];
         double bd = BIG;
-        int bs = -1;
-        int bestGIdx = -1;
+        int bs = -1, bestGIdx = -1;
         bool first = true;
         for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
           if (usedGt[gIdx]) continue;
-          const auto& gcInfo = ed.gtCopies[gIdx];
-          double gc[3] = {0, 0, 0}, pc[3] = {0, 0, 0}, cnt = 0;
-          if (ed.hasPairTable) {
-            const PairOverlap& po = ed.pairTable[(size_t)pIdx * nG + gIdx];
-            cnt = po.cnt;
-            if (cnt > 0) {
-              pc[0] = po.pc[0]; pc[1] = po.pc[1]; pc[2] = po.pc[2];
-              for (int mi = po.matchBegin; mi < po.matchEnd; ++mi) {
-                const Point& g = alignedRes[ed.matchedRi[mi]];
-                for (int q = 0; q < 3; ++q) gc[q] += g[q];
-              }
-            }
-          } else {
-            for (int ri = gcInfo.resBegin; ri < gcInfo.resEnd; ++ri) {
-              const Point* p = pdCopy.pdAt.find(ed.resMolTok[ri]);
-              if (!p) continue;
-              const Point& g = alignedRes[ri];
-              for (int q = 0; q < 3; ++q) { gc[q] += g[q]; pc[q] += (*p)[q]; }
-              cnt += 1;
-            }
-          }
-          double d2 = BIG;
-          if (cnt > 0) {
-            d2 = 0;
-            for (int q = 0; q < 3; ++q) {
-              const double v = pc[q] / (cnt + 1e-4) - gc[q] / (cnt + 1e-4);
-              d2 += v * v;
-            }
-          }
+          const double d2 = exactPairD2(T, ed, pIdx, gIdx);
           if (first || (std::isfinite(d2) && (!std::isfinite(bd) || d2 < bd))) {
             bd = d2;
-            bs = gcInfo.sym;
+            bs = ed.gtCopies[gIdx].sym;
             bestGIdx = (int)gIdx;
             first = false;
           }
         }
-        if (bestGIdx >= 0) usedGt[bestGIdx] = 1;
-        curPerm[permBase + (size_t)pIdx] = {ed.entId, pdCopy.sym, bs};
+        if (bestGIdx >= 0) usedGt[(size_t)bestGIdx] = 1;
+        outPerm[permBase + (size_t)pIdx] = {ed.entId, ed.pdCopies[(size_t)pIdx].sym, bs, bestGIdx};
         dists.push_back(bd);
       }
+      permBase += ed.pdCopies.size();
     }
     double maxRes = 0;
     bool anyRes = false;
     for (double v : dists) if (v != BIG && std::isfinite(v)) { maxRes = std::max(maxRes, v); anyRes = true; }
     double sum = 0;
     for (double v : dists) sum += (v == BIG || !std::isfinite(v)) ? (anyRes ? maxRes + 1 : 1) : v;
-    const double rmsd = std::sqrt(sum / std::max<size_t>(1, dists.size()));
-    if (!haveBest || rmsd < bestRmsd) {
-      bestRmsd = rmsd;
-      best = curPerm;
-      haveBest = true;
+    return std::sqrt(sum / std::max<size_t>(1, dists.size()));
+  };
+
+  struct CandEval {
+    double rmsdLo = BIG, rmsdHi = BIG, rmsdMid = BIG;
+    bool exact = false;
+  };
+  std::vector<CandEval> candEvals(cands.size());
+  std::vector<MatchEntry> candPerms(cands.size() * totalPairs);
+  std::vector<double> dLoBuf, dHiBuf;
+  std::vector<int> unusedGt(maxGtCopies);
+  dLoBuf.reserve(totalPairs);
+  dHiBuf.reserve(totalPairs);
+
+  for (size_t ci = 0; ci < cands.size(); ++ci) {
+    const Rigid& T = cands[ci];
+    CandEval& ce = candEvals[ci];
+    MatchEntry* curPerm = candPerms.data() + ci * totalPairs;
+    if (!detail::rigidFinite(T)) {
+      const double r = evalCandidateExact(T, curPerm);
+      ce.rmsdLo = ce.rmsdHi = ce.rmsdMid = r;
+      ce.exact = true;
+      continue;
+    }
+    const double r00 = T.R[0][0], r01 = T.R[0][1], r02 = T.R[0][2], t0 = T.t[0];
+    const double r10 = T.R[1][0], r11 = T.R[1][1], r12 = T.R[1][2], t1 = T.t[1];
+    const double r20 = T.R[2][0], r21 = T.R[2][1], r22 = T.R[2][2], t2 = T.t[2];
+    const double ar00 = std::fabs(r00), ar01 = std::fabs(r01), ar02 = std::fabs(r02), at0 = std::fabs(t0);
+    const double ar10 = std::fabs(r10), ar11 = std::fabs(r11), ar12 = std::fabs(r12), at1 = std::fabs(t1);
+    const double ar20 = std::fabs(r20), ar21 = std::fabs(r21), ar22 = std::fabs(r22), at2 = std::fabs(t2);
+    dLoBuf.clear();
+    dHiBuf.clear();
+    bool candValid = true;
+    size_t permBase = 0;
+
+    for (const auto& ed : entData) {
+      const size_t nG = ed.gtCopies.size();
+      std::fill(usedGt.begin(), usedGt.begin() + (ptrdiff_t)nG, 0);
+      size_t nUnused = nG;
+      for (size_t g = 0; g < nG; ++g) unusedGt[g] = (int)g;
+      if (!ed.hasPairStats) { candValid = false; break; }
+
+      for (int pIdx : ed.order) {
+        const PairStats* row = ed.pairStats.data() + (size_t)pIdx * nG;
+        int bestGIdx = -1;
+        size_t bestUnusedPos = 0;
+        double bestMid = BIG, bestLo = BIG, bestHi = BIG;
+        double secondLo = BIG;
+        bool needExact = false;
+
+        for (size_t u = 0; u < nUnused; ++u) {
+          const size_t gIdx = (size_t)unusedGt[u];
+          const PairStats& ps = row[gIdx];
+          double dLo = BIG, dHi = BIG, dMid = BIG;
+          if (ps.hasPts) {
+            if (!ps.finite) { needExact = true; break; }
+            const double g0 = ((ps.cScaled * t0 + r00 * ps.gtDiv[0]) + r01 * ps.gtDiv[1]) + r02 * ps.gtDiv[2];
+            const double g1 = ((ps.cScaled * t1 + r10 * ps.gtDiv[0]) + r11 * ps.gtDiv[1]) + r12 * ps.gtDiv[2];
+            const double g2 = ((ps.cScaled * t2 + r20 * ps.gtDiv[0]) + r21 * ps.gtDiv[1]) + r22 * ps.gtDiv[2];
+            const double m0 = ps.cScaled * at0 + ar00 * ps.gtAbsDiv[0] + ar01 * ps.gtAbsDiv[1] + ar02 * ps.gtAbsDiv[2];
+            const double m1 = ps.cScaled * at1 + ar10 * ps.gtAbsDiv[0] + ar11 * ps.gtAbsDiv[1] + ar12 * ps.gtAbsDiv[2];
+            const double m2 = ps.cScaled * at2 + ar20 * ps.gtAbsDiv[0] + ar21 * ps.gtAbsDiv[1] + ar22 * ps.gtAbsDiv[2];
+            const double v0 = ps.pDiv[0] - g0, v1 = ps.pDiv[1] - g1, v2 = ps.pDiv[2] - g2;
+            const double e0 = ps.epsMul * m0 + ps.pcErr[0] + 1.6e-15 * (std::fabs(ps.pDiv[0]) + std::fabs(g0));
+            const double e1 = ps.epsMul * m1 + ps.pcErr[1] + 1.6e-15 * (std::fabs(ps.pDiv[1]) + std::fabs(g1));
+            const double e2 = ps.epsMul * m2 + ps.pcErr[2] + 1.6e-15 * (std::fabs(ps.pDiv[2]) + std::fabs(g2));
+            const double av0 = std::fabs(v0), av1 = std::fabs(v1), av2 = std::fabs(v2);
+            const double lo0 = av0 > e0 ? (av0 - e0) : 0.0, hi0 = av0 + e0;
+            const double lo1 = av1 > e1 ? (av1 - e1) : 0.0, hi1 = av1 + e1;
+            const double lo2 = av2 > e2 ? (av2 - e2) : 0.0, hi2 = av2 + e2;
+            const double loSum = lo0 * lo0 + lo1 * lo1 + lo2 * lo2;
+            const double hiSum = hi0 * hi0 + hi1 * hi1 + hi2 * hi2;
+            const double midSum = v0 * v0 + v1 * v1 + v2 * v2;
+            if (!std::isfinite(hiSum) || !std::isfinite(m0) || !std::isfinite(m1) || !std::isfinite(m2)) {
+              needExact = true;
+              break;
+            }
+            const double sumErr = 1.0e-15 * hiSum + 1e-300;
+            dLo = loSum > sumErr ? (loSum - sumErr) : 0.0;
+            dHi = hiSum + sumErr;
+            dMid = midSum;
+            if (!std::isfinite(dHi)) { needExact = true; break; }
+          }
+          if (bestGIdx < 0 || dMid < bestMid) {
+            if (bestGIdx >= 0 && bestLo < secondLo) secondLo = bestLo;
+            bestGIdx = (int)gIdx;
+            bestUnusedPos = u;
+            bestMid = dMid;
+            bestLo = dLo;
+            bestHi = dHi;
+          } else if (dLo < secondLo) {
+            secondLo = dLo;
+          }
+        }
+
+        if (!needExact && nUnused > 0 && bestGIdx >= 0 && bestHi < secondLo) {
+          usedGt[(size_t)bestGIdx] = 1;
+          unusedGt[bestUnusedPos] = unusedGt[--nUnused];
+          curPerm[permBase + (size_t)pIdx] = {ed.entId, ed.pdCopies[(size_t)pIdx].sym, ed.gtCopies[(size_t)bestGIdx].sym,
+                                              bestGIdx};
+          dLoBuf.push_back(bestLo);
+          dHiBuf.push_back(bestHi);
+        } else {
+          double bd = BIG;
+          int bs = -1, bg = -1;
+          bool first = true;
+          for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+            if (usedGt[gIdx]) continue;
+            const double d2 = exactPairD2(T, ed, pIdx, gIdx);
+            if (first || (std::isfinite(d2) && (!std::isfinite(bd) || d2 < bd))) {
+              bd = d2;
+              bs = ed.gtCopies[gIdx].sym;
+              bg = (int)gIdx;
+              first = false;
+            }
+          }
+          if (bg >= 0) {
+            usedGt[(size_t)bg] = 1;
+            for (size_t u = 0; u < nUnused; ++u) {
+              if (unusedGt[u] == bg) { unusedGt[u] = unusedGt[--nUnused]; break; }
+            }
+          }
+          curPerm[permBase + (size_t)pIdx] = {ed.entId, ed.pdCopies[(size_t)pIdx].sym, bs, bg};
+          if (bd != BIG && !std::isfinite(bd)) { candValid = false; break; }
+          dLoBuf.push_back(bd);
+          dHiBuf.push_back(bd);
+        }
+      }
+      if (!candValid) break;
+      permBase += ed.pdCopies.size();
+    }
+
+    if (!candValid) {
+      const double r = evalCandidateExact(T, curPerm);
+      ce.rmsdLo = ce.rmsdHi = ce.rmsdMid = r;
+      ce.exact = true;
+      continue;
+    }
+
+    double maxLo = 0, maxHi = 0;
+    bool anyRes = false;
+    for (size_t i = 0; i < dLoBuf.size(); ++i) {
+      if (dLoBuf[i] != BIG) {
+        if (dLoBuf[i] > maxLo) maxLo = dLoBuf[i];
+        if (dHiBuf[i] > maxHi) maxHi = dHiBuf[i];
+        anyRes = true;
+      }
+    }
+    double sumLo = 0, sumHi = 0;
+    for (size_t i = 0; i < dLoBuf.size(); ++i) {
+      sumLo += (dLoBuf[i] == BIG) ? (anyRes ? maxLo + 1.0 : 1.0) : dLoBuf[i];
+      sumHi += (dHiBuf[i] == BIG) ? (anyRes ? maxHi + 1.0 : 1.0) : dHiBuf[i];
+    }
+    const double sumEps = (2.0 * (double)dLoBuf.size() + 8.0) * 1.12e-16 * sumHi + 1e-300;
+    sumLo = sumLo > sumEps ? (sumLo - sumEps) : 0.0;
+    sumHi = sumHi + sumEps;
+    const double denom = (double)std::max<size_t>(1, dLoBuf.size());
+    const double rLo = std::sqrt(sumLo / denom);
+    const double rHi = std::sqrt(sumHi / denom);
+    if (!std::isfinite(rHi)) {
+      const double r = evalCandidateExact(T, curPerm);
+      ce.rmsdLo = ce.rmsdHi = ce.rmsdMid = r;
+      ce.exact = true;
+    } else {
+      const double rEps = 4.0e-16 * rHi;
+      ce.rmsdLo = rLo > rEps ? (rLo - rEps) : 0.0;
+      ce.rmsdHi = rHi + rEps;
+      ce.rmsdMid = 0.5 * (rLo + rHi);
     }
   }
 
-  // ---- the crop's tokens in the matched truth copies, and the prediction aligned onto them
-  detail::PairMap<int> bestMap;
-  detail::PairSet wantedEntSym;
-  bestMap.init(best.size());
-  wantedEntSym.init(best.size());
-  for (const auto& me : best) {
-    bestMap.set(me.e, me.s, me.gs);
-    wantedEntSym.insert(me.e, me.gs);
+  size_t bestCand = 0;
+  for (size_t ci = 1; ci < candEvals.size(); ++ci) {
+    if (candEvals[ci].rmsdMid < candEvals[bestCand].rmsdMid) bestCand = ci;
+  }
+  bool certWinner = std::isfinite(candEvals[bestCand].rmsdHi);
+  if (certWinner) {
+    for (size_t ci = 0; ci < candEvals.size(); ++ci) {
+      if (ci == bestCand) continue;
+      if (!std::isfinite(candEvals[ci].rmsdLo) || candEvals[ci].rmsdLo <= candEvals[bestCand].rmsdHi) {
+        certWinner = false;
+        break;
+      }
+    }
+  }
+  if (!certWinner && candEvals.size() > 1) {
+    const double cutoffHi = candEvals[bestCand].rmsdHi;
+    double exactBestRmsd = BIG;
+    bool haveExact = false;
+    size_t exactBestIdx = 0;
+    for (size_t ci = 0; ci < candEvals.size(); ++ci) {
+      if (std::isfinite(cutoffHi) && std::isfinite(candEvals[ci].rmsdLo) && candEvals[ci].rmsdLo > cutoffHi) continue;
+      if (!candEvals[ci].exact) {
+        const double r = evalCandidateExact(cands[ci], candPerms.data() + ci * totalPairs);
+        candEvals[ci].rmsdLo = candEvals[ci].rmsdHi = candEvals[ci].rmsdMid = r;
+        candEvals[ci].exact = true;
+      }
+      if (!haveExact || candEvals[ci].rmsdMid < exactBestRmsd) {
+        exactBestRmsd = candEvals[ci].rmsdMid;
+        exactBestIdx = ci;
+        haveExact = true;
+      }
+    }
+    bestCand = exactBestIdx;
+  }
+  const MatchEntry* bestPtr = candPerms.data() + bestCand * totalPairs;
+
+  // ---- map crop tokens to matched truth tokens (direct array lookup when dense, Tuple3Map fallback otherwise)
+  bool allDenseToGt = true;
+  for (size_t i = 0; i < totalPairs; ++i) {
+    const auto& me = bestPtr[i];
+    const int dIdx = entToDataIdx[(size_t)me.e];
+    if (dIdx < 0 || !entData[(size_t)dIdx].useDense || me.gIdx < 0) { allDenseToGt = false; break; }
   }
 
-  std::vector<int> matchedTruthToks;
-  matchedTruthToks.reserve((size_t)m);
-  for (int t = 0; t < P.n; ++t) {
-    if (inTruth[t] && wantedEntSym.contains(ent[t], P.sym[t])) matchedTruthToks.push_back(t);
-  }
-  detail::Tuple3Map gtTok;
-  gtTok.init(matchedTruthToks.size());
-  for (int t : matchedTruthToks) gtTok.set(ent[t], P.sym[t], P.molTok[t], t);
-
-  std::vector<int> toGt(m);
-  for (int k = 0; k < m; ++k) {
-    const int t = keep[k];
-    const int* gs = bestMap.find(ent[t], P.sym[t]);
-    if (!gs) throw std::out_of_range("of3::permuteTruth: missing copy permutation");
-    toGt[k] = gtTok.at(ent[t], *gs, P.molTok[t]);
+  std::vector<int> toGt((size_t)m);
+  if (allDenseToGt) {
+    detail::PairMap<int> bestGIdxMap;
+    bestGIdxMap.init(totalPairs);
+    for (size_t i = 0; i < totalPairs; ++i) bestGIdxMap.set(bestPtr[i].e, bestPtr[i].s, bestPtr[i].gIdx);
+    int lastE = -1, lastS = 0, lastGIdx = -1;
+    const EntityMatchData* lastEd = nullptr;
+    for (int k = 0; k < m; ++k) {
+      const int tk = keep[(size_t)k];
+      const int e = ent[(size_t)tk], s = P.sym[(size_t)tk];
+      if (e != lastE || s != lastS) {
+        const int* gIdxPtr = bestGIdxMap.find(e, s);
+        if (!gIdxPtr || *gIdxPtr < 0) throw std::out_of_range("of3::permuteTruth: missing copy permutation");
+        lastE = e;
+        lastS = s;
+        lastGIdx = *gIdxPtr;
+        lastEd = &entData[(size_t)entToDataIdx[(size_t)e]];
+      }
+      const int lmt = P.molTok[(size_t)tk] - lastEd->minMt;
+      if (lmt < 0 || (size_t)lmt >= lastEd->span) throw std::out_of_range("of3::permuteTruth: missing matched truth token");
+      const int gtT = lastEd->gtTokAt[(size_t)lastGIdx * lastEd->span + (size_t)lmt];
+      if (gtT < 0) throw std::out_of_range("of3::permuteTruth: missing matched truth token");
+      toGt[(size_t)k] = gtT;
+    }
+  } else {
+    detail::PairMap<int> bestGsMap;
+    detail::PairSet wantedEntSym;
+    bestGsMap.init(totalPairs);
+    wantedEntSym.init(totalPairs);
+    for (size_t i = 0; i < totalPairs; ++i) {
+      bestGsMap.set(bestPtr[i].e, bestPtr[i].s, bestPtr[i].gs);
+      wantedEntSym.insert(bestPtr[i].e, bestPtr[i].gs);
+    }
+    std::vector<int> matchedTruthToks;
+    matchedTruthToks.reserve((size_t)m);
+    for (size_t c = 0; c < slices.size(); ++c) {
+      if (sliceInTruth[c] == 0) continue;
+      if (!wantedEntSym.contains(slices[c].kind, slices[c].sym)) continue;
+      for (int i = slices[c].lo; i < slices[c].hi; ++i) {
+        const int t = sliceTok(i);
+        if (tokFlags[(size_t)t] & 1) matchedTruthToks.push_back(t);
+      }
+    }
+    detail::Tuple3Map gtTok;
+    gtTok.init(matchedTruthToks.size());
+    for (int t : matchedTruthToks) gtTok.set(ent[(size_t)t], P.sym[(size_t)t], P.molTok[(size_t)t], t);
+    for (int k = 0; k < m; ++k) {
+      const int tk = keep[(size_t)k];
+      const int* gs = bestGsMap.find(ent[(size_t)tk], P.sym[(size_t)tk]);
+      if (!gs) throw std::out_of_range("of3::permuteTruth: missing copy permutation");
+      toGt[(size_t)k] = gtTok.at(ent[(size_t)tk], *gs, P.molTok[(size_t)tk]);
+    }
   }
 
   Rigid A;
   {
-    std::vector<Point> a, b;
-    std::vector<double> w;
-    a.reserve((size_t)m); b.reserve((size_t)m); w.reserve((size_t)m);
+    fitA.clear(); fitB.clear(); fitW.clear();
+    fitA.reserve((size_t)m * 3); fitB.reserve((size_t)m * 3); fitW.reserve((size_t)m);
     for (int k = 0; k < m; ++k) {
-      if (hasPdCentre[k] && hasGtCentre[toGt[k]]) {
-        a.push_back(pdCentre[k]);
-        b.push_back(gtCentre[toGt[k]]);
-        w.push_back(resolved[toGt[k]] ? 1.0 : 0.0);
+      const int gtT = toGt[(size_t)k];
+      if (hasPdCentre[(size_t)k] && (tokFlags[(size_t)gtT] & 2)) {
+        const size_t a = (size_t)P.centre[(size_t)gtT];
+        fitA.push_back(pdCentre[(size_t)k][0]); fitA.push_back(pdCentre[(size_t)k][1]); fitA.push_back(pdCentre[(size_t)k][2]);
+        fitB.push_back(P.xt[3 * a]); fitB.push_back(P.xt[3 * a + 1]); fitB.push_back(P.xt[3 * a + 2]);
+        fitW.push_back((tokFlags[(size_t)gtT] & 4) ? 1.0 : 0.0);
       }
     }
-    A = fit(a, b, w);
+    weightedAlign(fitA, fitB, fitW, A.R, A.t);
   }
 
   // ---- each component's naming: the automorphism nearest the aligned prediction over the resolved atoms
@@ -764,110 +1432,757 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     const auto& chain = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
 
     // Group crop indices k in 0..m-1 by component (chain[keep[k]], P.ri[keep[k]]).
-    std::vector<int> pdCompOrder(m);
     bool pdCompSorted = true;
-    pdCompOrder[0] = 0;
     for (int k = 1; k < m; ++k) {
-      pdCompOrder[k] = k;
-      const int ta = keep[k - 1], tb = keep[k];
-      if (chain[tb] < chain[ta] || (chain[tb] == chain[ta] && P.ri[tb] < P.ri[ta])) pdCompSorted = false;
+      const int ta = keep[(size_t)(k - 1)], tb = keep[(size_t)k];
+      if (chain[(size_t)tb] < chain[(size_t)ta] ||
+          (chain[(size_t)tb] == chain[(size_t)ta] && P.ri[(size_t)tb] < P.ri[(size_t)ta])) {
+        pdCompSorted = false;
+        break;
+      }
     }
+    std::vector<int> pdCompOrder;
     if (!pdCompSorted) {
+      pdCompOrder.resize((size_t)m);
+      for (int k = 0; k < m; ++k) pdCompOrder[(size_t)k] = k;
       std::sort(pdCompOrder.begin(), pdCompOrder.end(), [&](int x, int y) {
-        const int tx = keep[x], ty = keep[y];
-        if (chain[tx] != chain[ty]) return chain[tx] < chain[ty];
-        if (P.ri[tx] != P.ri[ty]) return P.ri[tx] < P.ri[ty];
+        const int tx = keep[(size_t)x], ty = keep[(size_t)y];
+        if (chain[(size_t)tx] != chain[(size_t)ty]) return chain[(size_t)tx] < chain[(size_t)ty];
+        if (P.ri[(size_t)tx] != P.ri[(size_t)ty]) return P.ri[(size_t)tx] < P.ri[(size_t)ty];
         return x < y;
       });
     }
+    auto pdAtOrd = [&](int u) { return pdCompSorted ? u : pdCompOrder[(size_t)u]; };
 
-    // Collect only the matched truth component keys needed by the crop, then index only their whole-entry tokens.
-    detail::PairSet wantedGtComps;
-    wantedGtComps.init((size_t)m);
+    // Collect component slices in crop and build flat (chain, ri) -> GT token list index when ranges are compact.
+    struct PdComp { int ci, cj, gtChain, gtRi; };
+    std::vector<PdComp> comps;
+    comps.reserve((size_t)m);
+    int minC = std::numeric_limits<int>::max(), maxC = std::numeric_limits<int>::min();
     for (int ci = 0; ci < m;) {
-      const int k0 = pdCompOrder[ci];
-      const int c0 = chain[keep[k0]], r0 = P.ri[keep[k0]];
+      const int k0 = pdAtOrd(ci);
+      const int c0 = chain[(size_t)keep[(size_t)k0]], r0 = P.ri[(size_t)keep[(size_t)k0]];
       int cj = ci + 1;
-      while (cj < m && chain[keep[pdCompOrder[cj]]] == c0 && P.ri[keep[pdCompOrder[cj]]] == r0) ++cj;
-      const int gtTok0 = toGt[k0];
-      wantedGtComps.insert(chain[gtTok0], P.ri[gtTok0]);
+      while (cj < m && chain[(size_t)keep[(size_t)pdAtOrd(cj)]] == c0 &&
+             P.ri[(size_t)keep[(size_t)pdAtOrd(cj)]] == r0) ++cj;
+      const int gtTok0 = toGt[(size_t)k0];
+      const int gc = chain[(size_t)gtTok0], gr = P.ri[(size_t)gtTok0];
+      comps.push_back({ci, cj, gc, gr});
+      if (gc < minC) minC = gc;
+      if (gc > maxC) maxC = gc;
       ci = cj;
     }
 
+    const size_t nComps = comps.size();
+    bool useDenseGtComp = ((int64_t)maxC - (int64_t)minC + 1 > 0) && ((int64_t)maxC - (int64_t)minC + 1 <= 4096);
+    std::vector<int> chainToDense, denseMinRi, denseMaxRi, denseRiOff, compIdGrid;
+    std::vector<int> gtCompFirst, gtCompLast, gtCompCount, gtCompNext;
     std::vector<int> gtCompOrder;
-    gtCompOrder.reserve((size_t)m * 2);
-    bool gtCompSorted = true;
-    for (int t = 0; t < P.n; ++t) {
-      if (!wantedGtComps.contains(chain[t], P.ri[t])) continue;
-      if (!gtCompOrder.empty()) {
-        const int prev = gtCompOrder.back();
-        if (chain[t] < chain[prev] || (chain[t] == chain[prev] && P.ri[t] < P.ri[prev])) gtCompSorted = false;
-      }
-      gtCompOrder.push_back(t);
-    }
-    if (!gtCompSorted) {
-      std::sort(gtCompOrder.begin(), gtCompOrder.end(), [&](int x, int y) {
-        if (chain[x] != chain[y]) return chain[x] < chain[y];
-        if (P.ri[x] != P.ri[y]) return P.ri[x] < P.ri[y];
-        return x < y;
-      });
-    }
-
     detail::PairMap<std::pair<int, int>> gtCompSlices;
-    size_t uniqueGtComps = 0;
-    const int nGtTok = (int)gtCompOrder.size();
-    for (int i = 0; i < nGtTok;) {
-      const int c0 = chain[gtCompOrder[i]], r0 = P.ri[gtCompOrder[i]];
-      int j = i + 1;
-      while (j < nGtTok && chain[gtCompOrder[j]] == c0 && P.ri[gtCompOrder[j]] == r0) ++j;
-      ++uniqueGtComps;
-      i = j;
-    }
-    gtCompSlices.init(uniqueGtComps);
-    for (int i = 0; i < nGtTok;) {
-      const int c0 = chain[gtCompOrder[i]], r0 = P.ri[gtCompOrder[i]];
-      int j = i + 1;
-      while (j < nGtTok && chain[gtCompOrder[j]] == c0 && P.ri[gtCompOrder[j]] == r0) ++j;
-      gtCompSlices.set(c0, r0, {i, j});
-      i = j;
+
+    if (useDenseGtComp) {
+      const size_t cSpan = (size_t)((int64_t)maxC - (int64_t)minC + 1);
+      chainToDense.assign(cSpan, -1);
+      int nUsedChains = 0;
+      for (const auto& cp : comps) {
+        int& u = chainToDense[(size_t)(cp.gtChain - minC)];
+        if (u < 0) {
+          u = nUsedChains++;
+          denseMinRi.push_back(cp.gtRi);
+          denseMaxRi.push_back(cp.gtRi);
+        } else {
+          if (cp.gtRi < denseMinRi[(size_t)u]) denseMinRi[(size_t)u] = cp.gtRi;
+          if (cp.gtRi > denseMaxRi[(size_t)u]) denseMaxRi[(size_t)u] = cp.gtRi;
+        }
+      }
+      denseRiOff.resize((size_t)nUsedChains);
+      size_t totalGrid = 0;
+      for (int u = 0; u < nUsedChains; ++u) {
+        const int64_t sp = (int64_t)denseMaxRi[(size_t)u] - (int64_t)denseMinRi[(size_t)u] + 1;
+        if (sp <= 0 || sp > 65536 || totalGrid + (size_t)sp > 131072) {
+          useDenseGtComp = false;
+          break;
+        }
+        denseRiOff[(size_t)u] = (int)totalGrid;
+        totalGrid += (size_t)sp;
+      }
+      if (useDenseGtComp) {
+        compIdGrid.assign(totalGrid, -1);
+        int nUniqueGt = 0;
+        for (const auto& cp : comps) {
+          const int u = chainToDense[(size_t)(cp.gtChain - minC)];
+          int& cid = compIdGrid[(size_t)(denseRiOff[(size_t)u] + (cp.gtRi - denseMinRi[(size_t)u]))];
+          if (cid < 0) cid = nUniqueGt++;
+        }
+        gtCompFirst.assign((size_t)nUniqueGt, -1);
+        gtCompLast.assign((size_t)nUniqueGt, -1);
+        gtCompCount.assign((size_t)nUniqueGt, 0);
+        gtCompNext.resize((size_t)P.n);
+        const int* chainData = chain.data();
+        const int* riData = P.ri.data();
+        for (int t = 0; t < P.n; ++t) {
+          const int c = chainData[t];
+          if (c < minC || c > maxC) continue;
+          const int u = chainToDense[(size_t)(c - minC)];
+          if (u < 0) continue;
+          const int r = riData[t];
+          if (r < denseMinRi[(size_t)u] || r > denseMaxRi[(size_t)u]) continue;
+          const int cid = compIdGrid[(size_t)(denseRiOff[(size_t)u] + (r - denseMinRi[(size_t)u]))];
+          if (cid < 0) continue;
+          gtCompNext[(size_t)t] = -1;
+          if (gtCompFirst[(size_t)cid] < 0) {
+            gtCompFirst[(size_t)cid] = gtCompLast[(size_t)cid] = t;
+          } else {
+            gtCompNext[(size_t)gtCompLast[(size_t)cid]] = t;
+            gtCompLast[(size_t)cid] = t;
+          }
+          ++gtCompCount[(size_t)cid];
+        }
+      }
     }
 
+    if (!useDenseGtComp) {
+      detail::PairSet wantedGtComps;
+      wantedGtComps.init(nComps);
+      for (const auto& cp : comps) wantedGtComps.insert(cp.gtChain, cp.gtRi);
+      gtCompOrder.reserve((size_t)m * 2);
+      bool gtCompSorted = true;
+      for (int t = 0; t < P.n; ++t) {
+        if (!wantedGtComps.contains(chain[(size_t)t], P.ri[(size_t)t])) continue;
+        if (!gtCompOrder.empty()) {
+          const int prev = gtCompOrder.back();
+          if (chain[(size_t)t] < chain[(size_t)prev] ||
+              (chain[(size_t)t] == chain[(size_t)prev] && P.ri[(size_t)t] < P.ri[(size_t)prev])) gtCompSorted = false;
+        }
+        gtCompOrder.push_back(t);
+      }
+      if (!gtCompSorted) {
+        std::sort(gtCompOrder.begin(), gtCompOrder.end(), [&](int x, int y) {
+          if (chain[(size_t)x] != chain[(size_t)y]) return chain[(size_t)x] < chain[(size_t)y];
+          if (P.ri[(size_t)x] != P.ri[(size_t)y]) return P.ri[(size_t)x] < P.ri[(size_t)y];
+          return x < y;
+        });
+      }
+      size_t uniqueGtComps = 0;
+      const int nGtTok = (int)gtCompOrder.size();
+      for (int i = 0; i < nGtTok;) {
+        const int c0 = chain[(size_t)gtCompOrder[(size_t)i]], r0 = P.ri[(size_t)gtCompOrder[(size_t)i]];
+        int j = i + 1;
+        while (j < nGtTok && chain[(size_t)gtCompOrder[(size_t)j]] == c0 &&
+               P.ri[(size_t)gtCompOrder[(size_t)j]] == r0) ++j;
+        ++uniqueGtComps;
+        i = j;
+      }
+      gtCompSlices.init(uniqueGtComps);
+      for (int i = 0; i < nGtTok;) {
+        const int c0 = chain[(size_t)gtCompOrder[(size_t)i]], r0 = P.ri[(size_t)gtCompOrder[(size_t)i]];
+        int j = i + 1;
+        while (j < nGtTok && chain[(size_t)gtCompOrder[(size_t)j]] == c0 &&
+               P.ri[(size_t)gtCompOrder[(size_t)j]] == r0) ++j;
+        gtCompSlices.set(c0, r0, {i, j});
+        i = j;
+      }
+    }
+
+    // Monotonic cursor into P.perms (sorted std::map<(chain, ri), ...>) avoids O(log |perms|) per residue.
+    auto permIt = P.perms.end();
+    std::pair<int, int> prevPermKey{0, 0};
+    bool permCursorValid = false;
+    auto findPerms = [&](const std::pair<int, int>& key) -> const std::vector<std::vector<std::string>>* {
+      if (P.perms.empty()) return nullptr;
+      if (permCursorValid && !(key < prevPermKey)) {
+        int steps = 0;
+        while (steps < 8 && permIt != P.perms.end() && permIt->first < key) { ++permIt; ++steps; }
+        if (permIt != P.perms.end() && permIt->first < key) permIt = P.perms.lower_bound(key);
+      } else {
+        permIt = P.perms.lower_bound(key);
+      }
+      prevPermKey = key;
+      permCursorValid = true;
+      if (permIt != P.perms.end() && permIt->first == key && permIt->second.size() > 1) return &permIt->second;
+      return nullptr;
+    };
+
+    // Reusable buffers across components.
+    detail::NameHash nameHash;
+    std::vector<uint64_t> baseKeys, activeKeys;
+    std::vector<int> basePdSlot, baseGtSlot, baseToActive, activePdSlot, namingGt, altGtForPd;
+    std::vector<int> namingBasePos, altBasePos;
+    std::vector<int> activeOrder;
+    std::vector<size_t> seenRow;
+    std::vector<double> alignX, alignY, alignZ, gtX, gtY, gtZ, d2Mat;
+    std::vector<int> gtSlotToResIdx;
     std::vector<detail::NamedSlot> pdSlots, gtSlots;
     std::vector<detail::BaseEntry> baseSorted;
-    std::vector<int> basePdByOrig, namingGt, altGtForPd;
-    std::vector<size_t> seenRow;
+    std::vector<int> basePdByOrig;
     std::vector<Point> alignedPd;
+    const bool aFinite = detail::rigidFinite(A);
 
-    for (int ci = 0; ci < m;) {
-      const int k0 = pdCompOrder[ci];
-      const int c0 = chain[keep[k0]], r0 = P.ri[keep[k0]];
-      int cj = ci + 1;
-      while (cj < m && chain[keep[pdCompOrder[cj]]] == c0 && P.ri[keep[pdCompOrder[cj]]] == r0) ++cj;
+    for (const auto& cp : comps) {
+      const std::pair<int, int> gtKey = {cp.gtChain, cp.gtRi};
+      const auto* permRows = findPerms(gtKey);
 
+      int gtSingleTok = -1, gtCount = 0;
+      const std::pair<int, int>* gtSlicePtr = nullptr;
+      int gtCid = -1;
+      if (useDenseGtComp) {
+        const int u = chainToDense[(size_t)(cp.gtChain - minC)];
+        gtCid = compIdGrid[(size_t)(denseRiOff[(size_t)u] + (cp.gtRi - denseMinRi[(size_t)u]))];
+        gtCount = gtCompCount[(size_t)gtCid];
+        gtSingleTok = gtCompFirst[(size_t)gtCid];
+      } else {
+        gtSlicePtr = gtCompSlices.find(gtKey.first, gtKey.second);
+        if (gtSlicePtr) {
+          gtCount = gtSlicePtr->second - gtSlicePtr->first;
+          if (gtCount > 0) gtSingleTok = gtCompOrder[(size_t)gtSlicePtr->first];
+        }
+      }
+      if (gtCount == 0) continue;
+
+      // Fast Path A: 1-token component, no symmetry permutations, identical slot-for-slot unique atom names.
+      if (!permRows && cp.cj - cp.ci == 1 && gtCount == 1) {
+        const int k0 = pdAtOrd(cp.ci);
+        const int pdTok = keep[(size_t)k0];
+        const int gtTok = gtSingleTok;
+        const size_t pdBase = (size_t)pdTok * (size_t)D;
+        const size_t gtBase = (size_t)gtTok * (size_t)D;
+        uint64_t sKeys[32];
+        int sSlots[32];
+        int nNonEmpty = 0;
+        bool sameLayout = true;
+        const bool useStack = (D <= 32);
+        if (!useStack) nameHash.reset((size_t)D);
+        for (int s = 0; s < D; ++s) {
+          const auto& pn = P.name[pdBase + (size_t)s];
+          const auto& gn = P.name[gtBase + (size_t)s];
+          const bool pe = pn.empty(), ge = gn.empty();
+          if (pe != ge) { sameLayout = false; break; }
+          if (pe) continue;
+          uint64_t pk = 0, gk = 0;
+          if (!detail::packAtomName(pn, pk)) { sameLayout = false; break; }
+          if (pdTok != gtTok) {
+            if (!detail::packAtomName(gn, gk) || pk != gk) { sameLayout = false; break; }
+          }
+          if (useStack) {
+            for (int j = 0; j < nNonEmpty; ++j) {
+              if (sKeys[j] == pk) { sameLayout = false; break; }
+            }
+            if (!sameLayout) break;
+            sKeys[nNonEmpty] = pk;
+            sSlots[nNonEmpty] = s;
+            ++nNonEmpty;
+          } else {
+            if (!nameHash.insertUnique(pk, s)) { sameLayout = false; break; }
+          }
+        }
+        if (sameLayout) {
+          const size_t outBase = (size_t)k0 * (size_t)D;
+          if (useStack) {
+            for (int j = 0; j < nNonEmpty; ++j) {
+              const size_t ps = outBase + (size_t)sSlots[j];
+              const size_t gs = gtBase + (size_t)sSlots[j];
+              xtOut[ps * 3 + 0] = P.xt[gs * 3 + 0];
+              xtOut[ps * 3 + 1] = P.xt[gs * 3 + 1];
+              xtOut[ps * 3 + 2] = P.xt[gs * 3 + 2];
+              gmOut[ps] = P.gm[gs];
+            }
+          } else {
+            for (int s = 0; s < D; ++s) {
+              if (P.name[pdBase + (size_t)s].empty()) continue;
+              const size_t ps = outBase + (size_t)s;
+              const size_t gs = gtBase + (size_t)s;
+              xtOut[ps * 3 + 0] = P.xt[gs * 3 + 0];
+              xtOut[ps * 3 + 1] = P.xt[gs * 3 + 1];
+              xtOut[ps * 3 + 2] = P.xt[gs * 3 + 2];
+              gmOut[ps] = P.gm[gs];
+            }
+          }
+          continue;
+        }
+      }
+
+      // Fast Path B0: 1-token 2-automorphism residue (Phe/Tyr/Val/Leu/Asp/Glu/Arg) whose slots 0..B-1 match base[0..B-1].
+      if (permRows && permRows->size() == 2 && cp.cj - cp.ci == 1 && gtCount == 1 && aFinite) {
+        const auto& base = (*permRows)[0];
+        const auto& alt = (*permRows)[1];
+        const size_t B = base.size();
+        if (B > 0 && B <= 32 && B <= (size_t)D && alt.size() == B) {
+          const int k0 = pdAtOrd(cp.ci);
+          const int pdTok = keep[(size_t)k0];
+          const int gtTok = gtSingleTok;
+          const size_t pdBase = (size_t)pdTok * (size_t)D;
+          const size_t gtBase = (size_t)gtTok * (size_t)D;
+          uint64_t bKeys[32];
+          bool directOk = true;
+          for (size_t i = 0; i < B; ++i) {
+            uint64_t bk = 0, pk = 0, gk = 0;
+            if (!detail::packAtomName(base[i], bk) || !detail::packAtomName(P.name[pdBase + i], pk) || pk != bk) {
+              directOk = false;
+              break;
+            }
+            if (pdTok != gtTok && (!detail::packAtomName(P.name[gtBase + i], gk) || gk != bk)) {
+              directOk = false;
+              break;
+            }
+            for (size_t j = 0; j < i; ++j) {
+              if (bKeys[j] == bk) { directOk = false; break; }
+            }
+            if (!directOk) break;
+            bKeys[i] = bk;
+          }
+          if (directOk) {
+            for (int s = (int)B; s < D; ++s) {
+              if (!P.name[pdBase + (size_t)s].empty() || !P.name[gtBase + (size_t)s].empty()) {
+                directOk = false;
+                break;
+              }
+            }
+          }
+          if (directOk) {
+            int map1[32];
+            uint32_t seenBits = 0;
+            bool altValid = true;
+            for (size_t i = 0; i < B; ++i) {
+              uint64_t ak = 0;
+              if (!detail::packAtomName(alt[i], ak)) { altValid = false; break; }
+              int pos = -1;
+              if (ak == bKeys[i]) {
+                pos = (int)i;
+              } else {
+                for (size_t j = 0; j < B; ++j) {
+                  if (bKeys[j] == ak) { pos = (int)j; break; }
+                }
+              }
+              if (pos < 0 || (seenBits & (1u << pos))) { altValid = false; break; }
+              seenBits |= (1u << pos);
+              map1[i] = pos;
+            }
+            size_t pick = 0;
+            bool resolvedPick = true;
+            if (altValid) {
+              const size_t outBase = (size_t)k0 * (size_t)D;
+              double s0 = 0, s1 = 0, c0 = 0, c1 = 0;
+              const double r00 = A.R[0][0], r01 = A.R[0][1], r02 = A.R[0][2], t0 = A.t[0];
+              const double r10 = A.R[1][0], r11 = A.R[1][1], r12 = A.R[1][2], t1 = A.t[1];
+              const double r20 = A.R[2][0], r21 = A.R[2][1], r22 = A.R[2][2], t2 = A.t[2];
+              for (size_t i = 0; i < B; ++i) {
+                const size_t gs0 = gtBase + i, gs1 = gtBase + (size_t)map1[i];
+                const bool r0 = (P.gm[gs0] > 0), r1 = (P.gm[gs1] > 0);
+                if (!r0 && !r1) continue;
+                const size_t ps = outBase + i;
+                const double x = xp[ps * 3 + 0], y = xp[ps * 3 + 1], z = xp[ps * 3 + 2];
+                const double ax = ((t0 + r00 * x) + r01 * y) + r02 * z;
+                const double ay = ((t1 + r10 * x) + r11 * y) + r12 * z;
+                const double az = ((t2 + r20 * x) + r21 * y) + r22 * z;
+                if (gs0 == gs1) {
+                  const double dx = ax - P.xt[gs0 * 3 + 0];
+                  const double dy = ay - P.xt[gs0 * 3 + 1];
+                  const double dz = az - P.xt[gs0 * 3 + 2];
+                  const double d2 = (dx * dx + dy * dy) + dz * dz;
+                  s0 += d2; s1 += d2; c0 += 1.0; c1 += 1.0;
+                } else {
+                  if (r0) {
+                    const double dx = ax - P.xt[gs0 * 3 + 0];
+                    const double dy = ay - P.xt[gs0 * 3 + 1];
+                    const double dz = az - P.xt[gs0 * 3 + 2];
+                    s0 += (dx * dx + dy * dy) + dz * dz;
+                    c0 += 1.0;
+                  }
+                  if (r1) {
+                    const double dx = ax - P.xt[gs1 * 3 + 0];
+                    const double dy = ay - P.xt[gs1 * 3 + 1];
+                    const double dz = az - P.xt[gs1 * 3 + 2];
+                    s1 += (dx * dx + dy * dy) + dz * dz;
+                    c1 += 1.0;
+                  }
+                }
+              }
+              if (c0 > 0 && c1 > 0 && std::isfinite(s0) && std::isfinite(s1)) {
+                const double m0 = s0 / c0, m1 = s1 / c1;
+                const double tol = 32.0 * (std::max(c0, c1) + 4.0) * 1.12e-16 * std::max(m0, m1) + 1e-300;
+                if (std::fabs(m0 - m1) > 2.0 * tol) {
+                  pick = (m1 < m0) ? 1 : 0;
+                } else {
+                  resolvedPick = false;
+                }
+              } else {
+                resolvedPick = false;
+              }
+            }
+            if (resolvedPick) {
+              const size_t outBase = (size_t)k0 * (size_t)D;
+              if (pick == 0) {
+                for (size_t i = 0; i < B; ++i) {
+                  const size_t ps = outBase + i, gs = gtBase + i;
+                  xtOut[ps * 3 + 0] = P.xt[gs * 3 + 0];
+                  xtOut[ps * 3 + 1] = P.xt[gs * 3 + 1];
+                  xtOut[ps * 3 + 2] = P.xt[gs * 3 + 2];
+                  gmOut[ps] = P.gm[gs];
+                }
+              } else {
+                for (size_t i = 0; i < B; ++i) {
+                  const size_t ps = outBase + i, gs = gtBase + (size_t)map1[i];
+                  xtOut[ps * 3 + 0] = P.xt[gs * 3 + 0];
+                  xtOut[ps * 3 + 1] = P.xt[gs * 3 + 1];
+                  xtOut[ps * 3 + 2] = P.xt[gs * 3 + 2];
+                  gmOut[ps] = P.gm[gs];
+                }
+              }
+              continue;
+            }
+          }
+        }
+      }
+
+      // Fast Path B: component has symmetry permutations and all base/pd/gt atom names pack into uint64_t.
+      if (permRows) {
+        const auto& base = (*permRows)[0];
+        const size_t B = base.size();
+        bool fastOk = (B > 0);
+        if (fastOk) {
+          baseKeys.resize(B);
+          nameHash.reset(B);
+          for (size_t i = 0; i < B; ++i) {
+            uint64_t k = 0;
+            if (!detail::packAtomName(base[i], k) || !nameHash.insertUnique(k, (int)i)) {
+              fastOk = false;
+              break;
+            }
+            baseKeys[i] = k;
+          }
+        }
+        if (fastOk) {
+          basePdSlot.assign(B, -1);
+          baseGtSlot.assign(B, -1);
+          size_t pdUnique = 0;
+          bool anyPd = false;
+          for (int u = cp.ci; u < cp.cj; ++u) {
+            const int k = pdAtOrd(u);
+            const size_t baseOff = (size_t)keep[(size_t)k] * (size_t)D;
+            for (int s = 0; s < D; ++s) {
+              const auto& nm = P.name[baseOff + (size_t)s];
+              if (nm.empty()) continue;
+              anyPd = true;
+              uint64_t key = 0;
+              if (!detail::packAtomName(nm, key)) { fastOk = false; break; }
+              const int bi = nameHash.find(key);
+              if (bi < 0) { fastOk = false; break; }  // PD atom outside base -> numNamings==1, use general path
+              if (basePdSlot[(size_t)bi] < 0) ++pdUnique;
+              basePdSlot[(size_t)bi] = k * D + s;
+            }
+            if (!fastOk) break;
+          }
+          if (fastOk && anyPd) {
+            auto scanGtTok = [&](int t) {
+              const size_t baseOff = (size_t)t * (size_t)D;
+              for (int s = 0; s < D; ++s) {
+                const auto& nm = P.name[baseOff + (size_t)s];
+                if (nm.empty()) continue;
+                uint64_t key = 0;
+                if (!detail::packAtomName(nm, key)) return false;
+                const int bi = nameHash.find(key);
+                if (bi >= 0) baseGtSlot[(size_t)bi] = t * D + s;
+              }
+              return true;
+            };
+            if (useDenseGtComp) {
+              for (int t = gtCompFirst[(size_t)gtCid]; t >= 0; t = gtCompNext[(size_t)t]) {
+                if (!scanGtTok(t)) { fastOk = false; break; }
+              }
+            } else {
+              for (int u = gtSlicePtr->first; u < gtSlicePtr->second; ++u) {
+                if (!scanGtTok(gtCompOrder[(size_t)u])) { fastOk = false; break; }
+              }
+            }
+          } else if (fastOk && !anyPd) {
+            continue;
+          }
+
+          if (fastOk) {
+            const size_t pCnt = pdUnique;
+            baseToActive.assign(B, -1);
+            activePdSlot.resize(pCnt);
+            activeKeys.resize(pCnt);
+            namingGt.resize(pCnt);
+            namingBasePos.resize(pCnt);
+            size_t pCur = 0;
+            for (size_t i = 0; i < B; ++i) {
+              if (basePdSlot[i] >= 0) {
+                baseToActive[i] = (int)pCur;
+                activePdSlot[pCur] = basePdSlot[i];
+                activeKeys[pCur] = baseKeys[i];
+                namingGt[pCur] = baseGtSlot[i];
+                namingBasePos[pCur] = (int)i;
+                ++pCur;
+              }
+            }
+
+            // Build all valid bijective alternative namings.
+            seenRow.assign(B, 0);
+            altGtForPd.resize(pCnt);
+            altBasePos.resize(pCnt);
+            size_t numNamings = 1;
+            bool altPackOk = true;
+            for (size_t q = 1; q < permRows->size(); ++q) {
+              const auto& alt = (*permRows)[q];
+              if (alt.size() != B) continue;
+              bool ok = true;
+              size_t mapped = 0;
+              for (size_t i = 0; i < B; ++i) {
+                uint64_t ak = 0;
+                if (!detail::packAtomName(alt[i], ak)) {
+                  if (alt[i].size() > 8 || alt[i].empty()) { altPackOk = false; break; }
+                  ok = false;
+                  break;
+                }
+                const int pos = (ak == baseKeys[i]) ? (int)i : nameHash.find(ak);
+                if (pos < 0 || seenRow[(size_t)pos] == q) { ok = false; break; }
+                seenRow[(size_t)pos] = q;
+                const int aIdx = baseToActive[i];
+                if (aIdx < 0) continue;
+                const int gs = baseGtSlot[(size_t)pos];
+                if (gs < 0) { ok = false; break; }
+                altGtForPd[(size_t)aIdx] = gs;
+                altBasePos[(size_t)aIdx] = pos;
+                ++mapped;
+              }
+              if (!altPackOk) break;
+              if (ok && mapped == pCnt) {
+                namingGt.insert(namingGt.end(), altGtForPd.begin(), altGtForPd.end());
+                namingBasePos.insert(namingBasePos.end(), altBasePos.begin(), altBasePos.end());
+                ++numNamings;
+              }
+            }
+
+            if (altPackOk) {
+              size_t pick = 0;
+              if (numNamings > 1) {
+                auto exactFallbackPick = [&]() -> size_t {
+                  activeOrder.resize(pCnt);
+                  for (size_t p = 0; p < pCnt; ++p) activeOrder[p] = (int)p;
+                  std::sort(activeOrder.begin(), activeOrder.end(),
+                            [&](int a, int b) { return activeKeys[(size_t)a] < activeKeys[(size_t)b]; });
+                  alignedPd.resize(pCnt);
+                  for (size_t p = 0; p < pCnt; ++p) {
+                    const int ps = activePdSlot[(size_t)activeOrder[p]];
+                    alignedPd[p] = applyRigid(A, Point{xp[(size_t)ps * 3], xp[(size_t)ps * 3 + 1], xp[(size_t)ps * 3 + 2]});
+                  }
+                  size_t exPick = 0;
+                  double bestD = std::numeric_limits<double>::infinity();
+                  for (size_t q = 0; q < numNamings; ++q) {
+                    const int* gtMap = &namingGt[q * pCnt];
+                    double s2 = 0, cnt = 0;
+                    for (size_t p = 0; p < pCnt; ++p) {
+                      const int gs = gtMap[(size_t)activeOrder[p]];
+                      if (gs < 0 || !(P.gm[(size_t)gs] > 0)) continue;
+                      const Point& pt = alignedPd[p];
+                      for (int c = 0; c < 3; ++c) {
+                        const double v = pt[c] - P.xt[(size_t)gs * 3 + (size_t)c];
+                        s2 += v * v;
+                      }
+                      cnt += 1;
+                    }
+                    const double rmsd = cnt > 0 ? std::sqrt(s2 / cnt) : std::numeric_limits<double>::quiet_NaN();
+                    if (rmsd < bestD) { bestD = rmsd; exPick = q; }
+                  }
+                  return exPick;
+                };
+
+                if (!aFinite) {
+                  pick = exactFallbackPick();
+                } else if (numNamings == 2) {
+                  // Common 2-automorphism path (Phe/Tyr/Val/Leu/Asp/Glu/Arg): unchanged atoms scored once.
+                  const int* g0 = namingGt.data();
+                  const int* g1 = namingGt.data() + pCnt;
+                  double s0 = 0, s1 = 0, c0 = 0, c1 = 0;
+                  for (size_t p = 0; p < pCnt; ++p) {
+                    const int gs0 = g0[p], gs1 = g1[p];
+                    const bool r0 = (gs0 >= 0 && P.gm[(size_t)gs0] > 0);
+                    const bool r1 = (gs1 >= 0 && P.gm[(size_t)gs1] > 0);
+                    if (!r0 && !r1) continue;
+                    const int ps = activePdSlot[p];
+                    const Point pt = applyRigid(A, Point{xp[(size_t)ps * 3], xp[(size_t)ps * 3 + 1], xp[(size_t)ps * 3 + 2]});
+                    if (gs0 == gs1) {
+                      const double dx = pt[0] - P.xt[(size_t)gs0 * 3 + 0];
+                      const double dy = pt[1] - P.xt[(size_t)gs0 * 3 + 1];
+                      const double dz = pt[2] - P.xt[(size_t)gs0 * 3 + 2];
+                      const double d2 = (dx * dx + dy * dy) + dz * dz;
+                      s0 += d2; s1 += d2; c0 += 1.0; c1 += 1.0;
+                    } else {
+                      if (r0) {
+                        const double dx = pt[0] - P.xt[(size_t)gs0 * 3 + 0];
+                        const double dy = pt[1] - P.xt[(size_t)gs0 * 3 + 1];
+                        const double dz = pt[2] - P.xt[(size_t)gs0 * 3 + 2];
+                        s0 += (dx * dx + dy * dy) + dz * dz;
+                        c0 += 1.0;
+                      }
+                      if (r1) {
+                        const double dx = pt[0] - P.xt[(size_t)gs1 * 3 + 0];
+                        const double dy = pt[1] - P.xt[(size_t)gs1 * 3 + 1];
+                        const double dz = pt[2] - P.xt[(size_t)gs1 * 3 + 2];
+                        s1 += (dx * dx + dy * dy) + dz * dz;
+                        c1 += 1.0;
+                      }
+                    }
+                  }
+                  if (c0 > 0 && c1 > 0 && std::isfinite(s0) && std::isfinite(s1)) {
+                    const double m0 = s0 / c0, m1 = s1 / c1;
+                    const double tol = 32.0 * (std::max(c0, c1) + 4.0) * 1.12e-16 * std::max(m0, m1) + 1e-300;
+                    if (std::fabs(m0 - m1) > 2.0 * tol) {
+                      pick = (m1 < m0) ? 1 : 0;
+                    } else {
+                      pick = exactFallbackPick();
+                    }
+                  } else {
+                    pick = exactFallbackPick();
+                  }
+                } else {
+                  // Multi-automorphism path (symmetric ligands): precompute alignedPd + SIMD d2Mat when numNamings >= 4.
+                  alignX.resize(pCnt); alignY.resize(pCnt); alignZ.resize(pCnt);
+                  for (size_t p = 0; p < pCnt; ++p) {
+                    const int ps = activePdSlot[p];
+                    const Point pt = applyRigid(A, Point{xp[(size_t)ps * 3], xp[(size_t)ps * 3 + 1], xp[(size_t)ps * 3 + 2]});
+                    alignX[p] = pt[0]; alignY[p] = pt[1]; alignZ[p] = pt[2];
+                  }
+                  bool useMat = (numNamings >= 4 && B <= 256);
+                  if (useMat) {
+                    gtX.clear(); gtY.clear(); gtZ.clear();
+                    gtSlotToResIdx.assign(B, -1);
+                    for (size_t i = 0; i < B; ++i) {
+                      const int gs = baseGtSlot[i];
+                      if (gs >= 0 && P.gm[(size_t)gs] > 0) {
+                        gtSlotToResIdx[i] = (int)gtX.size();
+                        gtX.push_back(P.xt[(size_t)gs * 3 + 0]);
+                        gtY.push_back(P.xt[(size_t)gs * 3 + 1]);
+                        gtZ.push_back(P.xt[(size_t)gs * 3 + 2]);
+                      }
+                    }
+                    const size_t gResCnt = gtX.size();
+                    if (gResCnt == 0) {
+                      pick = 0;
+                    } else {
+                      d2Mat.resize(pCnt * gResCnt);
+                      detail::computeDist2Matrix(alignX.data(), alignY.data(), alignZ.data(), pCnt,
+                                                 gtX.data(), gtY.data(), gtZ.data(), gResCnt, d2Mat.data());
+                      size_t bestQ = 0;
+                      double bestMid = std::numeric_limits<double>::infinity();
+                      double bestLo = std::numeric_limits<double>::infinity();
+                      double bestHi = std::numeric_limits<double>::infinity();
+                      double secondLo = std::numeric_limits<double>::infinity();
+                      bool needEx = false;
+                      const int* resIdxByBase = gtSlotToResIdx.data();
+                      const double* matData = d2Mat.data();
+                      for (size_t q = 0; q < numNamings; ++q) {
+                        const int* bPos = &namingBasePos[q * pCnt];
+                        double s2 = 0, cnt = 0;
+                        for (size_t p = 0; p < pCnt; ++p) {
+                          const int rIdx = resIdxByBase[(size_t)bPos[p]];
+                          if (rIdx < 0) continue;
+                          s2 += matData[p * gResCnt + (size_t)rIdx];
+                          cnt += 1.0;
+                        }
+                        if (!(cnt > 0) || !std::isfinite(s2)) { needEx = true; break; }
+                        const double mean = s2 / cnt;
+                        const double tol = 32.0 * (cnt + 4.0) * 1.12e-16 * mean + 1e-300;
+                        const double lo = mean > tol ? (mean - tol) : 0.0;
+                        const double hi = mean + tol;
+                        if (mean < bestMid) {
+                          if (q > 0 && bestLo < secondLo) secondLo = bestLo;
+                          bestQ = q;
+                          bestMid = mean;
+                          bestLo = lo;
+                          bestHi = hi;
+                        } else if (lo < secondLo) {
+                          secondLo = lo;
+                        }
+                      }
+                      pick = (!needEx && bestHi < secondLo) ? bestQ : exactFallbackPick();
+                    }
+                  } else {
+                    size_t bestQ = 0;
+                    double bestMid = std::numeric_limits<double>::infinity();
+                    double bestLo = std::numeric_limits<double>::infinity();
+                    double bestHi = std::numeric_limits<double>::infinity();
+                    double secondLo = std::numeric_limits<double>::infinity();
+                    bool needEx = false;
+                    for (size_t q = 0; q < numNamings; ++q) {
+                      const int* gtMap = &namingGt[q * pCnt];
+                      double s2 = 0, cnt = 0;
+                      for (size_t p = 0; p < pCnt; ++p) {
+                        const int gs = gtMap[p];
+                        if (gs < 0 || !(P.gm[(size_t)gs] > 0)) continue;
+                        const double dx = alignX[p] - P.xt[(size_t)gs * 3 + 0];
+                        const double dy = alignY[p] - P.xt[(size_t)gs * 3 + 1];
+                        const double dz = alignZ[p] - P.xt[(size_t)gs * 3 + 2];
+                        s2 += (dx * dx + dy * dy) + dz * dz;
+                        cnt += 1.0;
+                      }
+                      if (!(cnt > 0) || !std::isfinite(s2)) { needEx = true; break; }
+                      const double mean = s2 / cnt;
+                      const double tol = 32.0 * (cnt + 4.0) * 1.12e-16 * mean + 1e-300;
+                      const double lo = mean > tol ? (mean - tol) : 0.0;
+                      const double hi = mean + tol;
+                      if (mean < bestMid) {
+                        if (q > 0 && bestLo < secondLo) secondLo = bestLo;
+                        bestQ = q;
+                        bestMid = mean;
+                        bestLo = lo;
+                        bestHi = hi;
+                      } else if (lo < secondLo) {
+                        secondLo = lo;
+                      }
+                    }
+                    pick = (!needEx && bestHi < secondLo) ? bestQ : exactFallbackPick();
+                  }
+                }
+              }
+
+              const int* pickedGt = &namingGt[pick * pCnt];
+              for (size_t p = 0; p < pCnt; ++p) {
+                const int gs = pickedGt[p];
+                if (gs < 0) continue;
+                const size_t ps = (size_t)activePdSlot[p];
+                xtOut[ps * 3 + 0] = P.xt[(size_t)gs * 3 + 0];
+                xtOut[ps * 3 + 1] = P.xt[(size_t)gs * 3 + 1];
+                xtOut[ps * 3 + 2] = P.xt[(size_t)gs * 3 + 2];
+                gmOut[ps] = P.gm[(size_t)gs];
+              }
+              continue;
+            }
+          }
+        }
+      }
+
+      // General Fallback Path C: handles >8-char names, duplicate base names, partial-base PD atoms, multi-token non-perms.
       pdSlots.clear();
       int ord = 0;
-      for (int u = ci; u < cj; ++u) {
-        const int k = pdCompOrder[u];
-        const size_t base = (size_t)keep[k] * (size_t)D;
+      for (int u = cp.ci; u < cp.cj; ++u) {
+        const int k = pdAtOrd(u);
+        const size_t baseOff = (size_t)keep[(size_t)k] * (size_t)D;
         for (int s = 0; s < D; ++s) {
-          const auto& nm = P.name[base + (size_t)s];
+          const auto& nm = P.name[baseOff + (size_t)s];
           if (!nm.empty()) pdSlots.push_back({nm, ord++, k * D + s});
         }
       }
-      ci = cj;
       if (pdSlots.empty()) continue;
       detail::sortUniqueKeepLast(pdSlots);
 
-      const int gtTok0 = toGt[k0];
-      const std::pair<int, int> gtKey = {chain[gtTok0], P.ri[gtTok0]};
       gtSlots.clear();
-      if (const auto* sl = gtCompSlices.find(gtKey.first, gtKey.second)) {
-        int gord = 0;
-        for (int u = sl->first; u < sl->second; ++u) {
-          const int t = gtCompOrder[u];
-          const size_t base = (size_t)t * (size_t)D;
+      int gord = 0;
+      if (useDenseGtComp) {
+        for (int t = gtCompFirst[(size_t)gtCid]; t >= 0; t = gtCompNext[(size_t)t]) {
+          const size_t baseOff = (size_t)t * (size_t)D;
           for (int s = 0; s < D; ++s) {
-            const auto& nm = P.name[base + (size_t)s];
+            const auto& nm = P.name[baseOff + (size_t)s];
+            if (!nm.empty()) gtSlots.push_back({nm, gord++, t * D + s});
+          }
+        }
+      } else if (gtSlicePtr) {
+        for (int u = gtSlicePtr->first; u < gtSlicePtr->second; ++u) {
+          const int t = gtCompOrder[(size_t)u];
+          const size_t baseOff = (size_t)t * (size_t)D;
+          for (int s = 0; s < D; ++s) {
+            const auto& nm = P.name[baseOff + (size_t)s];
             if (!nm.empty()) gtSlots.push_back({nm, gord++, t * D + s});
           }
         }
@@ -886,58 +2201,55 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       }
 
       size_t numNamings = 1;
-      if (!P.perms.empty()) {
-        auto pit = P.perms.find(gtKey);
-        if (pit != P.perms.end() && pit->second.size() > 1) {
-          const auto& base = pit->second[0];
-          const size_t B = base.size();
-          baseSorted.resize(B);
-          for (size_t i = 0; i < B; ++i) baseSorted[i] = {base[i], i, -1, -1};
-          std::sort(baseSorted.begin(), baseSorted.end(),
-                    [](const detail::BaseEntry& x, const detail::BaseEntry& y) { return x.name < y.name; });
-          bool dupBase = false;
-          for (size_t i = 0; i + 1 < B; ++i) {
-            if (baseSorted[i].name == baseSorted[i + 1].name) { dupBase = true; break; }
-          }
-          if (!dupBase && B > 0) {
-            basePdByOrig.assign(B, -1);
-            size_t pi2 = 0, gi2 = 0;
-            for (size_t i = 0; i < B; ++i) {
-              const auto nm = baseSorted[i].name;
-              while (pi2 < pCnt && pdSlots[pi2].name < nm) ++pi2;
-              if (pi2 < pCnt && pdSlots[pi2].name == nm) {
-                baseSorted[i].pdIdx = (int)pi2;
-                basePdByOrig[baseSorted[i].origPos] = (int)pi2;
-              }
-              while (gi2 < gtSlots.size() && gtSlots[gi2].name < nm) ++gi2;
-              if (gi2 < gtSlots.size() && gtSlots[gi2].name == nm) baseSorted[i].gtSlot = gtSlots[gi2].slot;
+      if (permRows) {
+        const auto& base = (*permRows)[0];
+        const size_t B = base.size();
+        baseSorted.resize(B);
+        for (size_t i = 0; i < B; ++i) baseSorted[i] = {base[i], i, -1, -1};
+        std::sort(baseSorted.begin(), baseSorted.end(),
+                  [](const detail::BaseEntry& x, const detail::BaseEntry& y) { return x.name < y.name; });
+        bool dupBase = false;
+        for (size_t i = 0; i + 1 < B; ++i) {
+          if (baseSorted[i].name == baseSorted[i + 1].name) { dupBase = true; break; }
+        }
+        if (!dupBase && B > 0) {
+          basePdByOrig.assign(B, -1);
+          size_t pi2 = 0, gi2 = 0;
+          for (size_t i = 0; i < B; ++i) {
+            const auto nm = baseSorted[i].name;
+            while (pi2 < pCnt && pdSlots[pi2].name < nm) ++pi2;
+            if (pi2 < pCnt && pdSlots[pi2].name == nm) {
+              baseSorted[i].pdIdx = (int)pi2;
+              basePdByOrig[baseSorted[i].origPos] = (int)pi2;
             }
+            while (gi2 < gtSlots.size() && gtSlots[gi2].name < nm) ++gi2;
+            if (gi2 < gtSlots.size() && gtSlots[gi2].name == nm) baseSorted[i].gtSlot = gtSlots[gi2].slot;
+          }
 
-            seenRow.assign(B, 0);
-            altGtForPd.resize(pCnt);
-            for (size_t q = 1; q < pit->second.size(); ++q) {
-              const auto& alt = pit->second[q];
-              if (alt.size() != B) continue;
-              bool ok = true;
-              size_t mapped = 0;
-              for (size_t i = 0; i < B; ++i) {
-                const std::string_view targetNm(alt[i]);
-                auto it = std::lower_bound(baseSorted.begin(), baseSorted.end(), targetNm,
-                                           [](const detail::BaseEntry& e, std::string_view s) { return e.name < s; });
-                if (it == baseSorted.end() || it->name != targetNm) { ok = false; break; }
-                const size_t pos = (size_t)(it - baseSorted.begin());
-                if (seenRow[pos] == q) { ok = false; break; }
-                seenRow[pos] = q;
-                const int pIdx = basePdByOrig[i];
-                if (pIdx < 0) continue;
-                if (it->gtSlot < 0) { ok = false; break; }
-                altGtForPd[(size_t)pIdx] = it->gtSlot;
-                ++mapped;
-              }
-              if (ok && mapped == pCnt) {
-                namingGt.insert(namingGt.end(), altGtForPd.begin(), altGtForPd.end());
-                ++numNamings;
-              }
+          seenRow.assign(B, 0);
+          altGtForPd.resize(pCnt);
+          for (size_t q = 1; q < permRows->size(); ++q) {
+            const auto& alt = (*permRows)[q];
+            if (alt.size() != B) continue;
+            bool ok = true;
+            size_t mapped = 0;
+            for (size_t i = 0; i < B; ++i) {
+              const std::string_view targetNm(alt[i]);
+              auto it = std::lower_bound(baseSorted.begin(), baseSorted.end(), targetNm,
+                                         [](const detail::BaseEntry& e, std::string_view s) { return e.name < s; });
+              if (it == baseSorted.end() || it->name != targetNm) { ok = false; break; }
+              const size_t pos = (size_t)(it - baseSorted.begin());
+              if (seenRow[pos] == q) { ok = false; break; }
+              seenRow[pos] = q;
+              const int pIdx = basePdByOrig[i];
+              if (pIdx < 0) continue;
+              if (it->gtSlot < 0) { ok = false; break; }
+              altGtForPd[(size_t)pIdx] = it->gtSlot;
+              ++mapped;
+            }
+            if (ok && mapped == pCnt) {
+              namingGt.insert(namingGt.end(), altGtForPd.begin(), altGtForPd.end());
+              ++numNamings;
             }
           }
         }
@@ -982,7 +2294,8 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
 
   if (report) {
     *report = "";
-    for (const auto& me : best) {
+    for (size_t i = 0; i < totalPairs; ++i) {
+      const auto& me = bestPtr[i];
       if (me.s != me.gs) {
         *report += " entity " + std::to_string(me.e) + " copy " + std::to_string(me.s) + "->" + std::to_string(me.gs);
       }

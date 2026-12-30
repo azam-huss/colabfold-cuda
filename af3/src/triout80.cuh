@@ -1,7 +1,6 @@
 // Wide-pair Triangle Output (centerNorm + outputProj + gate + residual add, C in {256, 320, 384, 448, 512})
-// on Ampere (sm_80..sm_88) mma.sync.
-// Both Track I8 (--fp8) and Track F16 (16-bit) are gated strictly to Ampere (ccOf() >= 80 && ccOf() < 89),
-// leaving Turing (sm_75), Ada (sm_89), Hopper (sm_90 toutw90), and Blackwell (sm_100 / sm_120 / sm_121) untouched.
+// on Ampere (sm_80..sm_88) mma.sync. LF_TRIOUT80_F16_EXT also opts the ordinary F16 path into
+// native sm_89 (bit 0) and sm_120/121 (bit 1). I8 and compact dispatch stay Ampere-only.
 //
 // Two independently toggleable tracks (<= 0 B extra persistent VRAM, <= 0 B extra peak scratch VRAM):
 //   1. Track I8 (-DLF_TRIOUT80_I8=1, default 1; Ampere sm_80..sm_88 + --fp8 ONLY):
@@ -14,7 +13,7 @@
 //          * BN=32 WHOLE_K STAGES=2 sw64b weight staging (4.00 IMMA/LDSM, SMEM 33.25..65.25 KB -> 3/3/3/2/2
 //            CTAs/SM on 164 KB sm_80 vs to8's 3/3/2/2/2 and 0 B spills vs to8's 80..232 B stack spills!).
 //          * Direct 16B STG.128 / float4 epilogue (0 Os SMEM, 0 SHFL, prefetched t2 & pair).
-//   2. Track F16 (-DLF_TRIOUT80_F16=1, default 1; Ampere sm_80..sm_88 ONLY):
+//   2. Track F16 (-DLF_TRIOUT80_F16=1, default 1; Ampere by default):
 //      - packF16K<C>: packs Wout [C][C] half -> [C/32][C/32][32][32] half (nperm32)
 //        (exact C*C*2 bytes = 0 B delta vs triangleOutTiles(Wout, C, 32)).
 //      - triOutF16K80<PT, C, WARPS, STAGES, LIVE, MINB>: zero-spill 0-ULP FP16-weight / F32-accum HMMA.16816:
@@ -39,6 +38,17 @@
 #endif
 #ifndef LF_TRIOUT80_F16
 #define LF_TRIOUT80_F16 1
+#endif
+
+#ifndef LF_TRIOUT80_F16_EXT
+#define LF_TRIOUT80_F16_EXT 0
+#endif
+#if LF_TRIOUT80_F16_EXT < 0 || LF_TRIOUT80_F16_EXT > 3
+#error "LF_TRIOUT80_F16_EXT must be in 0..3"
+#endif
+#if LF_TRIOUT80_F16_EXT && defined(LF_AF3_MAIN_TU) && !defined(LF_TRIOUT80_STANDALONE)
+#include "mx8triout12.h"
+#include "triwide_ada.h"
 #endif
 
 #ifndef LF_TRIOUT80_COMPACT
@@ -637,7 +647,16 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
   const int cLoad0 = threadIdx.x >> 3;
   constexpr int C_STEP = NTH / 8;
   const int cLdSub = (lane >> 3) * 8 + (lane & 7);
+  // The F16 body already exists on all sm_80+ targets. Match triangleOutK's
+  // 32 partial sums (including its four-bucket STATS8 tree) only on opt-in targets.
+#if defined(__CUDA_ARCH__) && (((LF_TRIOUT80_F16_EXT & 1) && __CUDA_ARCH__ == 890) || \
+    ((LF_TRIOUT80_F16_EXT & 2) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
+#define LF_TRIOUT80_EXT_STATS 1
+  constexpr int GW = 32;
+#else
+#define LF_TRIOUT80_EXT_STATS 0
   constexpr int GW = C >= 448 ? 32 : 16;
+#endif
   constexpr int GP = 32 / GW;
   constexpr int NV = C / GW;
   constexpr int E_PER_64 = 64 / GW;
@@ -690,7 +709,11 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
         s0 += __shfl_xor_sync(~0u, s0, o, GW);
         s1 += __shfl_xor_sync(~0u, s1, o, GW);
       }
+#if LF_TRIOUT80_EXT_STATS
+      const float m0 = s0 / C, m1 = s1 / C;
+#else
       const float m0 = s0 * (1.f / (float)C), m1 = s1 * (1.f / (float)C);
+#endif
       float q0 = 0.f, q1 = 0.f;
 #pragma unroll
       for (int kb64 = 0; kb64 < KB64; ++kb64) {
@@ -704,8 +727,15 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
         }
       }
       if constexpr (LIVE) {
+#if LF_TRIOUT80_EXT_STATS
+        // Each skipped zero contributes one rounded FMA per 32 channels.
+        for (int k = kb32Lim; k < KB32; ++k) {
+          q0 = fmaf(m0, m0, q0); q1 = fmaf(m1, m1, q1);
+        }
+#else
         float dead = (float)((KB64 - kb64Lim) * E_PER_64);
         q0 = fmaf(dead, m0 * m0, q0); q1 = fmaf(dead, m1 * m1, q1);
+#endif
       }
 #pragma unroll
       for (int o = GW / 2; o; o >>= 1) {
@@ -715,8 +745,14 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
       const int sr = rpGlob * 2;
       if (c0 == 0) {
         stat[sr] = m0; stat[sr + 1] = m1;
+#if LF_TRIOUT80_EXT_STATS
+        stat[XR + sr] = rsqrtf(q0 / C + 1e-5f);
+        stat[XR + sr + 1] = rsqrtf(q1 / C + 1e-5f);
+#else
         stat[XR + sr] = rsqrtf(q0 * (1.f / (float)C) + 1e-5f);
         stat[XR + sr + 1] = rsqrtf(q1 * (1.f / (float)C) + 1e-5f);
+#endif
+#undef LF_TRIOUT80_EXT_STATS
       }
     }
     if constexpr (WARPS == 8) __syncthreads();
@@ -898,7 +934,14 @@ struct PackCaptureScope {
     capturing = (st != cudaStreamCaptureStatusNone);
     if (capturing) {
       CK(cudaThreadExchangeStreamCaptureMode(&saved));
+#if LF_TRIOUT80_F16_EXT
+      int dev;
+      CK(cudaGetDevice(&dev));
+      static LF_TLS std::map<int, cudaStream_t> sides;
+      cudaStream_t& side = sides[dev];
+#else
       static LF_TLS cudaStream_t side = nullptr;
+#endif
       if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
       execStream = side;
     } else {
@@ -952,18 +995,65 @@ inline const unsigned char* packedI8(const half* Wout) {
 }
 
 template <int C>
-inline const half* packedF16(const half* Wout) {
+inline const half* packedF16(const half* Wout, bool ext = false, bool capturing = false) {
+#if LF_TRIOUT80_F16_EXT
+  static LF_TLS std::map<int, std::map<const half*, half*>> byDevice;
+  int dev = 0;
+  if (ext) {
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+  } else {
+    CK(cudaGetDevice(&dev));
+  }
+  auto& made = byDevice[dev];
+#else
+  (void)ext; (void)capturing;
   static LF_TLS std::map<const half*, half*> made;
+#endif
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
+#if LF_TRIOUT80_F16_EXT
+      int current = 0;
+      const bool haveDev = (cudaGetDevice(&current) == cudaSuccess);
+      if (!haveDev) (void)cudaGetLastError();
+      for (auto& dkv : byDevice) {
+        for (auto& kv : dkv.second) {
+          if (haveDev && dkv.first == current) CK(cudaFreeAsync(kv.second, STREAM));
+          else CK(cudaFree(kv.second));
+        }
+      }
+      byDevice.clear();
+#else
       for (auto& kv : made) CK(cudaFreeAsync(kv.second, STREAM));
       made.clear();
+#endif
     });
     hooked = true;
   }
   auto it = made.find(Wout);
   if (it != made.end()) return it->second;
+#if LF_TRIOUT80_F16_EXT
+  if (ext) {
+    // Decline cold packing during capture so a side stream never reads Wout
+    // ahead of a captured Wh() materialization on STREAM.
+    if (capturing) return nullptr;
+    half* d = nullptr;
+    const size_t elems = (size_t)C * C;
+    cudaError_t e = keptMalloc(&d, elems * sizeof(half));
+    if (e != cudaSuccess) {
+      if (cudaPeekAtLastError() == e) (void)cudaGetLastError();
+      return nullptr;
+    }
+    packF16K<C><<<(unsigned)((elems + 255) / 256), 256, 0, STREAM>>>(Wout, d);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+      (void)cudaFreeAsync(d, STREAM);
+      return nullptr;
+    }
+    pdlMarkPack();
+    return made.emplace(Wout, d).first->second;
+  }
+#endif
   PackCaptureScope scope;
   half* d = nullptr;
   const size_t elems = (size_t)C * C;
@@ -1097,12 +1187,93 @@ inline bool ensureF16Attr() {
   return true;
 }
 
+#if LF_TRIOUT80_F16_EXT
+// ccOf(), smemLimit() and the original attribute flags assume a fixed device.
+// Cache the opt-in path by actual ordinal and kernel (including PT and LIVE).
+struct F16Device {
+  int cc = 0, sms = 0, limit = 0;
+  std::map<const void*, bool> ready;
+
+  bool native(const void* kernel, size_t bytes, bool capturing) {
+    auto it = ready.find(kernel);
+    if (it != ready.end()) return it->second;
+    if (capturing || cudaPeekAtLastError() != cudaSuccess) return false;
+    cudaFuncAttributes a{};
+    cudaError_t e = cudaFuncGetAttributes(&a, kernel);
+    bool ok = e == cudaSuccess && a.binaryVersion == cc && a.ptxVersion >= cc &&
+              a.numRegs > 4 && a.localSizeBytes == 0 && a.sharedSizeBytes + bytes <= (size_t)limit;
+    if (ok && bytes > (size_t)a.maxDynamicSharedSizeBytes) {
+      static std::mutex f16AttrMu;
+      std::lock_guard<std::mutex> lock(f16AttrMu);
+      e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+      ok = e == cudaSuccess;
+    }
+    if (e != cudaSuccess) {
+      // Only drain a matching error from this probe. Leave other errors visible
+      // and retry transient failures on the next clean eager call.
+      if (e != cudaErrorInvalidDeviceFunction && e != cudaErrorNoKernelImageForDevice &&
+          e != cudaErrorInvalidValue) return false;
+      if (cudaPeekAtLastError() == e) (void)cudaGetLastError();
+    }
+    return ready.emplace(kernel, ok).first->second;
+  }
+};
+
+inline F16Device* f16Device(bool& capturing) {
+  if (cudaPeekAtLastError() != cudaSuccess) return nullptr;
+  int id;
+  cudaStreamCaptureStatus status;
+  if (cudaGetDevice(&id) != cudaSuccess || cudaStreamIsCapturing(STREAM, &status) != cudaSuccess ||
+      status == cudaStreamCaptureStatusInvalidated) return nullptr;
+  capturing = status != cudaStreamCaptureStatusNone;
+  static thread_local std::map<int, F16Device> devices;
+  auto it = devices.find(id);
+  if (it != devices.end()) return &it->second;
+  if (capturing) return nullptr;
+  int major = 0, minor = 0;
+  F16Device d;
+  auto getAttr = [&](cudaDeviceAttr attr, int& out) -> bool {
+    cudaError_t e = cudaDeviceGetAttribute(&out, attr, id);
+    if (e == cudaSuccess) return true;
+    if (cudaPeekAtLastError() == e) (void)cudaGetLastError();
+    return false;
+  };
+  if (!getAttr(cudaDevAttrComputeCapabilityMajor, major) ||
+      !getAttr(cudaDevAttrComputeCapabilityMinor, minor) ||
+      !getAttr(cudaDevAttrMultiProcessorCount, d.sms) ||
+      !getAttr(cudaDevAttrMaxSharedMemoryPerBlockOptin, d.limit)) return nullptr;
+  d.cc = major * 10 + minor;
+  return &devices.emplace(id, d).first->second;
+}
+
+inline bool eligibleF16Ext(int cc, int C, int K) {
+  if (!(((LF_TRIOUT80_F16_EXT & 1) && cc == 89) ||
+        ((LF_TRIOUT80_F16_EXT & 2) && (cc == 120 || cc == 121)))) return false;
+#if defined(LF_AF3_MAIN_TU)
+  // triangleOutRun tries F16 *before* its FP8 dispatchers. Defer whenever
+  // they may take this call, without probing either dispatcher in capture.
+  if (PAIR16 && !proc().noFp8 && !proc().f32) {
+#if LF_TRI_WIDE_ADA
+    if (cc == 89 && lfmath::allowApprox()) return false;
+#endif
+#if LF_MXFP8_TRIOUT_SM12
+    if (cc >= 120 && MXFP8_WIDE_MODEL && !(C == 256 && K == 256) &&
+        (LF_MXFP8_TRIOUT_SM12 != 2 || lfmath::allowApprox())) return false;
+#endif
+  }
+#endif
+  return true;
+}
+#endif
+
 template <int C, int WARPS, int STAGES, bool LIVE>
 inline bool launchF16Typed(const __nv_bfloat16* prod, const float* sc, const float* of,
                            const half* Wout, const half* t2, float* pair,
-                           int L, int Lp, RectMap rm, int K, size_t plane) {
-  if (!ensureF16Attr<C, WARPS, STAGES, LIVE>()) return false;
-  const half* Wp = packedF16<C>(Wout);
+                           int L, int Lp, RectMap rm, int K, size_t plane,
+                           bool prepared = false, bool capturing = false) {
+  if (!prepared && !ensureF16Attr<C, WARPS, STAGES, LIVE>()) return false;
+  const half* Wp = packedF16<C>(Wout, prepared, capturing);
+  if (!Wp) return false;
   constexpr int R = 16 * WARPS;
   constexpr size_t bytes = F16Cfg<C, WARPS, STAGES>::SMEM;
   const unsigned gx = (unsigned)((plane + R - 1) / R);
@@ -1125,12 +1296,57 @@ template <int C>
 inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout,
                    const half* t2, float* pair, int L, int Lp, RectMap rm, int K) {
 #if LF_TRIOUT80_F16
+#if LF_TRIOUT80_F16_EXT
+  // Cheap-gate non-ext architectures (Ampere, Hopper, B200) on ccOf() first so
+  // control cards pay zero extra runtime/map overhead.
+  const int baseCc = ccOf();
+  const bool wantExt = ((LF_TRIOUT80_F16_EXT & 1) && baseCc == 89) ||
+                       ((LF_TRIOUT80_F16_EXT & 2) && (baseCc == 120 || baseCc == 121));
+  bool capturing = false;
+  F16Device* device = nullptr;
+  bool ext = false;
+  if (wantExt) {
+    device = f16Device(capturing);
+    if (!device) return false;
+    ext = true;
+    if (!eligibleF16Ext(device->cc, C, K) || !sc || !of || !Wout ||
+        (((uintptr_t)sc | (uintptr_t)of) & 7) || ((uintptr_t)Wout & 1) ||
+        K <= 0 || K > C || (K & 63) || L <= 0 || L > 65535 || Lp <= 0 ||
+        rm.T || rm.J < 0 || rm.i0 < 0 || rm.j0 < 0) return false;
+  } else if (!eligibleF16Card()) return false;
+#else
   if (!eligibleF16Card()) return false;
+#endif
   const size_t plane = rm.J ? rm.size : (size_t)Lp * Lp;
   const size_t stride = (rm.J && rm.stride) ? rm.stride : plane;
   if (!prod || !t2 || !pair || plane == 0 || (plane & 7) != 0 || (stride & 7) != 0) return false;
   if ((((uintptr_t)prod | (uintptr_t)t2 | (uintptr_t)pair) & 15) != 0) return false;
   constexpr int WARPS = (C >= 448) ? 8 : 4;
+#if LF_TRIOUT80_F16_EXT
+  if (ext) {
+    if (plane > 0xffffffffu || stride < plane || stride > SIZE_MAX / (C * sizeof(*prod)) ||
+        (WARPS == 8 && (plane + 127) / 128 < (size_t)device->sms)) return false;
+    auto launch = [&](auto stages, auto trim) {
+      constexpr int S = decltype(stages)::value;
+      constexpr bool live = decltype(trim)::value;
+      constexpr size_t bytes = F16Cfg<C, WARPS, S>::SMEM;
+      const void* kernel = PAIR16 ? (const void*)triOutF16K80<P16, C, WARPS, S, live>
+                                  : (const void*)triOutF16K80<float, C, WARPS, S, live>;
+      if (bytes > (size_t)device->limit || !device->native(kernel, bytes, capturing) ||
+          !device->native((const void*)packF16K<C>, 0, capturing)) return false;
+      return launchF16Typed<C, WARPS, S, live>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, plane, true, capturing);
+    };
+    auto choose = [&](auto stages) {
+      return K < C ? launch(stages, std::true_type{}) : launch(stages, std::false_type{});
+    };
+    if constexpr (C == 512) {
+      if (F16Cfg<512, 8, 3>::SMEM <= (size_t)device->limit &&
+          choose(std::integral_constant<int, 3>{}))
+        return true;
+    }
+    return choose(std::integral_constant<int, 2>{});
+  }
+#endif
   if constexpr (WARPS == 8) {
     static const int sms = [] {
       int dev = 0, v = 0; CK(cudaGetDevice(&dev));

@@ -14,13 +14,21 @@
 // order (20 = unknown); angles are (sin, cos) pairs, AF2's seven torsions per residue (pre-omega, phi, psi, chi1-4).
 #pragma once
 #include <algorithm>
+#include <atomic>
+#include <cfenv>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef __linux__
 #include <sched.h>
@@ -57,14 +65,145 @@ inline int physicalThreads(int maxNeeded) {
   return std::max(1, std::min(availPhysicalCpus(), std::max(1, maxNeeded)));
 }
 
+// Persistent nested-safe worker pool: avoids spawning/joining ~100+ OS threads per af2Loss() call.
+struct TeamPool {
+  std::mutex mu, dispatchMu;
+  std::condition_variable cvStart, cvDone;
+  std::vector<std::thread> workers;
+  bool stop = false;
+  uint64_t generation = 0;
+  int activeWorkers = 0;
+  std::atomic<int> remainingWorkers{0};
+  void (*thunk)(void*, int) = nullptr;
+  void* ctx = nullptr;
+  std::vector<std::exception_ptr> errors;
+
+  // Delegate so ~TeamPool joins any started workers if construction unwinds.
+  TeamPool() = default;
+  explicit TeamPool(int nWorkers) : TeamPool() {
+    workers.reserve((size_t)nWorkers);
+    for (int k = 0; k < nWorkers; ++k) {
+      try {
+        workers.emplace_back([this, k] { workerLoop(k + 1); });
+      } catch (const std::system_error&) {
+        // run() distributes all logical IDs over the workers we actually got.
+        break;
+      }
+    }
+  }
+  ~TeamPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+      ++generation;
+    }
+    cvStart.notify_all();
+    for (auto& th : workers) {
+      if (th.joinable()) th.join();
+    }
+  }
+  static bool& threadInPool() {
+    static thread_local bool flag = false;
+    return flag;
+  }
+  struct InPoolGuard {
+    bool& f;
+    bool prev;
+    explicit InPoolGuard(bool& ref) : f(ref), prev(ref) { f = true; }
+    ~InPoolGuard() { f = prev; }
+  };
+  void workerLoop(int wid) {
+    uint64_t myGen = 0;
+    for (;;) {
+      int runWorkers = 0;
+      void (*myThunk)(void*, int) = nullptr;
+      void* myCtx = nullptr;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cvStart.wait(lk, [&] { return generation != myGen; });
+        if (stop) return;
+        myGen = generation;
+        runWorkers = activeWorkers;
+        myThunk = thunk;
+        myCtx = ctx;
+      }
+      if (wid < runWorkers) {
+        try {
+          InPoolGuard guard(threadInPool());
+          myThunk(myCtx, wid);
+        } catch (...) {
+          errors[(size_t)wid] = std::current_exception();
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        if (remainingWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) cvDone.notify_one();
+      }
+    }
+  }
+  template <class Fn>
+  void run(int P, Fn&& fn) {
+    bool& inPool = threadInPool();
+    std::fenv_t env;
+    if (P <= 1 || workers.empty() || inPool || std::fegetenv(&env) != 0) {
+      for (int t = 0; t < P; ++t) fn(t);
+      return;
+    }
+    std::lock_guard<std::mutex> dlk(dispatchMu);
+    InPoolGuard guard(inPool);
+    const int launch = std::min(P, (int)workers.size() + 1);
+    struct State {
+      Fn& fn;
+      const std::fenv_t& env;
+      int P;
+      int launch;
+    } st{fn, env, P, launch};
+    auto call = [](void* p, int tid) {
+      auto* s = static_cast<State*>(p);
+      // Match a fresh worker's floating-point environment on every dispatch.
+      if (tid && std::fesetenv(&s->env) != 0)
+        throw std::runtime_error("AF2 worker could not set the floating-point environment");
+      for (int t = tid; t < s->P; t += s->launch) s->fn(t);
+    };
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      errors.assign((size_t)launch, nullptr);
+      thunk = call;
+      ctx = &st;
+      remainingWorkers.store(launch - 1, std::memory_order_relaxed);
+      activeWorkers = launch;
+      ++generation;
+    }
+    cvStart.notify_all();
+    try {
+      call(&st, 0);
+    } catch (...) {
+      errors[0] = std::current_exception();
+    }
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cvDone.wait(lk, [&] { return remainingWorkers.load(std::memory_order_acquire) == 0; });
+      activeWorkers = 0;
+      ctx = nullptr;
+      thunk = nullptr;
+    }
+    std::exception_ptr first;
+    for (const auto& e : errors) if (e) { first = e; break; }
+    errors.clear();
+    if (first) std::rethrow_exception(first);
+  }
+};
+
+inline TeamPool& globalTeamPool() {
+  static TeamPool pool(std::max(0, availPhysicalCpus() - 1));
+  return pool;
+}
+
 template <class Fn>
 inline void runTeam(int P, Fn&& fn) {
-  if (P <= 1) { fn(0); return; }
-  std::vector<std::thread> ts;
-  ts.reserve((size_t)(P - 1));
-  for (int t = 1; t < P; ++t) ts.emplace_back([&, t] { fn(t); });
-  fn(0);
-  for (auto& th : ts) th.join();
+  if (P <= 1) {
+    if (P == 1) fn(0);
+    return;
+  }
+  globalTeamPool().run(P, std::forward<Fn>(fn));
 }
 
 // IEEE-754 hardware sqrt for s >= 0 (or +Inf / NaN), bypassing -fmath-errno's branch in g++ -O3.
@@ -739,6 +878,28 @@ inline void fapeRowScalar(const double* __restrict__ r, const double* __restrict
   const double rt6 = rt[6], rt7 = rt[7], rt8 = rt[8], rt9 = rt[9], rt10 = rt[10], rt11 = rt[11];
   const bool hasClamp = clamp > 0.0;
   double s = sInOut;
+  if (!needGrad) {
+    for (size_t k = 0; k < M; ++k) {
+      const double v0 = px[k] - r9, v1 = py[k] - r10, v2 = pz[k] - r11;
+      const double lp0 = r0 * v0 + r3 * v1 + r6 * v2;
+      const double lp1 = r1 * v0 + r4 * v1 + r7 * v2;
+      const double lp2 = r2 * v0 + r5 * v1 + r8 * v2;
+      const double u0 = tx[k] - rt9, u1 = ty[k] - rt10, u2 = tz[k] - rt11;
+      const double lt0 = rt0 * u0 + rt3 * u1 + rt6 * u2;
+      const double lt1 = rt1 * u0 + rt4 * u1 + rt7 * u2;
+      const double lt2 = rt2 * u0 + rt5 * u1 + rt8 * u2;
+      const double d0 = lp0 - lt0, d1 = lp1 - lt1, d2 = lp2 - lt2;
+      const double e = sqrtNonNeg(d0 * d0 + d1 * d1 + d2 * d2 + eps);
+      const double wgt = fmf * pmp[k] / lengthScale;
+      const bool cl = hasClamp && e > clamp;
+      s += wgt * (cl ? clamp : e);
+    }
+    sInOut = s;
+    return;
+  }
+  const bool doWx = (wx != nullptr);
+  double dr0 = dR[0], dr1 = dR[1], dr2 = dR[2], dr3 = dR[3], dr4 = dR[4], dr5 = dR[5];
+  double dr6 = dR[6], dr7 = dR[7], dr8 = dR[8], dr9 = dR[9], dr10 = dR[10], dr11 = dR[11];
   for (size_t k = 0; k < M; ++k) {
     const double v0 = px[k] - r9, v1 = py[k] - r10, v2 = pz[k] - r11;
     const double lp0 = r0 * v0 + r3 * v1 + r6 * v2;
@@ -753,19 +914,90 @@ inline void fapeRowScalar(const double* __restrict__ r, const double* __restrict
     const double wgt = fmf * pmp[k] / lengthScale;
     const bool cl = hasClamp && e > clamp;
     s += wgt * (cl ? clamp : e);
-    if (cl || !needGrad) continue;
+    if (cl) continue;
     const double g0 = scale * wgt / (Z * e);
     const double gx = g0 * d0, gy = g0 * d1, gz = g0 * d2;
     const double dv0 = r0 * gx + r1 * gy + r2 * gz;
     const double dv1 = r3 * gx + r4 * gy + r5 * gz;
     const double dv2 = r6 * gx + r7 * gy + r8 * gz;
-    dR[0] += v0 * gx; dR[1] += v0 * gy; dR[2] += v0 * gz;
-    dR[3] += v1 * gx; dR[4] += v1 * gy; dR[5] += v1 * gz;
-    dR[6] += v2 * gx; dR[7] += v2 * gy; dR[8] += v2 * gz;
-    if (wx) { wx[k] += dv0; wy[k] += dv1; wz[k] += dv2; }
-    dR[9] -= dv0; dR[10] -= dv1; dR[11] -= dv2;
+    dr0 += v0 * gx; dr1 += v0 * gy; dr2 += v0 * gz;
+    dr3 += v1 * gx; dr4 += v1 * gy; dr5 += v1 * gz;
+    dr6 += v2 * gx; dr7 += v2 * gy; dr8 += v2 * gz;
+    if (doWx) { wx[k] += dv0; wy[k] += dv1; wz[k] += dv2; }
+    dr9 -= dv0; dr10 -= dv1; dr11 -= dv2;
   }
+  dR[0] = dr0; dR[1] = dr1; dR[2] = dr2; dR[3] = dr3; dR[4] = dr4; dR[5] = dr5;
+  dR[6] = dr6; dR[7] = dr7; dR[8] = dr8; dR[9] = dr9; dR[10] = dr10; dR[11] = dr11;
   sInOut = s;
+}
+
+// Single-pass scalar fused clamped+unclamped FAPE row (exact 0-ULP match to two fapeRowScalar calls).
+inline void fapeDualRowScalar(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
+                              size_t M, const double* __restrict__ px, const double* __restrict__ py,
+                              const double* __restrict__ pz, const double* __restrict__ tx,
+                              const double* __restrict__ ty, const double* __restrict__ tz,
+                              const double* __restrict__ pmp, double lengthScale, double clamp1,
+                              double scale1, double scale2, double Z, double eps,
+                              double& s1Out, double& s2Out, double* __restrict__ dR1, double* __restrict__ dR2,
+                              double* __restrict__ wx1, double* __restrict__ wy1, double* __restrict__ wz1,
+                              double* __restrict__ wx2, double* __restrict__ wy2, double* __restrict__ wz2) {
+  const double r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4], r5 = r[5];
+  const double r6 = r[6], r7 = r[7], r8 = r[8], r9 = r[9], r10 = r[10], r11 = r[11];
+  const double rt0 = rt[0], rt1 = rt[1], rt2 = rt[2], rt3 = rt[3], rt4 = rt[4], rt5 = rt[5];
+  const double rt6 = rt[6], rt7 = rt[7], rt8 = rt[8], rt9 = rt[9], rt10 = rt[10], rt11 = rt[11];
+  const bool hasClamp = clamp1 > 0.0;
+  double s1 = s1Out, s2 = s2Out;
+  double a0 = dR1[0], a1 = dR1[1], a2 = dR1[2], a3 = dR1[3], a4 = dR1[4], a5 = dR1[5];
+  double a6 = dR1[6], a7 = dR1[7], a8 = dR1[8], a9 = dR1[9], a10 = dR1[10], a11 = dR1[11];
+  double b0 = dR2[0], b1 = dR2[1], b2 = dR2[2], b3 = dR2[3], b4 = dR2[4], b5 = dR2[5];
+  double b6 = dR2[6], b7 = dR2[7], b8 = dR2[8], b9 = dR2[9], b10 = dR2[10], b11 = dR2[11];
+  for (size_t k = 0; k < M; ++k) {
+    const double v0 = px[k] - r9, v1 = py[k] - r10, v2 = pz[k] - r11;
+    const double lp0 = r0 * v0 + r3 * v1 + r6 * v2;
+    const double lp1 = r1 * v0 + r4 * v1 + r7 * v2;
+    const double lp2 = r2 * v0 + r5 * v1 + r8 * v2;
+    const double u0 = tx[k] - rt9, u1 = ty[k] - rt10, u2 = tz[k] - rt11;
+    const double lt0 = rt0 * u0 + rt3 * u1 + rt6 * u2;
+    const double lt1 = rt1 * u0 + rt4 * u1 + rt7 * u2;
+    const double lt2 = rt2 * u0 + rt5 * u1 + rt8 * u2;
+    const double d0 = lp0 - lt0, d1 = lp1 - lt1, d2 = lp2 - lt2;
+    const double e = sqrtNonNeg(d0 * d0 + d1 * d1 + d2 * d2 + eps);
+    const double wgt = fmf * pmp[k] / lengthScale;
+    const double ze = Z * e;
+    const bool cl = hasClamp && e > clamp1;
+    s1 += wgt * (cl ? clamp1 : e);
+    if (!cl) {
+      const double g0 = scale1 * wgt / ze;
+      const double gx = g0 * d0, gy = g0 * d1, gz = g0 * d2;
+      const double dv0 = r0 * gx + r1 * gy + r2 * gz;
+      const double dv1 = r3 * gx + r4 * gy + r5 * gz;
+      const double dv2 = r6 * gx + r7 * gy + r8 * gz;
+      a0 += v0 * gx; a1 += v0 * gy; a2 += v0 * gz;
+      a3 += v1 * gx; a4 += v1 * gy; a5 += v1 * gz;
+      a6 += v2 * gx; a7 += v2 * gy; a8 += v2 * gz;
+      wx1[k] += dv0; wy1[k] += dv1; wz1[k] += dv2;
+      a9 -= dv0; a10 -= dv1; a11 -= dv2;
+    }
+    s2 += wgt * e;
+    {
+      const double g0 = scale2 * wgt / ze;
+      const double gx = g0 * d0, gy = g0 * d1, gz = g0 * d2;
+      const double dv0 = r0 * gx + r1 * gy + r2 * gz;
+      const double dv1 = r3 * gx + r4 * gy + r5 * gz;
+      const double dv2 = r6 * gx + r7 * gy + r8 * gz;
+      b0 += v0 * gx; b1 += v0 * gy; b2 += v0 * gz;
+      b3 += v1 * gx; b4 += v1 * gy; b5 += v1 * gz;
+      b6 += v2 * gx; b7 += v2 * gy; b8 += v2 * gz;
+      wx2[k] += dv0; wy2[k] += dv1; wz2[k] += dv2;
+      b9 -= dv0; b10 -= dv1; b11 -= dv2;
+    }
+  }
+  dR1[0] = a0; dR1[1] = a1; dR1[2] = a2; dR1[3] = a3; dR1[4] = a4; dR1[5] = a5;
+  dR1[6] = a6; dR1[7] = a7; dR1[8] = a8; dR1[9] = a9; dR1[10] = a10; dR1[11] = a11;
+  dR2[0] = b0; dR2[1] = b1; dR2[2] = b2; dR2[3] = b3; dR2[4] = b4; dR2[5] = b5;
+  dR2[6] = b6; dR2[7] = b7; dR2[8] = b8; dR2[9] = b9; dR2[10] = b10; dR2[11] = b11;
+  s1Out = s1;
+  s2Out = s2;
 }
 
 template <bool Overwrite>
@@ -775,7 +1007,7 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
   for (int k = 1; k < K; ++k) {
     if (logits[k] > mx) { mx = logits[k]; peak = k; }
   }
-  if (K <= 64) {
+  if (K <= 64 && g) {
     double shifted[64];
     double tail = 0;
     for (int k = 0; k < peak; ++k) {
@@ -790,25 +1022,23 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
       tail += std::exp(d);
     }
     const double logZ = std::log1p(tail);
-    if (g) {
-      if constexpr (Overwrite) {
-        if (scale == 0.0 && !std::signbit(scale) && std::isfinite(mx) && std::isfinite(logZ)) {
-          std::fill_n(g, K, 0.0);
-          return (mx - logits[label]) + logZ;
-        }
+    if constexpr (Overwrite) {
+      if (scale == 0.0 && !std::signbit(scale) && std::isfinite(mx) && std::isfinite(logZ)) {
+        std::fill_n(g, K, 0.0);
+        return (mx - logits[label]) + logZ;
       }
-      const int split = (label >= 0 && label < K) ? label : K;
-      for (int k = 0; k < split; ++k) {
-        const double v = scale * std::exp(shifted[k] - logZ);
-        if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
-      }
-      if (split < K) {
-        const double v = scale * std::expm1(shifted[split] - logZ);
-        if constexpr (Overwrite) { g[split] = 0.0 + v; } else { g[split] += v; }
-        for (int k = split + 1; k < K; ++k) {
-          const double v2 = scale * std::exp(shifted[k] - logZ);
-          if constexpr (Overwrite) { g[k] = 0.0 + v2; } else { g[k] += v2; }
-        }
+    }
+    const int split = (label >= 0 && label < K) ? label : K;
+    for (int k = 0; k < split; ++k) {
+      const double v = scale * std::exp(shifted[k] - logZ);
+      if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
+    }
+    if (split < K) {
+      const double v = scale * std::expm1(shifted[split] - logZ);
+      if constexpr (Overwrite) { g[split] = 0.0 + v; } else { g[split] += v; }
+      for (int k = split + 1; k < K; ++k) {
+        const double v2 = scale * std::exp(shifted[k] - logZ);
+        if constexpr (Overwrite) { g[k] = 0.0 + v2; } else { g[k] += v2; }
       }
     }
     return (mx - logits[label]) + logZ;
@@ -1266,17 +1496,21 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
         const double riNext = ri + 1.0;
         for (uint32_t ai = aBeg; ai < aEnd; ++ai) {
           const detail::ActiveAtom& pa = activeAtoms[ai];
-          grid.forEachNeighborCell(pa.x, pa.y, pa.z, [&](uint32_t cBeg, uint32_t cEnd) {
+          const bool paIsSg = (pa.atom == AF2T_CYS_SG14);
+          const bool paIsC = (pa.atom == 2);
+          const double pax = pa.x, pay = pa.y, paz = pa.z, par = pa.rad;
+          const detail::ActiveAtom* caPtr = grid.cellAtoms.data();
+          grid.forEachNeighborCell(pax, pay, paz, [&](uint32_t cBeg, uint32_t cEnd) {
             for (uint32_t ci = cBeg; ci < cEnd; ++ci) {
-              const detail::ActiveAtom& qb = grid.cellAtoms[ci];
+              const detail::ActiveAtom& qb = caPtr[ci];
               if (!(ri < qb.resIdx)) continue;
-              if (pa.atom == AF2T_CYS_SG14 && qb.atom == AF2T_CYS_SG14) continue;
-              if (riNext == qb.resIdx && pa.atom == 2 && qb.atom == 0) continue;
-              const double rCut = pa.rad + qb.rad - 1.5;
+              if (paIsSg && qb.atom == AF2T_CYS_SG14) continue;
+              if (paIsC && riNext == qb.resIdx && qb.atom == 0) continue;
+              const double rCut = par + qb.rad - 1.5;
               if (!(rCut > 0.0)) continue;
-              const double d0 = pa.x - qb.x;
-              const double d1 = pa.y - qb.y;
-              const double d2 = pa.z - qb.z;
+              const double d0 = pax - qb.x;
+              const double d1 = pay - qb.y;
+              const double d2 = paz - qb.z;
               double sDist = 1e-10; sDist += d0 * d0; sDist += d1 * d1; sDist += d2 * d2;
               const double rSup = rCut + 1e-6;
               if (sDist >= rSup * rSup) continue;
@@ -1473,27 +1707,49 @@ inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
           const double px0 = x[oa], py0 = x[oa + 1], pz0 = x[oa + 2];
           const double gx0 = T.pos14[oa], gy0 = T.pos14[oa + 1], gz0 = T.pos14[oa + 2];
           const double ax0 = T.altPos14[oa], ay0 = T.altPos14[oa + 1], az0 = T.altPos14[oa + 2];
-          for (size_t k = 0; k < M; ++k) {
-            const double dxp = px0 - ux[k], dyp = py0 - uy[k], dzp = pz0 - uz[k];
-            double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
-            const double dp = detail::sqrtNonNeg(sp);
-            double dg, da;
-            if (useCache) {
-              dg = daCache[k];
-              da = dgCache[k];
-            } else {
-              const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
-              double sg = 1e-10; sg += dxg * dxg; sg += dyg * dyg; sg += dzg * dzg;
-              dg = detail::sqrtNonNeg(sg);
-              const double dxa = ax0 - (ax ? ax[k] : gx[k]);
-              const double dya = ay0 - (ay ? ay[k] : gy[k]);
-              const double dza = az0 - (az ? az[k] : gz[k]);
-              double sAlt = 1e-10; sAlt += dxa * dxa; sAlt += dya * dya; sAlt += dza * dza;
-              da = detail::sqrtNonNeg(sAlt);
-              if (saveCache) { dgCache[k] = dg; daCache[k] = da; }
+          if (useCache) {
+            for (size_t k = 0; k < M; ++k) {
+              const double dxp = px0 - ux[k], dyp = py0 - uy[k], dzp = pz0 - uz[k];
+              double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
+              const double dp = detail::sqrtNonNeg(sp);
+              const double dg = daCache[k], da = dgCache[k];
+              s += detail::sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
+              sa += detail::sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
             }
-            s += detail::sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
-            sa += detail::sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
+          } else {
+            const double* taxPtr = ax ? ax : gx;
+            const double* tayPtr = ay ? ay : gy;
+            const double* tazPtr = az ? az : gz;
+            if (saveCache) {
+              for (size_t k = 0; k < M; ++k) {
+                const double dxp = px0 - ux[k], dyp = py0 - uy[k], dzp = pz0 - uz[k];
+                double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
+                const double dp = detail::sqrtNonNeg(sp);
+                const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
+                double sg = 1e-10; sg += dxg * dxg; sg += dyg * dyg; sg += dzg * dzg;
+                const double dg = detail::sqrtNonNeg(sg);
+                const double dxa = ax0 - taxPtr[k], dya = ay0 - tayPtr[k], dza = az0 - tazPtr[k];
+                double sAlt = 1e-10; sAlt += dxa * dxa; sAlt += dya * dya; sAlt += dza * dza;
+                const double da = detail::sqrtNonNeg(sAlt);
+                dgCache[k] = dg; daCache[k] = da;
+                s += detail::sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
+                sa += detail::sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
+              }
+            } else {
+              for (size_t k = 0; k < M; ++k) {
+                const double dxp = px0 - ux[k], dyp = py0 - uy[k], dzp = pz0 - uz[k];
+                double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
+                const double dp = detail::sqrtNonNeg(sp);
+                const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
+                double sg = 1e-10; sg += dxg * dxg; sg += dyg * dyg; sg += dzg * dzg;
+                const double dg = detail::sqrtNonNeg(sg);
+                const double dxa = ax0 - taxPtr[k], dya = ay0 - tayPtr[k], dza = az0 - tazPtr[k];
+                double sAlt = 1e-10; sAlt += dxa * dxa; sAlt += dya * dya; sAlt += dza * dza;
+                const double da = detail::sqrtNonNeg(sAlt);
+                s += detail::sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
+                sa += detail::sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
+              }
+            }
           }
         }
         prevCached = saveCache;
@@ -1576,17 +1832,23 @@ inline std::vector<double> lddtCa(const Truth& T, const double* x14) {
       const double* pi = &pCa[(size_t)i * 3];
       const double* ti = &tCa[(size_t)i * 3];
       if (binaryMask) {
+        const double ti0 = ti[0], ti1 = ti[1], ti2 = ti[2];
+        const double pi0 = pi[0], pi1 = pi[1], pi2 = pi[2];
+        const detail::ActiveAtom* caPtr = grid.cellAtoms.data();
         uint64_t q4 = 0, cnt = 0;
-        grid.forEachNeighborCell(ti[0], ti[1], ti[2], [&](uint32_t cBeg, uint32_t cEnd) {
+        grid.forEachNeighborCell(ti0, ti1, ti2, [&](uint32_t cBeg, uint32_t cEnd) {
           for (uint32_t ci = cBeg; ci < cEnd; ++ci) {
-            const detail::ActiveAtom& qb = grid.cellAtoms[ci];
+            const detail::ActiveAtom& qb = caPtr[ci];
             if (qb.res == i) continue;
-            const double d0 = ti[0] - qb.x, d1 = ti[1] - qb.y, d2 = ti[2] - qb.z;
+            const double d0 = ti0 - qb.x, d1 = ti1 - qb.y, d2 = ti2 - qb.z;
             double st = 1e-10; st += d0 * d0; st += d1 * d1; st += d2 * d2;
             if (st >= 225.01) continue;
             const double dt = detail::sqrtNonNeg(st);
             if (!(dt < 15.0)) continue;
-            const double dp = dist(pi, &pCa[(size_t)qb.res * 3], 1e-10);
+            const double* pj = &pCa[(size_t)qb.res * 3];
+            const double e0 = pi0 - pj[0], e1 = pi1 - pj[1], e2 = pi2 - pj[2];
+            double sp = 1e-10; sp += e0 * e0; sp += e1 * e1; sp += e2 * e2;
+            const double dp = detail::sqrtNonNeg(sp);
             const double l1 = std::fabs(dt - dp);
             q4 += (uint64_t)((l1 < 0.5) + (l1 < 1.0) + (l1 < 2.0) + (l1 < 4.0));
             ++cnt;
@@ -1702,10 +1964,9 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
             } else
 #endif
             {
-              detail::fapeRowScalar(F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
-                                    pmp, W.fapeScale, W.fapeClamp, wBb * u, Z, 1e-4, true, s1, dR1, wx1, wy1, wz1);
-              detail::fapeRowScalar(F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
-                                    pmp, W.fapeScale, 0.0, wBb * (1 - u), Z, 1e-4, true, s2, dR2, wx2, wy2, wz2);
+              detail::fapeDualRowScalar(F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
+                                        pmp, W.fapeScale, W.fapeClamp, wBb * u, wBb * (1 - u), Z, 1e-4,
+                                        s1, s2, dR1, dR2, wx1, wy1, wz1, wx2, wy2, wz2);
             }
             for (int k = 0; k < 12; ++k) dF[(size_t)f * 12 + k] += dR1[k];
             for (int k = 0; k < 12; ++k) dF[(size_t)f * 12 + k] += dR2[k];
@@ -1841,7 +2102,11 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     double den = 1e-6;
     bool finiteMask = true;
     for (int i = 0; i < L; ++i) finiteMask &= std::isfinite(T.pseudoBetaMask[i]);
-    for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) den += T.pseudoBetaMask[i] * T.pseudoBetaMask[j];
+    for (int i = 0; i < L; ++i) {
+      const double mi = T.pseudoBetaMask[i];
+      if (finiteMask && mi == 0.0) continue;
+      for (int j = 0; j < L; ++j) den += mi * T.pseudoBetaMask[j];
+    }
     std::vector<double> cellLoss((size_t)L * L);
     const int Pth = detail::physicalThreads(L >= 16 ? L : 1);
     detail::runTeam(Pth, [&](int tid) {
@@ -1970,7 +2235,11 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     double den = 1e-8;
     bool finiteMask = true;
     for (int i = 0; i < L; ++i) finiteMask &= std::isfinite(bbMask[i]);
-    for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) den += bbMask[i] * bbMask[j];
+    for (int i = 0; i < L; ++i) {
+      const double mi = bbMask[i];
+      if (finiteMask && mi == 0.0) continue;
+      for (int j = 0; j < L; ++j) den += mi * bbMask[j];
+    }
     std::vector<double> cellLoss((size_t)L * L);
     const int Pth = detail::physicalThreads(L >= 16 ? L : 1);
     detail::runTeam(Pth, [&](int tid) {
@@ -1995,16 +2264,18 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
             std::fill_n(&G.pae[o], 64, 0.0);
             continue;
           }
-          const double vp0 = predT[(size_t)j * 3] - r9;
-          const double vp1 = predT[(size_t)j * 3 + 1] - r10;
-          const double vp2 = predT[(size_t)j * 3 + 2] - r11;
+          const double* pt = &predT[(size_t)j * 3];
+          const double vp0 = pt[0] - r9;
+          const double vp1 = pt[1] - r10;
+          const double vp2 = pt[2] - r11;
           const double a0 = r0 * vp0 + r3 * vp1 + r6 * vp2;
           const double a1 = r1 * vp0 + r4 * vp1 + r7 * vp2;
           const double a2 = r2 * vp0 + r5 * vp1 + r8 * vp2;
 
-          const double vt0 = gtT[(size_t)j * 3] - t9;
-          const double vt1 = gtT[(size_t)j * 3 + 1] - t10;
-          const double vt2 = gtT[(size_t)j * 3 + 2] - t11;
+          const double* gt = &gtT[(size_t)j * 3];
+          const double vt0 = gt[0] - t9;
+          const double vt1 = gt[1] - t10;
+          const double vt2 = gt[2] - t11;
           const double b0 = t0 * vt0 + t3 * vt1 + t6 * vt2;
           const double b1 = t1 * vt0 + t4 * vt1 + t7 * vt2;
           const double b2 = t2 * vt0 + t5 * vt1 + t8 * vt2;

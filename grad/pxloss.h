@@ -14,16 +14,27 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
-#include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
+#if (defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)) && !defined(__CUDACC__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
+#include <arm_neon.h>
+#endif
 #include "of3loss.h"
 
 namespace px {
@@ -50,18 +61,6 @@ static inline uint32_t packSlotName4(const int* names4, int& lenOut) noexcept {
   }
   lenOut = len;
   return u;
-}
-
-static inline bool packQueryName4(const std::string& s, uint32_t& out, int& lenOut) noexcept {
-  if (s.size() > 4) return false;
-  uint32_t u = 0;
-  for (size_t q = 0; q < s.size(); ++q) {
-    if (s[q] == '\0') return false;
-    u |= (uint32_t)(uint8_t)s[q] << (q * 8);
-  }
-  out = u;
-  lenOut = (int)s.size();
-  return true;
 }
 
 struct AtomSlotEntry {
@@ -178,28 +177,493 @@ struct Of3FrameBasis {
   }
 };
 
-// 0-ULP bit-identical crossEntropy caching std::exp(lg[k] - mx) once on the stack instead of evaluating exp() twice per bin.
-template <class R>
-inline double crossEntropyFast(const R* lg, int K, int bin, double scale, double* g) {
-  if (K <= 0 || bin < 0 || bin >= K) return 0;
-  if (!g || K > 128) return of3::crossEntropy(lg, K, bin, scale, g);
-  double mx = (double)lg[0];
-  for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-  double ex[128];
-  double other = 0;
-  for (int k = 0; k < K; ++k) {
-    if (k != bin) {
-      const double e = std::exp((double)lg[k] - mx);
-      ex[k] = e;
-      other += e;
+// IEEE-754 hardware sqrt for s >= 0 (or +Inf / NaN), bypassing -fmath-errno's branch in g++ -O3.
+static inline double sqrtNonNeg(double s) noexcept {
+#if defined(__SSE2__) && !defined(__CUDACC__)
+  return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(s)));
+#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
+  return vgetq_lane_f64(vsqrtq_f64(vdupq_n_f64(s)), 0);
+#else
+  return std::sqrt(s);
+#endif
+}
+
+inline int availCpus() {
+  static const int cached = []() {
+#ifdef __linux__
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
+      const int c = CPU_COUNT(&cs);
+      if (c > 0) return std::min(c, 32);
+    }
+#endif
+    return std::max(1, std::min<int>((int)std::thread::hardware_concurrency(), 32));
+  }();
+  return cached;
+}
+
+// 106-bit double-double tables for Ziv-certified 0-ULP SIMD exp(double).
+// Pre-rounding approximation error is < 8e-4 ULP (AVX-512 deg-8, N=16) and < 2e-5 ULP (AVX2/NEON deg-6, N=128);
+// any lane within the Ziv rounding margin (0.015 ULP on glibc <= 0.502 ULP; 0.04 ULP on Apple <= 0.515 ULP) or
+// outside [-708, 709] falls back directly to std::exp, guaranteeing 0-ULP identity with platform libm.
+#if (defined(__GLIBC__) || defined(__APPLE__)) && \
+    (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__)) || (defined(__ARM_NEON) && defined(__aarch64__))) && \
+    !defined(__CUDACC__)
+template <int N>
+struct alignas(64) ZivExpTable {
+  double hi[N];
+  double lo[N];
+  double hl[N][2];
+  ZivExpTable() {
+    auto twoSum = [](double a, double b, double& s, double& e) {
+      s = a + b;
+      const double v = s - a;
+      e = (a - (s - v)) + (b - v);
+    };
+    auto twoProd = [](double a, double b, double& p, double& e) {
+      p = a * b;
+      e = std::fma(a, b, -p);
+    };
+    auto ddAdd = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
+      double s, e;
+      twoSum(a0, b0, s, e);
+      e += a1 + b1;
+      twoSum(s, e, r0, r1);
+    };
+    auto ddMul = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
+      double p, e;
+      twoProd(a0, b0, p, e);
+      e += a0 * b1 + a1 * b0;
+      twoSum(p, e, r0, r1);
+    };
+    // ln(2) = ln2_hi + ln2_lo exact to 106 bits
+    const double x0 = 0x1.62e42fefa39efp-1 / (double)N;
+    const double x1 = 0x1.abc9e3b39803fp-56 / (double)N;
+    double s0 = 1.0, s1 = 0.0, t0 = 1.0, t1 = 0.0;
+    for (int k = 1; k <= 18; ++k) {
+      ddMul(t0, t1, x0, x1, t0, t1);
+      const double q0 = t0 / (double)k;
+      double p0, p1, rem0, rem1;
+      twoProd(q0, (double)k, p0, p1);
+      ddAdd(t0, t1, -p0, -p1, rem0, rem1);
+      twoSum(q0, (rem0 + rem1) / (double)k, t0, t1);
+      ddAdd(s0, s1, t0, t1, s0, s1);
+    }
+    hi[0] = 1.0; lo[0] = 0.0; hl[0][0] = 1.0; hl[0][1] = 0.0;
+    for (int j = 1; j < N; ++j) {
+      ddMul(hi[j - 1], lo[j - 1], s0, s1, hi[j], lo[j]);
+      hl[j][0] = hi[j]; hl[j][1] = lo[j];
     }
   }
+};
+
+#if defined(__AVX512F__)
+inline const ZivExpTable<16>& zivExpTable16() {
+  static const ZivExpTable<16> tbl;
+  return tbl;
+}
+static inline __m512d load8d(const float* p) noexcept { return _mm512_cvtps_pd(_mm256_loadu_ps(p)); }
+static inline __m512d load8d(const double* p) noexcept { return _mm512_loadu_pd(p); }
+#elif defined(__AVX2__) && defined(__FMA__)
+inline const ZivExpTable<128>& zivExpTable128() {
+  static const ZivExpTable<128> tbl;
+  return tbl;
+}
+static inline __m256d load4d(const float* p) noexcept { return _mm256_cvtps_pd(_mm_loadu_ps(p)); }
+static inline __m256d load4d(const double* p) noexcept { return _mm256_loadu_pd(p); }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+inline const ZivExpTable<128>& zivExpTable128() {
+  static const ZivExpTable<128> tbl;
+  return tbl;
+}
+static inline void load4dNeon(const float* p, float64x2_t& v0, float64x2_t& v1) noexcept {
+  const float32x4_t lf = vld1q_f32(p);
+  v0 = vcvt_f64_f32(vget_low_f32(lf));
+  v1 = vcvt_high_f64_f32(lf);
+}
+static inline void load4dNeon(const double* p, float64x2_t& v0, float64x2_t& v1) noexcept {
+  v0 = vld1q_f64(p);
+  v1 = vld1q_f64(p + 2);
+}
+#endif
+#endif
+
+template <class R>
+static inline double maxRowFast(const R* __restrict__ lg, int K) noexcept {
+#if defined(__AVX512F__) && !defined(__CUDACC__)
+  if constexpr (std::is_same_v<R, float>) {
+    if (K >= 16) {
+      __m512 vmax = _mm512_loadu_ps(lg);
+      __mmask16 nanM = _mm512_cmp_ps_mask(vmax, vmax, _CMP_UNORD_Q);
+      int k = 16;
+      for (; k + 16 <= K; k += 16) {
+        const __m512 v = _mm512_loadu_ps(lg + k);
+        nanM |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+        vmax = _mm512_max_ps(vmax, v);
+      }
+      if (__builtin_expect(nanM == 0, 1)) {
+        double mx = (double)_mm512_reduce_max_ps(vmax);
+        for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+        return mx;
+      }
+    }
+  } else if constexpr (std::is_same_v<R, double>) {
+    if (K >= 8) {
+      __m512d vmax = _mm512_loadu_pd(lg);
+      __mmask8 nanM = _mm512_cmp_pd_mask(vmax, vmax, _CMP_UNORD_Q);
+      int k = 8;
+      for (; k + 8 <= K; k += 8) {
+        const __m512d v = _mm512_loadu_pd(lg + k);
+        nanM |= _mm512_cmp_pd_mask(v, v, _CMP_UNORD_Q);
+        vmax = _mm512_max_pd(vmax, v);
+      }
+      if (__builtin_expect(nanM == 0, 1)) {
+        double mx = _mm512_reduce_max_pd(vmax);
+        for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+        return mx;
+      }
+    }
+  }
+#elif defined(__AVX2__) && !defined(__CUDACC__)
+  if constexpr (std::is_same_v<R, float>) {
+    if (K >= 8) {
+      __m256 vmax = _mm256_loadu_ps(lg);
+      __m256 nanV = _mm256_cmp_ps(vmax, vmax, _CMP_UNORD_Q);
+      int k = 8;
+      for (; k + 8 <= K; k += 8) {
+        const __m256 v = _mm256_loadu_ps(lg + k);
+        nanV = _mm256_or_ps(nanV, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        vmax = _mm256_max_ps(vmax, v);
+      }
+      if (__builtin_expect(_mm256_movemask_ps(nanV) == 0, 1)) {
+        const __m128 hi = _mm256_extractf128_ps(vmax, 1);
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax), hi);
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        double mx = (double)_mm_cvtss_f32(m);
+        for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+        return mx;
+      }
+    }
+  }
+#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
+  if constexpr (std::is_same_v<R, float>) {
+    if (K >= 8) {
+      float32x4_t m0 = vld1q_f32(lg), m1 = vld1q_f32(lg + 4);
+      uint32x4_t eq = vandq_u32(vceqq_f32(m0, m0), vceqq_f32(m1, m1));
+      int k = 8;
+      for (; k + 8 <= K; k += 8) {
+        const float32x4_t v0 = vld1q_f32(lg + k), v1 = vld1q_f32(lg + k + 4);
+        eq = vandq_u32(eq, vandq_u32(vceqq_f32(v0, v0), vceqq_f32(v1, v1)));
+        m0 = vmaxq_f32(m0, v0);
+        m1 = vmaxq_f32(m1, v1);
+      }
+      if (__builtin_expect(vminvq_u32(eq) != 0u, 1)) {
+        double mx = (double)vmaxvq_f32(vmaxq_f32(m0, m1));
+        for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+        return mx;
+      }
+    }
+  }
+#endif
+  double mx = (double)lg[0];
+  for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  return mx;
+}
+
+template <class R>
+static inline void expRowFast(const R* __restrict__ lg, int K, double mx, double* __restrict__ out) noexcept {
+#if (defined(__GLIBC__) || defined(__APPLE__)) && defined(__AVX512F__) && !defined(__CUDACC__)
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+  const auto& tbl = zivExpTable16();
+  const __m512d vmx = _mm512_set1_pd(mx);
+  const __m512d kLoRange = _mm512_set1_pd(-708.0), kHiRange = _mm512_set1_pd(709.0);
+  const __m512d kZero = _mm512_setzero_pd();
+  const __m512d kInv = _mm512_set1_pd(0x1.71547652b82fep+4);
+  const __m512d kHi = _mm512_set1_pd(0x1.62e42fef00000p-5), kLo = _mm512_set1_pd(0x1.473de6af278edp-38);
+  const __m512d c2 = _mm512_set1_pd(0.5);
+  const __m512d c3 = _mm512_set1_pd(0.16666666666666666);
+  const __m512d c4 = _mm512_set1_pd(0.041666666666666664);
+  const __m512d c5 = _mm512_set1_pd(0.0083333333333333332);
+  const __m512d c6 = _mm512_set1_pd(0.0013888888888888889);
+  const __m512d c7 = _mm512_set1_pd(0.00019841269841269841);
+  const __m512d c8 = _mm512_set1_pd(2.4801587301587302e-05);
+  const __m512d kOne = _mm512_set1_pd(1.0);
+#ifdef __GLIBC__
+  const __m512d kTgt = _mm512_set1_pd(0.97 * 0x1p-53), kTle = _mm512_set1_pd(0.97 * 0x1p-54);
+#else
+  const __m512d kTgt = _mm512_set1_pd(0.92 * 0x1p-53), kTle = _mm512_set1_pd(0.92 * 0x1p-54);
+#endif
+  const __m512i kMask15 = _mm512_set1_epi64(15);
+  const __m512i kAbsMask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512d th0 = _mm512_load_pd(tbl.hi), th1 = _mm512_load_pd(tbl.hi + 8);
+  const __m512d tl0 = _mm512_load_pd(tbl.lo), tl1 = _mm512_load_pd(tbl.lo + 8);
+  int k = 0;
+  for (int blk = 0; blk < K; blk += 64) {
+    const int lim = std::min(K, blk + 64);
+    uint64_t badMask = 0;
+    for (k = blk; k + 8 <= lim; k += 8) {
+      const __m512d vx = _mm512_sub_pd(load8d(lg + k), vmx);
+      const __mmask8 okR = _mm512_cmp_pd_mask(vx, kLoRange, _CMP_GE_OQ) & _mm512_cmp_pd_mask(vx, kHiRange, _CMP_LE_OQ);
+      const __m512d vxs = _mm512_mask_mov_pd(kZero, okR, vx);
+      const __m512d kd = _mm512_roundscale_pd(_mm512_mul_pd(vxs, kInv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      const __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kd));
+      const __m512i j = _mm512_and_si512(ki, kMask15);
+      const __m512i m = _mm512_srai_epi64(ki, 4);
+      const __m512d rhi = _mm512_fnmadd_pd(kd, kHi, vxs);
+      const __m512d r = _mm512_fnmadd_pd(kd, kLo, rhi);
+      const __m512d rlo = _mm512_fnmadd_pd(kd, kLo, _mm512_sub_pd(rhi, r));
+      const __m512d r2 = _mm512_mul_pd(r, r);
+      const __m512d r4 = _mm512_mul_pd(r2, r2);
+      const __m512d p01 = _mm512_fmadd_pd(r, c3, c2);
+      const __m512d p23 = _mm512_fmadd_pd(r, c5, c4);
+      const __m512d p45 = _mm512_fmadd_pd(r, _mm512_fmadd_pd(r, c8, c7), c6);
+      const __m512d q = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r4, p45, _mm512_fmadd_pd(r2, p23, p01)), rlo);
+      const __m512d th = _mm512_permutex2var_pd(th0, j, th1);
+      const __m512d tl = _mm512_permutex2var_pd(tl0, j, tl1);
+      const __m512d hr = _mm512_mul_pd(th, r);
+      const __m512d hre = _mm512_fmsub_pd(th, r, hr);
+      const __m512d dlo = _mm512_fmadd_pd(th, q, _mm512_add_pd(_mm512_fmadd_pd(tl, r, tl), hre));
+      const __m512d s1 = _mm512_add_pd(th, hr);
+      const __m512d e1 = _mm512_add_pd(_mm512_sub_pd(th, s1), hr);
+      const __m512d tot = _mm512_add_pd(e1, dlo);
+      const __m512d res = _mm512_add_pd(s1, tot);
+      const __m512d err = _mm512_add_pd(_mm512_sub_pd(s1, res), tot);
+      const __m512d absErr = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(err), kAbsMask));
+      const __mmask8 gt1 = _mm512_cmp_pd_mask(res, kOne, _CMP_GT_OQ);
+      const __m512d thr = _mm512_mask_blend_pd(gt1, kTle, kTgt);
+      const __mmask8 okE = _mm512_cmp_pd_mask(absErr, thr, _CMP_LT_OQ);
+      const __mmask8 bad = (uint8_t)(~(okR & okE));
+      const __m512d sc = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(res), _mm512_slli_epi64(m, 52)));
+      _mm512_storeu_pd(out + k, sc);
+      badMask |= (uint64_t)bad << (k - blk);
+    }
+    while (badMask) {
+      const int idx = blk + __builtin_ctzll(badMask);
+      badMask &= badMask - 1;
+      out[idx] = std::exp((double)lg[idx] - mx);
+    }
+  }
+  for (; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
+  return;
+  }
+#elif (defined(__GLIBC__) || defined(__APPLE__)) && defined(__AVX2__) && defined(__FMA__) && !defined(__CUDACC__)
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+  const auto& tbl = zivExpTable128();
+  const __m256d vmx = _mm256_set1_pd(mx);
+  const __m256d kLoRange = _mm256_set1_pd(-708.0), kHiRange = _mm256_set1_pd(709.0);
+  const __m256d kInv = _mm256_set1_pd(0x1.71547652b82fep+7);
+  const __m256d kHi = _mm256_set1_pd(0x1.62e42fef00000p-8), kLo = _mm256_set1_pd(0x1.473de6af278edp-41);
+  const __m256d c2 = _mm256_set1_pd(0.5);
+  const __m256d c3 = _mm256_set1_pd(0.16666666666666666);
+  const __m256d c4 = _mm256_set1_pd(0.041666666666666664);
+  const __m256d c5 = _mm256_set1_pd(0.0083333333333333332);
+  const __m256d c6 = _mm256_set1_pd(0.0013888888888888889);
+  const __m256d kOne = _mm256_set1_pd(1.0);
+#ifdef __GLIBC__
+  const __m256d kTgt = _mm256_set1_pd(0.97 * 0x1p-53), kTle = _mm256_set1_pd(0.97 * 0x1p-54);
+#else
+  const __m256d kTgt = _mm256_set1_pd(0.92 * 0x1p-53), kTle = _mm256_set1_pd(0.92 * 0x1p-54);
+#endif
+  const __m256d kShift = _mm256_set1_pd(0x1.8p+52);
+  const __m256d kAbsMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+  const __m256i kMask127 = _mm256_set1_epi64x(127);
+  const __m256i kBias20 = _mm256_set1_epi64x(1LL << 20), kBias13 = _mm256_set1_epi64x(1LL << 13);
+  int k = 0;
+  for (int blk = 0; blk < K; blk += 64) {
+    const int lim = std::min(K, blk + 64);
+    uint64_t badMask = 0;
+    for (k = blk; k + 4 <= lim; k += 4) {
+      const __m256d vx = _mm256_sub_pd(load4d(lg + k), vmx);
+      const __m256d okR = _mm256_and_pd(_mm256_cmp_pd(vx, kLoRange, _CMP_GE_OQ), _mm256_cmp_pd(vx, kHiRange, _CMP_LE_OQ));
+      const __m256d vxs = _mm256_and_pd(vx, okR);
+      const __m256d kdShift = _mm256_fmadd_pd(vxs, kInv, kShift);
+      const __m256d kd = _mm256_sub_pd(kdShift, kShift);
+      const __m256i ki = _mm256_sub_epi64(_mm256_castpd_si256(kdShift), _mm256_castpd_si256(kShift));
+      const __m256i j = _mm256_and_si256(ki, kMask127);
+      const __m256i m = _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(ki, kBias20), 7), kBias13);
+      const __m256d rhi = _mm256_fnmadd_pd(kd, kHi, vxs);
+      const __m256d r = _mm256_fnmadd_pd(kd, kLo, rhi);
+      const __m256d rlo = _mm256_fnmadd_pd(kd, kLo, _mm256_sub_pd(rhi, r));
+      const __m256d r2 = _mm256_mul_pd(r, r);
+      const __m256d p456 = _mm256_fmadd_pd(r, _mm256_fmadd_pd(r, c6, c5), c4);
+      const __m256d q = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, p456, _mm256_fmadd_pd(r, c3, c2)), rlo);
+      const __m256d th = _mm256_i64gather_pd(tbl.hi, j, 8);
+      const __m256d tl = _mm256_i64gather_pd(tbl.lo, j, 8);
+      const __m256d hr = _mm256_mul_pd(th, r);
+      const __m256d hre = _mm256_fmsub_pd(th, r, hr);
+      const __m256d dlo = _mm256_fmadd_pd(th, q, _mm256_add_pd(_mm256_fmadd_pd(tl, r, tl), hre));
+      const __m256d s1 = _mm256_add_pd(th, hr);
+      const __m256d e1 = _mm256_add_pd(_mm256_sub_pd(th, s1), hr);
+      const __m256d tot = _mm256_add_pd(e1, dlo);
+      const __m256d res = _mm256_add_pd(s1, tot);
+      const __m256d err = _mm256_add_pd(_mm256_sub_pd(s1, res), tot);
+      const __m256d absErr = _mm256_and_pd(err, kAbsMask);
+      const __m256d gt1 = _mm256_cmp_pd(res, kOne, _CMP_GT_OQ);
+      const __m256d thr = _mm256_blendv_pd(kTle, kTgt, gt1);
+      const __m256d ok = _mm256_and_pd(okR, _mm256_cmp_pd(absErr, thr, _CMP_LT_OQ));
+      const uint64_t bad = (uint64_t)(~_mm256_movemask_pd(ok) & 15);
+      const __m256d sc = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(res), _mm256_slli_epi64(m, 52)));
+      _mm256_storeu_pd(out + k, sc);
+      badMask |= bad << (k - blk);
+    }
+    while (badMask) {
+      const int idx = blk + __builtin_ctzll(badMask);
+      badMask &= badMask - 1;
+      out[idx] = std::exp((double)lg[idx] - mx);
+    }
+  }
+  for (; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
+  return;
+  }
+#elif (defined(__GLIBC__) || defined(__APPLE__)) && defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+  const auto& tbl = zivExpTable128();
+  const float64x2_t vmx = vdupq_n_f64(mx);
+  const float64x2_t kLoRange = vdupq_n_f64(-708.0), kHiRange = vdupq_n_f64(709.0);
+  const float64x2_t kZero = vdupq_n_f64(0.0);
+  const float64x2_t kInv = vdupq_n_f64(0x1.71547652b82fep+7);
+  const float64x2_t kHi = vdupq_n_f64(0x1.62e42fef00000p-8), kLo = vdupq_n_f64(0x1.473de6af278edp-41);
+  const float64x2_t c2 = vdupq_n_f64(0.5);
+  const float64x2_t c3 = vdupq_n_f64(0.16666666666666666);
+  const float64x2_t c4 = vdupq_n_f64(0.041666666666666664);
+  const float64x2_t c5 = vdupq_n_f64(0.0083333333333333332);
+  const float64x2_t c6 = vdupq_n_f64(0.0013888888888888889);
+  const float64x2_t kOne = vdupq_n_f64(1.0);
+#ifdef __GLIBC__
+  const float64x2_t kTgt = vdupq_n_f64(0.97 * 0x1p-53), kTle = vdupq_n_f64(0.97 * 0x1p-54);
+#else
+  const float64x2_t kTgt = vdupq_n_f64(0.92 * 0x1p-53), kTle = vdupq_n_f64(0.92 * 0x1p-54);
+#endif
+  int k = 0;
+  for (int blk = 0; blk < K; blk += 64) {
+    const int lim = std::min(K, blk + 64);
+    uint64_t badMask = 0;
+    for (k = blk; k + 4 <= lim; k += 4) {
+      float64x2_t raw0, raw1;
+      load4dNeon(lg + k, raw0, raw1);
+      const float64x2_t vx0 = vsubq_f64(raw0, vmx), vx1 = vsubq_f64(raw1, vmx);
+      const uint64x2_t fin0 = vceqq_f64(vx0, vx0), fin1 = vceqq_f64(vx1, vx1);
+      const float64x2_t vxn0 = vbslq_f64(fin0, vx0, kZero), vxn1 = vbslq_f64(fin1, vx1, kZero);
+      const uint64x2_t okR0 = vandq_u64(fin0, vandq_u64(vcgeq_f64(vxn0, kLoRange), vcleq_f64(vxn0, kHiRange)));
+      const uint64x2_t okR1 = vandq_u64(fin1, vandq_u64(vcgeq_f64(vxn1, kLoRange), vcleq_f64(vxn1, kHiRange)));
+      const float64x2_t vxs0 = vbslq_f64(okR0, vx0, kZero), vxs1 = vbslq_f64(okR1, vx1, kZero);
+      const float64x2_t kd0 = vrndnq_f64(vmulq_f64(vxs0, kInv)), kd1 = vrndnq_f64(vmulq_f64(vxs1, kInv));
+      const int64x2_t ki0 = vcvtq_s64_f64(kd0), ki1 = vcvtq_s64_f64(kd1);
+      const float64x2_t rhi0 = vfmsq_f64(vxs0, kd0, kHi), rhi1 = vfmsq_f64(vxs1, kd1, kHi);
+      const float64x2_t r0 = vfmsq_f64(rhi0, kd0, kLo), r1 = vfmsq_f64(rhi1, kd1, kLo);
+      const float64x2_t rlo0 = vfmsq_f64(vsubq_f64(rhi0, r0), kd0, kLo);
+      const float64x2_t rlo1 = vfmsq_f64(vsubq_f64(rhi1, r1), kd1, kLo);
+      const float64x2_t r20 = vmulq_f64(r0, r0), r21 = vmulq_f64(r1, r1);
+      const float64x2_t p456_0 = vfmaq_f64(c4, r0, vfmaq_f64(c5, r0, c6));
+      const float64x2_t p456_1 = vfmaq_f64(c4, r1, vfmaq_f64(c5, r1, c6));
+      const float64x2_t q0 = vfmaq_f64(rlo0, r20, vfmaq_f64(vfmaq_f64(c2, r0, c3), r20, p456_0));
+      const float64x2_t q1 = vfmaq_f64(rlo1, r21, vfmaq_f64(vfmaq_f64(c2, r1, c3), r21, p456_1));
+      const float64x2_t e0 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 0) & 127)]);
+      const float64x2_t e1 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 1) & 127)]);
+      const float64x2_t e2 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 0) & 127)]);
+      const float64x2_t e3 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 1) & 127)]);
+      const float64x2_t th0 = vuzp1q_f64(e0, e1), tl0 = vuzp2q_f64(e0, e1);
+      const float64x2_t th1 = vuzp1q_f64(e2, e3), tl1 = vuzp2q_f64(e2, e3);
+      const float64x2_t hr0 = vmulq_f64(th0, r0), hr1 = vmulq_f64(th1, r1);
+      const float64x2_t hre0 = vnegq_f64(vfmsq_f64(hr0, th0, r0)), hre1 = vnegq_f64(vfmsq_f64(hr1, th1, r1));
+      const float64x2_t dlo0 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl0, tl0, r0), hre0), th0, q0);
+      const float64x2_t dlo1 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl1, tl1, r1), hre1), th1, q1);
+      const float64x2_t s10 = vaddq_f64(th0, hr0), s11 = vaddq_f64(th1, hr1);
+      const float64x2_t e10 = vaddq_f64(vsubq_f64(th0, s10), hr0), e11 = vaddq_f64(vsubq_f64(th1, s11), hr1);
+      const float64x2_t tot0 = vaddq_f64(e10, dlo0), tot1 = vaddq_f64(e11, dlo1);
+      const float64x2_t res0 = vaddq_f64(s10, tot0), res1 = vaddq_f64(s11, tot1);
+      const float64x2_t err0 = vaddq_f64(vsubq_f64(s10, res0), tot0), err1 = vaddq_f64(vsubq_f64(s11, res1), tot1);
+      const float64x2_t thr0 = vbslq_f64(vcgtq_f64(res0, kOne), kTgt, kTle);
+      const float64x2_t thr1 = vbslq_f64(vcgtq_f64(res1, kOne), kTgt, kTle);
+      const uint64x2_t ok0 = vandq_u64(okR0, vcltq_f64(vabsq_f64(err0), thr0));
+      const uint64x2_t ok1 = vandq_u64(okR1, vcltq_f64(vabsq_f64(err1), thr1));
+      const float64x2_t sc0 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res0),
+          vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki0, 7), 52))));
+      const float64x2_t sc1 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res1),
+          vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki1, 7), 52))));
+      vst1q_f64(out + k, sc0);
+      vst1q_f64(out + k + 2, sc1);
+      const uint64_t b0 = (~vgetq_lane_u64(ok0, 0)) & 1ull;
+      const uint64_t b1 = (~vgetq_lane_u64(ok0, 1)) & 2ull;
+      const uint64_t b2 = (~vgetq_lane_u64(ok1, 0)) & 4ull;
+      const uint64_t b3 = (~vgetq_lane_u64(ok1, 1)) & 8ull;
+      badMask |= (b0 | b1 | b2 | b3) << (k - blk);
+    }
+    while (badMask) {
+      const int idx = blk + __builtin_ctzll(badMask);
+      badMask &= badMask - 1;
+      out[idx] = std::exp((double)lg[idx] - mx);
+    }
+  }
+  for (; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
+  return;
+  }
+#endif
+  for (int k = 0; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
+}
+
+// 0-ULP bit-identical crossEntropy using Ziv-certified SIMD exp(), exact sequential other-sum, and branchless gradient update.
+template <class R>
+inline double crossEntropyFast(const R* __restrict__ lg, int K, int bin, double scale, double* __restrict__ g) {
+  if (K <= 0 || bin < 0 || bin >= K) return 0;
+  if (K > 128) return of3::crossEntropy(lg, K, bin, scale, g);
+  const double mx = maxRowFast(lg, K);
+  alignas(64) double ex[128];
+  expRowFast(lg, K, mx, ex);
+  double other = 0;
+  for (int k = 0; k < bin; ++k) other += ex[k];
+  for (int k = bin + 1; k < K; ++k) other += ex[k];
   const double target = (double)lg[bin] - mx;
-  const double z = std::exp(target) + other;
-  for (int k = 0; k < K; ++k) {
-    g[k] += scale * ((k == bin ? -other : ex[k]) / z);
+  const double z = ex[bin] + other;
+  if (g) {
+    ex[bin] = -other;
+    for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
   }
   return target == 0 ? std::log1p(other) : std::log(z) - target;
+}
+
+static inline bool isAsciiSpace(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static inline bool parseSignedInt(const char*& p, const char* end, int& out) noexcept {
+  while (p < end && isAsciiSpace(*p)) ++p;
+  if (p >= end) return false;
+  bool neg = false;
+  if (*p == '-' || *p == '+') { neg = (*p == '-'); ++p; }
+  if (p >= end || *p < '0' || *p > '9') return false;
+  int64_t val = 0;
+  const int64_t lim = neg ? ((int64_t)INT_MAX + 1) : (int64_t)INT_MAX;
+  while (p < end && *p >= '0' && *p <= '9') {
+    val = val * 10 + (*p - '0');
+    if (val > lim) return false;
+    ++p;
+  }
+  out = neg ? (int)(-val) : (int)val;
+  return true;
+}
+
+static inline bool parseTokenSpan(const char*& p, const char* end, const char*& tokBeg, size_t& tokLen) noexcept {
+  while (p < end && isAsciiSpace(*p)) ++p;
+  if (p >= end) return false;
+  tokBeg = p;
+  while (p < end && !isAsciiSpace(*p)) ++p;
+  tokLen = (size_t)(p - tokBeg);
+  return tokLen > 0;
+}
+
+static inline bool packQuerySpan4(const char* s, size_t n, uint32_t& out, int& lenOut) noexcept {
+  if (n > 4) return false;
+  uint32_t u = 0;
+  for (size_t q = 0; q < n; ++q) {
+    if (s[q] == '\0') return false;
+    u |= (uint32_t)(uint8_t)s[q] << (q * 8);
+  }
+  out = u;
+  lenOut = (int)n;
+  return true;
 }
 
 }  // namespace detail
@@ -242,10 +706,10 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
     }
   }
 
-  auto lookup = [&](int ca, int cr, const std::string& nm) -> int {
+  auto lookupSpan = [&](int ca, int cr, const char* nm, size_t nmLen) -> int {
     uint32_t packed = 0;
     int len = 0;
-    if (!detail::packQueryName4(nm, packed, len)) return -1;
+    if (!detail::packQuerySpan4(nm, nmLen, packed, len)) return -1;
     size_t pos = (size_t)detail::hashAtomKey(ca, cr, packed, len) & hmask;
     while (true) {
       const auto& e = table[pos];
@@ -255,32 +719,59 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
     }
   };
 
-  std::ifstream f(path);
+  std::ifstream f(path, std::ios::binary);
   if (!f) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+  f.seekg(0, std::ios::end);
+  const std::streamoff fsz = f.tellg();
+  std::string buf;
+  if (fsz > 0) {
+    buf.resize((size_t)fsz);
+    f.seekg(0, std::ios::beg);
+    f.read(&buf[0], fsz);
+    buf.resize((size_t)f.gcount());
+  } else {
+    f.clear();
+    f.seekg(0, std::ios::beg);
+    buf.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
   Bonds out;
   if (permutation) permutation->clear();
-  for (std::string line; std::getline(f, line);) {
-    std::istringstream ls(line);
-    ls >> std::ws;
-    const bool permOnly = ls.peek() == '#';
+  const char* cur = buf.data();
+  const char* const bufEnd = cur + buf.size();
+  while (cur < bufEnd) {
+    const char* lineStart = cur;
+    const char* nl = (const char*)std::memchr(cur, '\n', (size_t)(bufEnd - cur));
+    const char* lineEnd = nl ? nl : bufEnd;
+    cur = nl ? (nl + 1) : bufEnd;
+    if (lineEnd > lineStart && lineEnd[-1] == '\r') --lineEnd;
+    const char* p = lineStart;
+    while (p < lineEnd && detail::isAsciiSpace(*p)) ++p;
+    if (p >= lineEnd) continue;
+    const bool permOnly = (*p == '#');
     if (permOnly) {
-      std::string tag;
-      if (!permutation || !(ls >> tag) || tag != "#perm") continue;
+      const char* tagBeg = nullptr;
+      size_t tagLen = 0;
+      if (!permutation || !detail::parseTokenSpan(p, lineEnd, tagBeg, tagLen) ||
+          tagLen != 5 || std::memcmp(tagBeg, "#perm", 5) != 0) continue;
     }
-    int c1, r1, c2, r2; std::string a1, a2;
-    if (!(ls >> c1 >> r1 >> a1 >> c2 >> r2 >> a2)) {
+    int c1 = 0, r1 = 0, c2 = 0, r2 = 0;
+    const char *a1Beg = nullptr, *a2Beg = nullptr;
+    size_t a1Len = 0, a2Len = 0;
+    if (!(detail::parseSignedInt(p, lineEnd, c1) && detail::parseSignedInt(p, lineEnd, r1) &&
+          detail::parseTokenSpan(p, lineEnd, a1Beg, a1Len) && detail::parseSignedInt(p, lineEnd, c2) &&
+          detail::parseSignedInt(p, lineEnd, r2) && detail::parseTokenSpan(p, lineEnd, a2Beg, a2Len))) {
       if (!permOnly) continue;
-      fprintf(stderr, "%s: malformed permutation bond: %s\n", path.c_str(), line.c_str());
+      fprintf(stderr, "%s: malformed permutation bond: %.*s\n", path.c_str(), (int)(lineEnd - lineStart), lineStart);
       exit(1);
     }
-    const int p = lookup(c1, r1, a1), q = lookup(c2, r2, a2);
-    if (p < 0 || q < 0) {
-      fprintf(stderr, "%s: the bond %d %d %s - %d %d %s names an atom the featurised input does not have\n", path.c_str(), c1, r1,
-              a1.c_str(), c2, r2, a2.c_str());
+    const int pv = lookupSpan(c1, r1, a1Beg, a1Len), qv = lookupSpan(c2, r2, a2Beg, a2Len);
+    if (pv < 0 || qv < 0) {
+      fprintf(stderr, "%s: the bond %d %d %.*s - %d %d %.*s names an atom the featurised input does not have\n",
+              path.c_str(), c1, r1, (int)a1Len, a1Beg, c2, r2, (int)a2Len, a2Beg);
       exit(1);
     }
-    if (permutation) permutation->push_back({p, q});
-    if (!permOnly) out.push_back({p, q});
+    if (permutation) permutation->push_back({pv, qv});
+    if (!permOnly) out.push_back({pv, qv});
   }
   return out;
 }
@@ -317,7 +808,7 @@ inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vecto
       d[q] = x[(size_t)i * 3 + (size_t)q] - x[(size_t)j * 3 + (size_t)q]; dp += d[q] * d[q];
       const double e = xt[(size_t)i * 3 + (size_t)q] - xt[(size_t)j * 3 + (size_t)q]; dt += e * e;
     }
-    dp = sqrt(dp); dt = sqrt(dt);
+    dp = detail::sqrtNonNeg(dp); dt = detail::sqrtNonNeg(dt);
     const double e = dp - dt;
     v.mean += e * e / live;
     if (dx && dp > 0)
@@ -346,29 +837,26 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   F.centre.assign((size_t)std::max(0, n), -1);
   if (n <= 0) return F;
 
-  // Build CSR reference-space -> existing atom slots only when at least one atomized token is present.
-  bool anyAtomized = false;
-  for (int t = 0; t < n; ++t) if (L.atomized[t]) { anyAtomized = true; break; }
-
+  // Build CSR reference-space -> finite existing atom slots only for reference spaces actually queried by atomized tokens.
   detail::FlatIntMap uidMap;
-  std::vector<int> uidStart, uidCount, spaceAtoms;
-  if (anyAtomized) {
-    const size_t A = L.atoms();
-    uidMap.init((size_t)std::max(16, n));
-    int lastU = 0, lastId = -1;
-    std::vector<int> slotUidId(A, -1);
-    int totalEx = 0;
-    for (size_t i = 0; i < A; ++i) {
-      if (!L.exists[i]) continue;
-      ++totalEx;
-      const int u = uid[i];
-      int id;
-      if (lastId >= 0 && u == lastU) {
-        id = lastId;
-      } else {
-        if ((uidCount.size() + 1) * 2 >= uidMap.slots.size()) {
+  std::vector<int> uidStart, uidTotalCount, uidFinCount, spaceAtoms;
+  std::vector<double> spaceX, spaceY, spaceZ;
+  auto finitePos = [&](size_t i) noexcept {
+    const float* p = refPos + i * 3;
+    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+  };
+  {
+    int atomizedCnt = 0;
+    for (int t = 0; t < n; ++t) if (L.atomized[t] && L.start[t] >= 0) ++atomizedCnt;
+    if (atomizedCnt > 0) {
+      uidMap.init((size_t)std::max(16, atomizedCnt));
+      for (int t = 0; t < n; ++t) {
+        if (!L.atomized[t]) continue;
+        const int b = L.start[t];
+        if (b < 0) continue;
+        if ((uidTotalCount.size() + 1) * 2 >= uidMap.slots.size()) {
           detail::FlatIntMap grown;
-          grown.init((uidCount.size() + 1) * 2);
+          grown.init((uidTotalCount.size() + 1) * 2);
           for (uint64_t s : uidMap.slots) {
             if (s != 0ull) {
               bool ins = false;
@@ -378,23 +866,51 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
           uidMap = std::move(grown);
         }
         bool ins = false;
-        id = uidMap.findOrInsert(u, (int)uidCount.size(), ins);
-        if (ins) uidCount.push_back(0);
-        lastU = u;
-        lastId = id;
+        uidMap.findOrInsert(uid[b], (int)uidTotalCount.size(), ins);
+        if (ins) { uidTotalCount.push_back(0); uidFinCount.push_back(0); }
       }
-      ++uidCount[(size_t)id];
-      slotUidId[i] = id;
-    }
-    const size_t nU = uidCount.size();
-    uidStart.resize(nU, 0);
-    std::vector<int> uidWrite(nU, 0);
-    int off = 0;
-    for (size_t u = 0; u < nU; ++u) { uidStart[u] = uidWrite[u] = off; off += uidCount[u]; }
-    spaceAtoms.resize((size_t)totalEx);
-    for (size_t i = 0; i < A; ++i) {
-      const int id = slotUidId[i];
-      if (id >= 0) spaceAtoms[(size_t)uidWrite[(size_t)id]++] = (int)i;
+      const size_t A = L.atoms();
+      std::vector<int> matchedSlots;
+      std::vector<int> matchedIds;
+      matchedSlots.reserve((size_t)atomizedCnt * 2);
+      matchedIds.reserve((size_t)atomizedCnt * 2);
+      int lastU = 0, lastId = -2;
+      for (size_t i = 0; i < A; ++i) {
+        if (!L.exists[i]) continue;
+        const int u = uid[i];
+        int id;
+        if (lastId != -2 && u == lastU) {
+          id = lastId;
+        } else {
+          id = uidMap.find(u);
+          lastU = u;
+          lastId = id;
+        }
+        if (id < 0) continue;
+        ++uidTotalCount[(size_t)id];
+        if (finitePos(i)) {
+          ++uidFinCount[(size_t)id];
+          matchedSlots.push_back((int)i);
+          matchedIds.push_back(id);
+        }
+      }
+      const size_t nU = uidFinCount.size();
+      uidStart.resize(nU, 0);
+      std::vector<int> uidWrite(nU, 0);
+      int off = 0;
+      for (size_t u = 0; u < nU; ++u) { uidStart[u] = uidWrite[u] = off; off += uidFinCount[u]; }
+      spaceAtoms.resize((size_t)off);
+      spaceX.resize((size_t)off);
+      spaceY.resize((size_t)off);
+      spaceZ.resize((size_t)off);
+      for (size_t m = 0; m < matchedSlots.size(); ++m) {
+        const int slot = matchedSlots[m];
+        const int dst = uidWrite[(size_t)matchedIds[m]]++;
+        spaceAtoms[(size_t)dst] = slot;
+        spaceX[(size_t)dst] = (double)refPos[(size_t)slot * 3];
+        spaceY[(size_t)dst] = (double)refPos[(size_t)slot * 3 + 1];
+        spaceZ[(size_t)dst] = (double)refPos[(size_t)slot * 3 + 2];
+      }
     }
   }
 
@@ -404,12 +920,6 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   constexpr uint32_t kC1p = detail::packLit4("C1'");
   constexpr uint32_t kC3p = detail::packLit4("C3'");
   constexpr uint32_t kC4p = detail::packLit4("C4'");
-
-  // Keep NaNs out of the distance ordering. A finite masked neighbour still vetoes the frame below.
-  auto finitePos = [&](size_t i) noexcept {
-    const float* p = refPos + i * 3;
-    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
-  };
 
   for (int t = 0; t < n; ++t) {
     if (!L.atomized[t]) {
@@ -427,6 +937,7 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
         if (s0 < 0 && u == w0) s0 = (int)i;
         if (s1 < 0 && u == w1) s1 = (int)i;
         if (s2 < 0 && u == w2) s2 = (int)i;
+        if (s0 >= 0 && s1 >= 0 && s2 >= 0) break;
       }
       F.centre[t] = prot ? s1 : s0;  // CA for protein, C1' for nucleotide
       if (s0 >= 0 && s1 >= 0 && s2 >= 0) {
@@ -441,30 +952,31 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
     if (b < 0) continue;
     F.f[t] = {-1, b, -1};
     const int uidId = uidMap.find(uid[b]);
-    if (uidId < 0 || uidCount[(size_t)uidId] < 3 || !finitePos((size_t)b)) continue;
+    if (uidId < 0 || uidTotalCount[(size_t)uidId] < 3 || !finitePos((size_t)b)) continue;
+    const int otherFin = uidFinCount[(size_t)uidId] - (L.exists[(size_t)b] ? 1 : 0);
+    if (otherFin < 2) continue;
 
     // (the KD-tree's two nearest distinct neighbours to b's reference position)
     // Zero-allocation O(|g|) top-2 (s2, i) selection matching std::partial_sort on (double, int) pairs.
-    std::pair<double, int> top0{std::numeric_limits<double>::infinity(), INT32_MAX};
-    std::pair<double, int> top1 = top0;
-    int finCnt = 0;
-    const int gBeg = uidStart[(size_t)uidId], gEnd = gBeg + uidCount[(size_t)uidId];
+    double top0D = std::numeric_limits<double>::infinity(), top1D = top0D;
+    int top0I = INT32_MAX, top1I = INT32_MAX;
+    const int gBeg = uidStart[(size_t)uidId], gEnd = gBeg + uidFinCount[(size_t)uidId];
     const double bx = (double)refPos[(size_t)b * 3], by = (double)refPos[(size_t)b * 3 + 1], bz = (double)refPos[(size_t)b * 3 + 2];
     for (int p = gBeg; p < gEnd; ++p) {
       const int i = spaceAtoms[(size_t)p];
-      if (i == b || !finitePos((size_t)i)) continue;
-      ++finCnt;
-      const double ev[3] = {(double)refPos[(size_t)i * 3] - bx,
-                            (double)refPos[(size_t)i * 3 + 1] - by,
-                            (double)refPos[(size_t)i * 3 + 2] - bz};
-      double s2 = 0;
-      for (int q = 0; q < 3; ++q) s2 += ev[q] * ev[q];
-      const std::pair<double, int> cur{s2, i};
-      if (cur < top0) { top1 = top0; top0 = cur; }
-      else if (cur < top1) { top1 = cur; }
+      if (i == b) continue;
+      // Preserve exact stock accumulation order (s2 = 0; for q=0..2: s2 += d[q]*d[q]) under FMA contraction.
+      const double dd[3] = {spaceX[(size_t)p] - bx, spaceY[(size_t)p] - by, spaceZ[(size_t)p] - bz};
+      double s2 = 0.0;
+      for (int q = 0; q < 3; ++q) s2 += dd[q] * dd[q];
+      if (s2 < top0D || (s2 == top0D && i < top0I)) {
+        top1D = top0D; top1I = top0I;
+        top0D = s2; top0I = i;
+      } else if (s2 < top1D || (s2 == top1D && i < top1I)) {
+        top1D = s2; top1I = i;
+      }
     }
-    if (finCnt < 2) continue;
-    const std::array<int, 3> fr = {top0.second, b, top1.second};
+    const std::array<int, 3> fr = {top0I, b, top1I};
     F.f[t] = fr;
     if (!(refMask[fr[0]] > 0 && refMask[fr[1]] > 0 && refMask[fr[2]] > 0)) continue;
     double u[3], v[3], uu = 0, vv = 0, uv = 0;
@@ -473,8 +985,9 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
       v[q] = (double)refPos[(size_t)fr[2] * 3 + (size_t)q] - refPos[(size_t)fr[1] * 3 + (size_t)q];
       uu += u[q] * u[q]; vv += v[q] * v[q]; uv += u[q] * v[q];
     }
-    if (std::sqrt(uu) < 1e-8 || std::sqrt(vv) < 1e-8) continue;
-    const double th = std::acos(std::max(-1.0, std::min(1.0, uv / (std::sqrt(uu) * std::sqrt(vv))))) * 180 / M_PI;
+    const double nu = detail::sqrtNonNeg(uu), nv = detail::sqrtNonNeg(vv);
+    if (nu < 1e-8 || nv < 1e-8) continue;
+    const double th = std::acos(std::max(-1.0, std::min(1.0, uv / (nu * nv)))) * 180 / M_PI;
     if (th <= 25 || th >= 155) continue;
     F.has[t] = 1;
   }
@@ -526,38 +1039,72 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   }
 
   const double sc = scale / den;
+  const double invStep = (double)K / 32.0;
+  const double b1 = bound2[1], bLast = bound2[(size_t)K - 1u];
+  const double* const b2p = bound2.data();
   auto evalRow = [&](size_t u, double* ceRow, double* sumPtr) {
     const int i = fiIdx[u];
     // Hoist frame i's orthonormal basis out of the inner j loop (exact IEEE-754 operations of of3::inFrame).
     const auto bp = detail::Of3FrameBasis::make(x, F.f[(size_t)i]);
     const auto bt = detail::Of3FrameBasis::make(xt, F.f[(size_t)i]);
+    const size_t rowBase = (size_t)i * (size_t)n;
     for (size_t v = 0; v < Mj; ++v) {
       const int j = tjIdx[v];
       double a[3], b[3];
       bp.apply(&tXp[v * 3], a);
       bt.apply(&tXt[v * 3], b);
       const double e2 = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
-      int bin = std::isnan(e2) ? 0 : (int)(std::lower_bound(bound2.begin(), bound2.end(), e2) - bound2.begin());
-      bin = std::min(std::max(bin, 1), K) - 1;
-      const size_t ij = (size_t)i * (size_t)n + (size_t)j;
+      int bin;
+      if (std::isnan(e2) || e2 <= b1) {
+        bin = 0;
+      } else if (e2 > bLast) {
+        bin = K - 1;
+      } else {
+        int bb = (int)(detail::sqrtNonNeg(e2) * invStep);
+        if (bb < 1) bb = 1;
+        else if (bb > K - 1) bb = K - 1;
+        while (bb < K && e2 > b2p[bb]) ++bb;
+        while (bb > 1 && !(e2 > b2p[bb - 1])) --bb;
+        bin = bb - 1;
+      }
+      const size_t ij = rowBase + (size_t)j;
       const double ce = detail::crossEntropyFast(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       if (ceRow) ceRow[v] = ce;
       else *sumPtr += ce;
     }
   };
 
-  if (Mi < 16) {
+  const size_t pairs = Mi * Mj;
+  const int maxT = detail::availCpus();
+  const int T = (Mi < 16 || pairs < 2048) ? 1 : std::min<int>(maxT, (int)std::min<size_t>(Mi, pairs / 1024));
+  if (T <= 1) {
     double sum = 0;
     for (size_t u = 0; u < Mi; ++u) evalRow(u, nullptr, &sum);
     return sum / den;
   }
 
-  std::vector<double> ceBuf(Mi * Mj);
-  of3::parallelLossRows(Mi, [&](size_t u0, size_t u1) {
-    for (size_t u = u0; u < u1; ++u) evalRow(u, ceBuf.data() + u * Mj, nullptr);
+  thread_local std::vector<double> ceScratch;
+  std::vector<double> ceLocal;
+  double* ceData = nullptr;
+  if (pairs <= (4u << 20)) {
+    if (ceScratch.size() < pairs) ceScratch.resize(pairs);
+    ceData = ceScratch.data();
+  } else {
+    ceLocal.resize(pairs);
+    ceData = ceLocal.data();
+  }
+  const size_t chunk = std::max<size_t>(1, std::min<size_t>(8, Mi / ((size_t)T * 4u + 1u)));
+  std::atomic<size_t> nextRow{0};
+  of3::runLossParts(T, [&](int) {
+    while (true) {
+      const size_t u0 = nextRow.fetch_add(chunk, std::memory_order_relaxed);
+      if (u0 >= Mi) break;
+      const size_t u1 = std::min(u0 + chunk, Mi);
+      for (size_t u = u0; u < u1; ++u) evalRow(u, ceData + u * Mj, nullptr);
+    }
   });
   double sum = 0;
-  for (size_t uv = 0; uv < Mi * Mj; ++uv) sum += ceBuf[uv];
+  for (size_t uv = 0; uv < pairs; ++uv) sum += ceData[uv];
   return sum / den;
 }
 

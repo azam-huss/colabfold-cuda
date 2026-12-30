@@ -110,6 +110,17 @@ static inline uint32_t packSlotName4(const int* names4, int& lenOut) noexcept {
   return u;
 }
 
+static inline void evalLddt4(double del, double& eOut, double& deOut) noexcept {
+  double e = 0.0, de = 0.0;
+  for (double c : {0.5, 1.0, 2.0, 4.0}) {
+    const double s = 1.0 / (1.0 + std::exp(-(c - del)));
+    e += s / 4.0;
+    de -= s * (1.0 - s) / 4.0;
+  }
+  eOut = e;
+  deOut = de;
+}
+
 static inline uint64_t hashVoxel(int64_t x, int64_t y, int64_t z) noexcept {
   uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ull;
   h ^= (uint64_t)y * 0xbf58476d1ce4e5b9ull;
@@ -325,6 +336,13 @@ inline bool finiteXYZ(const std::vector<double>& xyz, int atom) {
 inline double dist(const std::vector<double>& x, size_t a, size_t b) {
   double d2 = 0; for (int p = 0; p < 3; ++p) { double e = x[a * 3 + p] - x[b * 3 + p]; d2 += e * e; } return std::sqrt(EPS + d2);
 }
+// Match dist()'s rolled 3-term sum so -O2 -mfma and -O3 -march=native agree bit-for-bit with dist().
+inline double distSq3(double e0, double e1, double e2) {
+  const double e[3] = {e0, e1, e2};
+  double d2 = 0;
+  for (int p = 0; p < 3; ++p) d2 += e[p] * e[p];
+  return d2;
+}
 
 // Algorithm 28: the rotation R and translation t that map `a` onto `b` (weights w), by Horn's quaternion method
 inline void weightedAlign(const std::vector<double>& a, const std::vector<double>& b, const std::vector<double>& w,
@@ -456,11 +474,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
     auto evalPair = [&](size_t l, size_t mm, double dg, LddtTerm& out) {
       const double dp = dist(x, l, mm), del = std::fabs(dp - dg + sh);
       double e = 0, de = 0;
-      for (double c : {0.5, 1.0, 2.0, 4.0}) {
-        const double s = 1 / (1 + std::exp(-(c - del)));
-        e += s / 4;
-        de -= s * (1 - s) / 4;
-      }
+      detail::evalLddt4(del, e, de);
       out.l = l;
       out.m = mm;
       out.e = e;
@@ -479,8 +493,10 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
           if (a == b) continue;
           const size_t mm = live[b];
           const int tm = tok[b];
+          const double cut = (W.rf3Lddt ? L.nucleotide(std::min(tl, tm)) : nuc) ? 30.0 : 15.0;
+          if (W.rf3Lddt && tl == tm) continue;
           const double dg = dist(xt, l, mm);
-          if (W.rf3Lddt ? tl == tm || !(dg < (L.nucleotide(std::min(tl, tm)) ? 30 : 15)) : !(dg < (nuc ? 30 : 15))) continue;
+          if (!(dg < cut)) continue;
           LddtTerm lt{};
           evalPair(l, mm, dg, lt);
           num += lt.e; den += 1;
@@ -497,6 +513,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
       // Exact 15.0625 A (241/16) CSR 3D voxel grid: +-1 cells cover 15.0 A and +-2 cells cover 30.125 > 30.0 A.
       constexpr double invCell = 16.0 / 241.0;
       struct Vox { int64_t cx, cy, cz; int start, count; };
+      struct CellAtom { double x, y, z; uint32_t b; int tok; };
       size_t hcap = 64;
       while (hcap < M * 2u + 16u) hcap <<= 1;
       const size_t hmask = hcap - 1;
@@ -505,11 +522,14 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
       buckets.reserve(M / 4 + 16);
       std::vector<int> atomBid(M, -1);
 
+      std::vector<double> xtL(M), ytL(M), ztL(M);
       for (size_t b = 0; b < M; ++b) {
         const size_t sl = live[b];
-        const int64_t cx = (int64_t)std::floor(xt[sl * 3] * invCell);
-        const int64_t cy = (int64_t)std::floor(xt[sl * 3 + 1] * invCell);
-        const int64_t cz = (int64_t)std::floor(xt[sl * 3 + 2] * invCell);
+        const double bx = xt[sl * 3], by = xt[sl * 3 + 1], bz = xt[sl * 3 + 2];
+        xtL[b] = bx; ytL[b] = by; ztL[b] = bz;
+        const int64_t cx = (int64_t)std::floor(bx * invCell);
+        const int64_t cy = (int64_t)std::floor(by * invCell);
+        const int64_t cz = (int64_t)std::floor(bz * invCell);
         size_t pos = (size_t)detail::hashVoxel(cx, cy, cz) & hmask;
         while (true) {
           const uint32_t slot = htab[pos];
@@ -531,24 +551,31 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
       }
       int totalAtoms = 0;
       for (auto& bk : buckets) { bk.start = totalAtoms; totalAtoms += bk.count; bk.count = 0; }
-      std::vector<uint32_t> cellAtoms((size_t)totalAtoms);
+      std::vector<CellAtom> cellAtoms((size_t)totalAtoms);
       for (size_t b = 0; b < M; ++b) {
         auto& bk = buckets[(size_t)atomBid[b]];
-        cellAtoms[(size_t)(bk.start + bk.count++)] = (uint32_t)b;
+        cellAtoms[(size_t)(bk.start + bk.count++)] = {xtL[b], ytL[b], ztL[b], (uint32_t)b, tok[b]};
       }
 
-      // parallelChunks sets usedT once. Size for its cap so a second hardware hint cannot disagree.
-      std::vector<std::vector<LddtTerm>> chunkTerms((size_t)LOSS_THREADS);
+      // Store compact grad records only when dx is requested and per-pair e so num sums in exact baseline order.
+      struct LddtGrad { uint32_t a, b; double g; };
+      std::vector<std::vector<double>> chunkEs((size_t)LOSS_THREADS);
+      std::vector<std::vector<LddtGrad>> chunkGrads((size_t)LOSS_THREADS);
       int usedT = 0;
+      const bool wantGrad = (dx != nullptr);
       detail::parallelChunks(M, usedT, [&](int tid, size_t a0, size_t a1) {
-        auto& out = chunkTerms[(size_t)tid];
-        out.reserve((a1 - a0) * 48);
+        auto& es = chunkEs[(size_t)tid];
+        auto& out = chunkGrads[(size_t)tid];
+        es.reserve((a1 - a0) * 48);
+        if (wantGrad) out.reserve((a1 - a0) * 48);
         std::vector<std::pair<uint32_t, double>> hits;
         hits.reserve(256);
         for (size_t a = a0; a < a1; ++a) {
           const size_t l = live[a];
           const int tl = tok[a];
-          const bool can30 = isNuc[a] || (W.rf3Lddt && firstNucTok < tl);
+          const double ax = xtL[a], ay = ytL[a], az = ztL[a];
+          const bool nucA = isNuc[a] != 0;
+          const bool can30 = nucA || (W.rf3Lddt && firstNucTok < tl);
           const int64_t rad = can30 ? 2 : 1;
           const int64_t cx = buckets[(size_t)atomBid[a]].cx;
           const int64_t cy = buckets[(size_t)atomBid[a]].cy;
@@ -566,14 +593,15 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
                   if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
                     const int end = bk.start + bk.count;
                     for (int p = bk.start; p < end; ++p) {
-                      const uint32_t b = cellAtoms[(size_t)p];
-                      if (b == (uint32_t)a) continue;
-                      const int tm = tok[b];
-                      if (W.rf3Lddt && tl == tm) continue;
-                      const double cut = (W.rf3Lddt ? L.nucleotide(std::min(tl, tm)) : (isNuc[a] != 0)) ? 30.0 : 15.0;
-                      const size_t mm = live[b];
-                      const double dg = dist(xt, l, mm);
-                      if (dg < cut) hits.push_back({b, dg});
+                      const CellAtom& ca = cellAtoms[(size_t)p];
+                      if (ca.b == (uint32_t)a) continue;
+                      if (W.rf3Lddt && tl == ca.tok) continue;
+                      const double cut = (W.rf3Lddt ? L.nucleotide(std::min(tl, ca.tok)) : nucA) ? 30.0 : 15.0;
+                      const double d2 = distSq3(ax - ca.x, ay - ca.y, az - ca.z);
+                      const double g2 = EPS + d2;
+                      if (!(g2 < cut * cut)) continue;
+                      const double dg = std::sqrt(g2);
+                      if (dg < cut) hits.push_back({ca.b, dg});
                     }
                     break;
                   }
@@ -584,30 +612,32 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
           }
           if (hits.empty()) continue;
           std::sort(hits.begin(), hits.end(), [](const auto& p, const auto& q) { return p.first < q.first; });
-          const size_t base = out.size();
-          out.resize(base + hits.size());
+          const size_t base = es.size();
+          es.resize(base + hits.size());
+          if (wantGrad) out.resize(base + hits.size());
           for (size_t h = 0; h < hits.size(); ++h) {
-            evalPair(l, live[hits[h].first], hits[h].second, out[base + h]);
+            LddtTerm lt{};
+            evalPair(l, live[hits[h].first], hits[h].second, lt);
+            es[base + h] = lt.e;
+            if (wantGrad) out[base + h] = {(uint32_t)a, hits[h].first, lt.g};
           }
         }
       });
 
       double num = 0, den = 0;
       for (int tid = 0; tid < usedT; ++tid) {
-        for (const auto& lt : chunkTerms[(size_t)tid]) {
-          num += lt.e;
-          den += 1;
-        }
+        for (double e : chunkEs[(size_t)tid]) { num += e; den += 1; }
       }
       const double denEps = den + EPS;
       D.lddt = 1 - num / denEps;
       if (dx) {
         for (int tid = 0; tid < usedT; ++tid) {
-          for (const auto& lt : chunkTerms[(size_t)tid]) {
+          for (const auto& lt : chunkGrads[(size_t)tid]) {
+            const size_t ll = live[lt.a] * 3, mm = live[lt.b] * 3;
             for (int p = 0; p < 3; ++p) {
-              const double g = -scale * W.lddt * lt.g * (x[lt.l * 3 + (size_t)p] - x[lt.m * 3 + (size_t)p]) / denEps;
-              (*dx)[lt.l * 3 + (size_t)p] += g;
-              (*dx)[lt.m * 3 + (size_t)p] -= g;
+              const double g = -scale * W.lddt * lt.g * (x[ll + (size_t)p] - x[mm + (size_t)p]) / denEps;
+              (*dx)[ll + (size_t)p] += g;
+              (*dx)[mm + (size_t)p] -= g;
             }
           }
         }
@@ -652,16 +682,18 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
   // Separate 27-cell (+-1) CSR grids for 15 A non-nucleotide targets (15.0625 A = 241/16) and 30 A nucleotide targets
   // (30.125 A = 241/8) avoid scanning 125 (+-2) cells when mixed protein/nucleotide complexes are evaluated.
   struct SubGrid {
-    double invCell = 1.0, cut = 15.0;
+    double invCell = 1.0, cut = 15.0, cutSq = 225.0;
     size_t hmask = 0;
     struct Vox { int64_t cx, cy, cz; int start, count; };
+    struct CellPt { double x, y, z; size_t idx; };
     std::vector<uint32_t> htab;
     std::vector<Vox> buckets;
-    std::vector<size_t> cellAtoms;
+    std::vector<CellPt> cellAtoms;
 
     void build(const std::vector<size_t>& src, const std::vector<double>& xt, double invC, double cutVal) {
       invCell = invC;
       cut = cutVal;
+      cutSq = cutVal * cutVal;
       const size_t N = src.size();
       if (N == 0) return;
       size_t hcap = 64;
@@ -695,17 +727,19 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
       for (auto& bk : buckets) { bk.start = tot; tot += bk.count; bk.count = 0; }
       cellAtoms.resize((size_t)tot);
       for (size_t i = 0; i < N; ++i) {
+        const size_t m = src[i];
         auto& bk = buckets[(size_t)bid[i]];
-        cellAtoms[(size_t)(bk.start + bk.count++)] = src[i];
+        cellAtoms[(size_t)(bk.start + bk.count++)] = {xt[m * 3], xt[m * 3 + 1], xt[m * 3 + 2], m};
       }
     }
 
     inline void query(size_t l, const std::vector<double>& x, const std::vector<double>& xt,
                       uint64_t& q4, uint64_t& cnt) const noexcept {
       if (cellAtoms.empty()) return;
-      const int64_t cx = (int64_t)std::floor(xt[l * 3] * invCell);
-      const int64_t cy = (int64_t)std::floor(xt[l * 3 + 1] * invCell);
-      const int64_t cz = (int64_t)std::floor(xt[l * 3 + 2] * invCell);
+      const double lx = xt[l * 3], ly = xt[l * 3 + 1], lz = xt[l * 3 + 2];
+      const int64_t cx = (int64_t)std::floor(lx * invCell);
+      const int64_t cy = (int64_t)std::floor(ly * invCell);
+      const int64_t cz = (int64_t)std::floor(lz * invCell);
       for (int64_t dxi = -1; dxi <= 1; ++dxi) {
         for (int64_t dyi = -1; dyi <= 1; ++dyi) {
           for (int64_t dzi = -1; dzi <= 1; ++dzi) {
@@ -718,11 +752,14 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
               if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
                 const int end = bk.start + bk.count;
                 for (int p = bk.start; p < end; ++p) {
-                  const size_t m = cellAtoms[(size_t)p];
-                  if (m == l) continue;
-                  const double dg = dist(xt, l, m);
+                  const CellPt& cp = cellAtoms[(size_t)p];
+                  if (cp.idx == l) continue;
+                  const double d2 = distSq3(lx - cp.x, ly - cp.y, lz - cp.z);
+                  const double g2 = EPS + d2;
+                  if (!(g2 < cutSq)) continue;
+                  const double dg = std::sqrt(g2);
                   if (!(dg < cut)) continue;
-                  const double d = std::fabs(dist(x, l, m) - dg);
+                  const double d = std::fabs(dist(x, l, cp.idx) - dg);
                   q4 += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
                   ++cnt;
                 }
@@ -768,28 +805,36 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
 // cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
 template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
   if (K <= 0 || bin < 0 || bin >= K) return 0;
-  double mx = (double)lg[0]; for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  double mx = (double)lg[0];
+  for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
   // Keep the other bins separate: when the target dominates, z can round to 1 and p_target - 1 to 0.
-  if (g && K <= 128) {
-    double ex[128];
+  if (K <= 128) {
+    alignas(64) double ex[128];
+    const double target = (double)lg[bin] - mx;
     double other = 0;
-    for (int k = 0; k < K; ++k) {
-      if (k != bin) {
-        const double e = std::exp((double)lg[k] - mx);
-        ex[k] = e;
-        other += e;
-      }
+    for (int k = 0; k < bin; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
     }
-    const double target = (double)lg[bin] - mx, z = std::exp(target) + other;
-    for (int k = 0; k < K; ++k)
-      g[k] += scale * ((k == bin ? -other : ex[k]) / z);
+    for (int k = bin + 1; k < K; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
+    }
+    if (target != 0) ex[bin] = std::exp(target);
+    const double z = (target == 0 ? 1.0 : ex[bin]) + other;
+    if (g) {
+      // Store -other in ex[bin] before the branchless loop: preserves cancellation precision
+      // and avoids compilers rewriting g[bin] + scale * (-other / z) to g[bin] - scale * (other / z) in RU/RD.
+      ex[bin] = -other;
+      for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
+    }
     return target == 0 ? std::log1p(other) : std::log(z) - target;
   }
   double other = 0;
-  for (int k = 0; k < K; ++k) if (k != bin) other += std::exp(lg[k] - mx);
-  const double target = lg[bin] - mx, z = std::exp(target) + other;
+  for (int k = 0; k < K; ++k) if (k != bin) other += std::exp((double)lg[k] - mx);
+  const double target = (double)lg[bin] - mx, z = std::exp(target) + other;
   if (g) for (int k = 0; k < K; ++k)
-    g[k] += scale * ((k == bin ? -other : std::exp(lg[k] - mx)) / z);
+    g[k] += scale * ((k == bin ? -other : std::exp((double)lg[k] - mx)) / z);
   return target == 0 ? std::log1p(other) : std::log(z) - target;
 }
 // the nearest of K bin centres lo + (k + 1/2) (hi - lo) / K (binned_one_hot)
@@ -840,6 +885,12 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
   for (int t = 0; t < L.n; ++t) if (ok[t]) okJ.push_back(t);
   const double cnt = (double)okJ.size() * (double)okJ.size();
   if (cnt == 0) return 0;
+  const size_t nOk = okJ.size();
+  std::vector<double> rxt0(nOk), rxt1(nOk), rxt2(nOk);
+  for (size_t q = 0; q < nOk; ++q) {
+    const size_t rjj = (size_t)ri[okJ[q]] * 3;
+    rxt0[q] = xt[rjj]; rxt1[q] = xt[rjj + 1]; rxt2[q] = xt[rjj + 2];
+  }
   const double sc = scale / den32(cnt);
   const double sum = rowsInParallel((size_t)L.n, [&](size_t i0, size_t i1) {
     double part = 0;
@@ -847,12 +898,13 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
       if (!ok[i]) continue;
       const size_t rii = (size_t)ri[i] * 3;
       const double xi0 = xt[rii], xi1 = xt[rii + 1], xi2 = xt[rii + 2];
-      for (int j : okJ) {
-        const size_t rjj = (size_t)ri[j] * 3;
-        const double e0 = xi0 - xt[rjj], e1 = xi1 - xt[rjj + 1], e2 = xi2 - xt[rjj + 2];
-        const int bin = nearestBin(std::sqrt(e0 * e0 + e1 * e1 + e2 * e2), 2, 22, K);
+      const size_t rowBase = (size_t)i * (size_t)L.n;
+      for (size_t q = 0; q < nOk; ++q) {
+        const double e0 = xi0 - rxt0[q], e1 = xi1 - rxt1[q], e2 = xi2 - rxt2[q];
+        const double d2 = e0 * e0 + e1 * e1 + e2 * e2;
+        const int bin = nearestBin(std::sqrt(d2), 2, 22, K);
         if (bin < 0) continue;
-        const size_t ij = (size_t)i * (size_t)L.n + (size_t)j;
+        const size_t ij = rowBase + (size_t)okJ[q];
         part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
@@ -917,16 +969,18 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
   }
 
   struct RefSubGrid {
-    double invCell = 1.0, cut = 15.0;
+    double invCell = 1.0, cut = 15.0, cutSq = 225.0;
     size_t hmask = 0;
     struct Vox { int64_t cx, cy, cz; int start, count; };
+    struct CellPt { double x, y, z; size_t idx; };
     std::vector<uint32_t> htab;
     std::vector<Vox> buckets;
-    std::vector<size_t> cellRefs;
+    std::vector<CellPt> cellRefs;
 
     void build(const std::vector<size_t>& src, const std::vector<double>& xt, double invC, double cutVal) {
       invCell = invC;
       cut = cutVal;
+      cutSq = cutVal * cutVal;
       const size_t N = src.size();
       if (N == 0) return;
       size_t hcap = 64;
@@ -960,17 +1014,19 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
       for (auto& bk : buckets) { bk.start = tot; tot += bk.count; bk.count = 0; }
       cellRefs.resize((size_t)tot);
       for (size_t i = 0; i < N; ++i) {
+        const size_t mm = src[i];
         auto& bk = buckets[(size_t)bid[i]];
-        cellRefs[(size_t)(bk.start + bk.count++)] = src[i];
+        cellRefs[(size_t)(bk.start + bk.count++)] = {xt[mm * 3], xt[mm * 3 + 1], xt[mm * 3 + 2], mm};
       }
     }
 
     inline void query(size_t l, const std::vector<double>& x, const std::vector<double>& xt,
                       uint64_t& q4, uint64_t& cnt) const noexcept {
       if (cellRefs.empty()) return;
-      const int64_t cx = (int64_t)std::floor(xt[l * 3] * invCell);
-      const int64_t cy = (int64_t)std::floor(xt[l * 3 + 1] * invCell);
-      const int64_t cz = (int64_t)std::floor(xt[l * 3 + 2] * invCell);
+      const double lx = xt[l * 3], ly = xt[l * 3 + 1], lz = xt[l * 3 + 2];
+      const int64_t cx = (int64_t)std::floor(lx * invCell);
+      const int64_t cy = (int64_t)std::floor(ly * invCell);
+      const int64_t cz = (int64_t)std::floor(lz * invCell);
       for (int64_t dxi = -1; dxi <= 1; ++dxi) {
         for (int64_t dyi = -1; dyi <= 1; ++dyi) {
           for (int64_t dzi = -1; dzi <= 1; ++dzi) {
@@ -983,11 +1039,14 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
               if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
                 const int end = bk.start + bk.count;
                 for (int p = bk.start; p < end; ++p) {
-                  const size_t mm = cellRefs[(size_t)p];
-                  if (mm == l) continue;
-                  const double dg = dist(xt, l, mm);
+                  const CellPt& cp = cellRefs[(size_t)p];
+                  if (cp.idx == l) continue;
+                  const double d2 = distSq3(lx - cp.x, ly - cp.y, lz - cp.z);
+                  const double g2 = EPS + d2;
+                  if (!(g2 < cutSq)) continue;
+                  const double dg = std::sqrt(g2);
                   if (!(dg < cut)) continue;
-                  const double d = std::fabs(dg - dist(x, l, mm));
+                  const double d = std::fabs(dg - dist(x, l, cp.idx));
                   q4 += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
                   ++cnt;
                 }
@@ -1042,18 +1101,32 @@ template <class R> inline double pdeLoss(const Layout& L, const std::vector<doub
   }
   const double cnt = (double)okJ.size() * (double)okJ.size();
   if (cnt == 0) return 0;
+  const size_t nOk = okJ.size();
+  std::vector<double> rx0(nOk), rx1(nOk), rx2(nOk), rxt0(nOk), rxt1(nOk), rxt2(nOk);
+  for (size_t q = 0; q < nOk; ++q) {
+    const size_t rjj = (size_t)ri[okJ[q]] * 3;
+    rx0[q] = x[rjj]; rx1[q] = x[rjj + 1]; rx2[q] = x[rjj + 2];
+    rxt0[q] = xt[rjj]; rxt1[q] = xt[rjj + 1]; rxt2[q] = xt[rjj + 2];
+  }
   const double sc = scale / den32(cnt);
   const double sum = rowsInParallel((size_t)L.n, [&](size_t i0, size_t i1) {
     double part = 0;
     for (int i = (int)i0; i < (int)i1; ++i) {
       if (!ok[i]) continue;
-      const size_t rii = (size_t)ri[i];
-      for (int j : okJ) {
-        const size_t rjj = (size_t)ri[j];
-        const double e = std::fabs(dist(x, rii, rjj) - dist(xt, rii, rjj));
-        const int bin = nearestBin(e, 0, 32, K);
+      const size_t rii = (size_t)ri[i] * 3;
+      const double xi0 = x[rii], xi1 = x[rii + 1], xi2 = x[rii + 2];
+      const double ti0 = xt[rii], ti1 = xt[rii + 1], ti2 = xt[rii + 2];
+      const size_t rowBase = (size_t)i * (size_t)L.n;
+      for (size_t q = 0; q < nOk; ++q) {
+        const double px0 = xi0 - rx0[q], px1 = xi1 - rx1[q], px2 = xi2 - rx2[q];
+        const double tx0 = ti0 - rxt0[q], tx1 = ti1 - rxt1[q], tx2 = ti2 - rxt2[q];
+        const double pd2 = distSq3(px0, px1, px2);
+        const double td2 = distSq3(tx0, tx1, tx2);
+        const double dp = std::sqrt(EPS + pd2);
+        const double dg = std::sqrt(EPS + td2);
+        const int bin = nearestBin(std::fabs(dp - dg), 0, 32, K);
         if (bin < 0) continue;
-        const size_t ij = (size_t)i * (size_t)L.n + (size_t)j;
+        const size_t ij = rowBase + (size_t)okJ[q];
         part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
@@ -1176,6 +1249,13 @@ template <class R> inline double paeLoss(const Layout& L, const std::vector<doub
   }
   const double cnt = (double)nValidI * (double)okJ.size();
   if (cnt == 0) return 0;
+  const size_t nOk = okJ.size();
+  std::vector<double> rpx0(nOk), rpx1(nOk), rpx2(nOk), rgx0(nOk), rgx1(nOk), rgx2(nOk);
+  for (size_t q = 0; q < nOk; ++q) {
+    const size_t pp = (size_t)rp[(size_t)okJ[q]] * 3, gg = (size_t)rg[(size_t)okJ[q]] * 3;
+    rpx0[q] = x[pp]; rpx1[q] = x[pp + 1]; rpx2[q] = x[pp + 2];
+    rgx0[q] = xt[gg]; rgx1[q] = xt[gg + 1]; rgx2[q] = xt[gg + 2];
+  }
   const double sc = scale / (cnt + EPS);
   const double sum = rowsInParallel((size_t)L.n, [&](size_t i0, size_t i1) {
     double part = 0;
@@ -1184,14 +1264,17 @@ template <class R> inline double paeLoss(const Layout& L, const std::vector<doub
       // Hoist frame i's orthonormal bases once per row instead of recomputing 4 sqrts + 12 divs per target j.
       const auto bp = detail::FrameBasis::make(x, fp[(size_t)i]);
       const auto bg = detail::FrameBasis::make(xt, fg[(size_t)i]);
-      for (int j : okJ) {
+      const size_t rowBase = (size_t)i * (size_t)L.n;
+      for (size_t q = 0; q < nOk; ++q) {
+        const double p[3] = {rpx0[q], rpx1[q], rpx2[q]};
+        const double tpt[3] = {rgx0[q], rgx1[q], rgx2[q]};
         double a[3], b[3];
-        bp.apply(&x[(size_t)rp[(size_t)j] * 3], a);
-        bg.apply(&xt[(size_t)rg[(size_t)j] * 3], b);
+        bp.apply(p, a);
+        bg.apply(tpt, b);
         const double e = std::sqrt(EPS + (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
         const int bin = nearestBin(e, 0, 32, K);
         if (bin < 0) continue;
-        const size_t ij = (size_t)i * (size_t)L.n + (size_t)j;
+        const size_t ij = rowBase + (size_t)okJ[q];
         part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }

@@ -27,6 +27,16 @@ class ServedTests(unittest.TestCase):
             self.assertEqual(got[port][0], ["--sequence=ACD", *own, *dictionary])
             self.assertEqual(got[port][1], ["--seed=1", "--recycles=0", "--samples=5"])
 
+    def test_split_preserves_explicit_ccd_without_appending_default(self):
+        flags = ["--model=m", "--sequence=ACD", "--ccd=/custom/components.cif", "--seed=1"]
+        with tempfile.NamedTemporaryFile() as ccd, mock.patch.object(served, "CCD", ccd.name):
+            for port in served.FEATURISER_TOO:
+                inputs, fold = served.split(flags, port)
+                ccd_flags = [f for f in inputs if f.startswith("--ccd=")]
+                self.assertEqual(ccd_flags, ["--ccd=/custom/components.cif"], port)
+                self.assertNotIn(f"--ccd={ccd.name}", inputs)
+                self.assertEqual(fold, ["--seed=1"])
+
     def test_compare_reports_non_finite_coordinates(self):
         with tempfile.TemporaryDirectory() as tmp:
             cold = os.path.join(tmp, "cold.pdb")

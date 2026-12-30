@@ -32,6 +32,9 @@
 #ifndef LF_OPM_HAD64_I8
 #define LF_OPM_HAD64_I8 0
 #endif
+#ifndef LF_OPM_HAD64_FUSED_OUT
+#define LF_OPM_HAD64_FUSED_OUT 0
+#endif
 #ifndef LF_OPM_HAD64_ROT
 #define LF_OPM_HAD64_ROT 1
 #endif
@@ -39,7 +42,7 @@
 #define LF_OPM_HAD64_SR4 0
 #endif
 #ifndef LF_OPM_HAD64_MIN_S
-#define LF_OPM_HAD64_MIN_S 128
+#define LF_OPM_HAD64_MIN_S 2048
 #endif
 #ifndef LF_OPM_HAD64_MIN_N
 #define LF_OPM_HAD64_MIN_N 256
@@ -503,10 +506,39 @@ inline Plan prepare(const half* L, const half* R, int n, int O, int S, int qlo, 
 #endif
 }
 
-inline void runChunk(Plan& p, int i0, int bi, float down, half* P) {
 #if LF_OPM_HAD64_I8
+// Both output paths consume each tile on STREAM before cuBLAS overwrites it.
+template <class Emit>
+inline void runTiles(Plan& p, int i0, int bi, Emit&& emit) {
   const int32_t ia = 1, ib = 0;
   const int nSub = OPM_BISUB * p.O; // 1024
+  // The previous GEMM computed all 32 rows, even where its output chunk
+  // ended early. Output projection reads P and leaves Pi32 intact. Consume
+  // the overlap before the next GEMM on STREAM, only if it saves a whole
+  // GEMM and thus pays for the prefix rescale without adding a launch.
+  const int overlap = p.tileRow0 + OPM_BISUB - i0;
+  const int needed = (bi - 1) % OPM_BISUB + 1;
+  int j0 = 0;
+  if (overlap >= needed && overlap < OPM_BISUB) {
+    j0 = std::min(bi, overlap);
+    emit(0, j0, OPM_BISUB - overlap);
+  }
+  for (; j0 < bi; j0 += OPM_BISUB) {
+    const int sub = std::min(OPM_BISUB, bi - j0);
+    const int rOff = (i0 + j0) * p.O;
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, p.Mp, nSub, p.Sp, &ia,
+                    p.Rq, CUDA_R_8I, p.Sp,
+                    p.Lq + (size_t)rOff * (size_t)p.Sp, CUDA_R_8I, p.Sp,
+                    &ib, p.Pi32, CUDA_R_32I, p.Mp,
+                    CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    p.tileRow0 = i0 + j0;
+    emit(j0, sub, 0);
+  }
+}
+#endif
+
+inline void runChunk(Plan& p, int i0, int bi, float down, half* P) {
+#if LF_OPM_HAD64_I8
   auto rescale = [&](int j0, int sub, int skip) {
 #if LF_OPM_HAD64_SR4
     const int groups = sub * p.O / 4;
@@ -521,28 +553,7 @@ inline void runChunk(Plan& p, int i0, int bi, float down, half* P) {
         P + (size_t)j0 * p.O * p.M, sub * p.O, p.M, p.Mp, down, p.ovf);
 #endif
   };
-  // The previous GEMM computed all 32 rows, even where its output chunk
-  // ended early. Output projection reads P and leaves Pi32 intact. Consume
-  // the overlap before the next GEMM on STREAM, only if it saves a whole
-  // GEMM and thus pays for the prefix rescale without adding a launch.
-  const int overlap = p.tileRow0 + OPM_BISUB - i0;
-  const int needed = (bi - 1) % OPM_BISUB + 1;
-  int j0 = 0;
-  if (overlap >= needed && overlap < OPM_BISUB) {
-    j0 = std::min(bi, overlap);
-    rescale(0, j0, OPM_BISUB - overlap);
-  }
-  for (; j0 < bi; j0 += OPM_BISUB) {
-    const int sub = std::min(OPM_BISUB, bi - j0);
-    const int rOff = (i0 + j0) * p.O;
-    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, p.Mp, nSub, p.Sp, &ia,
-                    p.Rq, CUDA_R_8I, p.Sp,
-                    p.Lq + (size_t)rOff * (size_t)p.Sp, CUDA_R_8I, p.Sp,
-                    &ib, p.Pi32, CUDA_R_32I, p.Mp,
-                    CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    p.tileRow0 = i0 + j0;
-    rescale(j0, sub, 0);
-  }
+  runTiles(p, i0, bi, rescale);
 #else
   (void)p; (void)i0; (void)bi; (void)down; (void)P;
 #endif

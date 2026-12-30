@@ -7,6 +7,8 @@
 //                        default mode -0.0010 [-0.0050, +0.0023]; --approx -0.0041 [-0.0137, +0.0029], limit -0.02
 //                        It enables Ada sm_89 FP8 Main MSA16 Row Attention, Packed Resident-KV Column
 //                        Attention, and Fused ColOut + MSA Transition (plus standalone fast MSA Transition).
+//   - LF_AF2_MSA_ADA_SM12 (requires LF_AF2_MSA_ADA != 0) selects sm_120a / sm_121a independently:
+//     0 off (default), 1 FP8 without --approx, 2 FP8 including --approx. The FoldBench results above are Ada only.
 //
 // Architecture & safety contract:
 //   - Reuses existing f8m::weight(...) packed E4M3 weights and fatt.qkvg / fatt.o16 scratch (<= 0 extra VRAM).
@@ -14,12 +16,18 @@
 //     Q*K^T uses mma8h on CUDA 12.8+ (matching stock flash8) with automatic mma8f fallback on CUDA 12.4.
 //   - Every E4M3 store is guarded by !(fabsf(v) <= 448.f) (trapping NaN, Inf, and >448 saturation) and
 //     every BF16 store by pre-pack !isfinite + post-pack bf16x2NonFinite, wired into fl90::pvOvfDev().
-//   - Active only on sm_89 when f8m::on() (excludes --no-fp8, --f32, non-sm_89, pvOvf redo, dropout keep,
-//     masked MSA, and tiny single-sequence rows <= 2048).
+//   - Requires f8m::on() (excludes --no-fp8 and --f32) and no pvOvf retry. Row attention also excludes
+//     dropout keep, masked MSA, and rows <= 2048.
 #pragma once
 
 #ifndef LF_AF2_MSA_ADA
 #define LF_AF2_MSA_ADA 2
+#endif
+#ifndef LF_AF2_MSA_ADA_SM12
+#define LF_AF2_MSA_ADA_SM12 0
+#endif
+#if LF_AF2_MSA_ADA_SM12 < 0 || LF_AF2_MSA_ADA_SM12 > 2
+#error "LF_AF2_MSA_ADA_SM12 must be 0, 1 or 2"
 #endif
 
 #if LF_AF2_MSA_ADA
@@ -66,6 +74,19 @@ inline size_t colPackBytes(int L, int N) {
 
 // Runtime capability probe (checks sm_89 ptxVersion == 89 and opt-in SMEM; never call during graph capture).
 bool ready();
+
+#if LF_AF2_MSA_ADA_SM12
+// Call with a clean error slot. Leave asynchronous and unrelated errors for the caller.
+inline bool probeOk(cudaError_t status) {
+  if (status == cudaSuccess) return true;
+  if ((status == cudaErrorInvalidValue || status == cudaErrorInvalidDeviceFunction ||
+       status == cudaErrorNoKernelImageForDevice || status == cudaErrorNotSupported) &&
+      cudaPeekAtLastError() == status)
+    (void)cudaGetLastError();
+  return false;
+}
+bool readySm12(int dev, int cc);
+#endif
 
 // 1) Row QKVG: xn8 [N, L, 256] @ wq8 [1024, 256]^T -> Q8 [N,L,256], K8 [N,L,256], G8 [N,L,256], V8T [N,8,32,NK].
 void launchRowQkvg(const __nv_fp8_e4m3* xn8, const __nv_fp8_e4m3* wq8, const float* gateBias,

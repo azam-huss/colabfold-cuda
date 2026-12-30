@@ -65,7 +65,17 @@ SAMPLES = 5
 
 
 def option(name, fallback):
-    return next((a.split("=", 1)[1] for a in sys.argv if a.startswith(f"--{name}=")), fallback)
+    flags = [a for a in sys.argv[1:] if a == f"--{name}" or a.startswith(f"--{name}=")]
+    if not flags:
+        return fallback
+    if len(flags) > 1:
+        sys.exit(f"duplicate --{name} flag")
+    if flags[0] == f"--{name}":
+        sys.exit(f"--{name} requires a value (--{name}=<value>)")
+    val = flags[0].split("=", 1)[1]
+    if not val:
+        sys.exit(f"--{name} requires a value (--{name}=<value>)")
+    return val
 
 
 def oracle_cases():
@@ -221,7 +231,7 @@ def fold(name, inputs, flags=()):
         return None, text, None
     extra = [(k, os.path.join(TMP, f"{name}_sample-{k}.pdb")) for k in range(1, 100)]
     extra = [(k, path) for k, path in extra if os.path.exists(path)]
-    if extra and extra[-1][0] - extra[0][0] + 1 != len(extra):
+    if extra and [k for k, _ in extra] != list(range(1, len(extra) + 1)):
         return None, f"{name}: gap in sample numbers", None
     samples = [pdb] + [path for _, path in extra]
     return samples, text, re.search(r"sampler ([\d.]+) ms", text)
@@ -324,6 +334,10 @@ def parse_only(argv):
     return only
 
 
+def _worst_oracle_stage(stages):
+    return max(stages, key=lambda k: (2, 0.0) if not math.isfinite(stages[k]) else ((1, -stages[k]) if stages[k] < 0 else (0, stages[k])))
+
+
 def main():
     write = "--write" in sys.argv
     only = parse_only(sys.argv)
@@ -333,7 +347,7 @@ def main():
     if os.path.exists(BASELINE):
         with open(BASELINE) as f:
             base = json.load(f)
-    failed = 0
+    failed, recorded = 0, 0
     if not only or "oracles" in only:
         oracles_ran = 0
         for name, job, dump, export, flags in oracle_cases():
@@ -353,11 +367,15 @@ def main():
                 if error:
                     print(f"{name + ' ' + arm:24s} FAILED: {error}"); failed += 1; continue
                 vjp = {k: v for k, v in got.items() if k.startswith("vjp")}
-                got = {k: v for k, v in got.items() if not k.startswith("vjp")}
-                ok = all(math.isfinite(v) and 0 <= v <= ORACLE_BOUND[arm] for v in got.values())
-                worst_at = max(got, key=got.get)
+                stages = {k: v for k, v in got.items() if not k.startswith("vjp")}
+                if not stages:
+                    print(f"{name + ' ' + arm:24s} FAILED: no ordinary oracle stages", flush=True)
+                    failed += 1
+                    continue
+                ok = all(math.isfinite(v) and 0 <= v <= ORACLE_BOUND[arm] for v in stages.values())
+                worst_at = _worst_oracle_stage(stages)
                 failed += not ok
-                print(f"{name + ' ' + arm:24s} {len(got)} stages, worst {got[worst_at]:.2e} ({worst_at})"
+                print(f"{name + ' ' + arm:24s} {len(stages)} stages, worst {stages[worst_at]:.2e} ({worst_at})"
                       f"  (bound {ORACLE_BOUND[arm]:.0e})  {'ok' if ok else 'FAILED'}", flush=True)
                 for k, v in vjp.items():
                     bound = VJP_BOUND["d/dx" if "d/dx" in k else "d/dsigma"]
@@ -379,18 +397,27 @@ def main():
             else:
                 got = score(samples)
             if samples and timing and "error" not in got: got["ms"] = float(timing.group(1))
-            failed += report(name, got, base, write)
+            bad = report(name, got, base, write)
+            failed += bad
+            recorded += int(write and not bad)
         if not only or "folds" in only or "propagation" in only or "6mrr-propagation" in only:
-            failed += report("6mrr-propagation", propagation(weights), base, write)
+            bad = report("6mrr-propagation", propagation(weights), base, write)
+            failed += bad
+            recorded += int(write and not bad)
     if not only or "served" in only:
         failed += served_arm(weights)
     if not only or "batch" in only:
         failed += batch_arm(weights)
-    if write and not failed:
+    if write and not failed and recorded:
         tmp = BASELINE + ".part"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
-        os.replace(tmp, BASELINE)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+            os.replace(tmp, BASELINE)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
         print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")

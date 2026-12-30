@@ -2025,13 +2025,17 @@ inline bool flash80DeviceOk(int dev, const void* fn, size_t minOptin) {
     return false;
   }
   const int cc = major * 10 + minor;
-  if (cc < 80 || cc >= 89 || (size_t)optin < minOptin) return false;
+#ifndef LF_GRAD_FLASH80_MAX_CC
+#define LF_GRAD_FLASH80_MAX_CC 89
+#endif
+  constexpr int maxCc = LF_GRAD_FLASH80_MAX_CC;
+  if (cc < 80 || cc >= maxCc || (size_t)optin < minOptin) return false;
   cudaFuncAttributes fa{};
   if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) {
     cudaGetLastError();
     return false;
   }
-  return fa.ptxVersion >= 80 && fa.ptxVersion < 89;
+  return fa.ptxVersion >= 80 && fa.ptxVersion < maxCc;
 }
 
 template <class Fn>

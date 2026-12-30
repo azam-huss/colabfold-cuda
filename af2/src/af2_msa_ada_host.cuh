@@ -4,29 +4,76 @@
 #include "af2_msa_ada.h"
 #if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
 #include <climits>
+#if LF_AF2_MSA_ADA_SM12
+#include <map>
+#endif
 #include <string>
 
 namespace af2_msa_ada {
 
+inline bool sm12Enabled(int cc) {
+  return LF_AF2_MSA_ADA_SM12 && (cc == 120 || cc == 121);
+}
+
 // Pure host eligibility predicate (unit-testable without GPU allocations).
 inline bool eligibleBase(int cc, bool fp8Ok, bool f8mOn, bool emul, bool pvOff, bool pvHold,
                          bool smemOk, bool hasKeep, bool msaOnes, int C, int H, int D, size_t rows) {
-  if (cc != 89 || !fp8Ok || !f8mOn || emul || pvOff || pvHold || !smemOk) return false;
+  if ((cc != 89 && !sm12Enabled(cc)) || !fp8Ok || !f8mOn || emul || pvOff || pvHold || !smemOk) return false;
   if (hasKeep || !msaOnes || C != C_WIDTH || H != HEADS || D != HEAD_DIM || rows <= 2048u) return false;
   return rows <= (size_t)INT_MAX;
 }
 
 inline bool eligibleTransBase(int cc, bool fp8Ok, bool f8mOn, bool emul, bool pvOff, bool pvHold,
                               bool smemOk, int C, int I, size_t rows) {
-  if (cc != 89 || !fp8Ok || !f8mOn || emul || pvOff || pvHold || !smemOk) return false;
+  if ((cc != 89 && !sm12Enabled(cc)) || !fp8Ok || !f8mOn || emul || pvOff || pvHold || !smemOk) return false;
   // BM=128 (1 CTA/SM) needs >= 512 CTAs (rows >= 65536) to amortize wave tails on 142-SM Ada.
   if (C != C_WIDTH || I != TRANS_I || rows < 65536u || rows > (size_t)INT_MAX) return false;
   return true;
 }
 
-// Primed once at load / eager pass 0 (outside capture); never returns false solely due to capture
-// and never calls roomFor(), guaranteeing identical cold vs --serve / capture vs replay behavior.
+#if LF_AF2_MSA_ADA_SM12
+// warm() primes the main stack in eager pass 0. A cold SM12 capture must leave the probe retryable.
+inline bool ensureReadySm12(int cc, unsigned*& ovfOut) {
+  if (LF_AF2_MSA_ADA_SM12 < 2 && lfmath::allowApprox()) return false;
+  if (LF_FP8_EMULATE || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
+
+  // ccOf() is process-wide. Never reuse an image probe or an overflow word across devices.
+  struct State { int cc; unsigned* ovf; };
+  static LF_TLS std::map<int, State> devices;
+  int dev;
+  if (!probeOk(cudaGetDevice(&dev))) return false;
+  auto it = devices.find(dev);
+  if (it == devices.end()) {
+    cudaStreamCaptureStatus capture;
+    if (!probeOk(cudaStreamIsCapturing(STREAM, &capture)) || capture != cudaStreamCaptureStatusNone) return false;
+  }
+  if (!fp8Tensor() || !f8m::on()) return false;
+  if (it == devices.end()) {
+    const bool ok = readySm12(dev, cc);
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+    unsigned* word = ok ? fl90::pvOvfDev() : nullptr;
+    if (ok) {
+      // fl90 owns one slot per thread. A different ordinal can still see the previous slot.
+      cudaPointerAttributes attr{};
+      if (!word || !probeOk(cudaPointerGetAttributes(&attr, word)) ||
+          attr.type != cudaMemoryTypeDevice || attr.device != dev) return false;
+    }
+    it = devices.emplace(dev, State{cc, word}).first;
+  }
+  const State& state = it->second;
+  if (state.cc != cc || !state.ovf || state.ovf != fl90::pvOvfSlot()) return false;
+  ovfOut = state.ovf;
+  return true;
+}
+#endif
+
 inline bool ensureReady(unsigned*& ovfOut) {
+#if LF_AF2_MSA_ADA_SM12
+  // Dispatch on the cached process CC before any SM12 error or device query.
+  const int cc = ccOf();
+  if (sm12Enabled(cc)) return ensureReadySm12(cc, ovfOut);
+#endif
   if (LF_AF2_MSA_ADA < 2 && lfmath::allowApprox()) return false;     // (a flag of the process: af2_msa_ada.h)
   static LF_TLS int st = -1;
   static LF_TLS unsigned* ovf = nullptr;

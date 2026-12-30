@@ -32,6 +32,7 @@ static int run(int argc, char** argv) {
         else if (matchFlag(a, "--P=", v)) { if (!parseInt("nbtest", "--P", v, 1, INT_MAX, prm.P)) return 1; }
         else if (matchFlag(a, "--c1=", v)) { if (!parseDouble("nbtest", "--c1", v, 0.0, true, prm.c1)) return 1; }
         else if (matchFlag(a, "--nf=", v)) { if (!parseInt("nbtest", "--nf", v, 0, INT_MAX, prm.nf)) return 1; }
+        else if (matchFlag(a, "--rc-coul=", v)) { if (!parseDouble("nbtest", "--rc-coul", v, 0.0, false, prm.rcCoul)) return 1; }
         else if (a == "--short") shortOnly = true;
         else if (matchFlag(a, "--out=", v)) { if (v.empty()) { fprintf(stderr, "Error: nbtest: --out requires a path\n"); return 1; } out = v; }
         else if (matchFlag(a, "--reps=", v)) { if (!parseInt("nbtest", "--reps", v, 1, INT_MAX, reps)) return 1; }

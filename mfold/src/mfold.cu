@@ -23,6 +23,7 @@
 #include "../../af3/src/common.cuh"
 #include "../../cpp/featurise/run_flags.h"
 #include "qwen3.cuh"
+#include "qwen3_fast.cuh"
 
 static const char* USAGE =
     "cf-mfold - residue contacts from a sequence (MarinFold, pairwise readout)\n"
@@ -43,11 +44,17 @@ static const char* USAGE =
     "  --out=<dir>       where to write (default mfold-out)\n"
     "  --name=<id>       the record's entry_id (default the FASTA header, else \"sequence\")\n"
     "  --ensemble=<K>    average over K document realisations (default 1)\n"
+#if LF_MFOLD_FAST
+    "  --batch-size=<B>  max realisations batched together on LF_MFOLD_FAST=1 --approx (default 8)\n"
+#endif
     "  --seed=<N>        the realisations' seed (default 0)\n"
     "  --top=<N>         keep only the N highest-scoring pairs in contacts.json (default all)\n"
     "  --weights=<dir>   the exported weights (default weights/mfold/ beside the binary)\n"
     "\n"
     "PRECISION AND DIAGNOSTICS\n"
+#if LF_MFOLD_FAST
+    "  --approx[=1|2]    allow approximate paths (enables BF16 fast path when built with -DLF_MFOLD_FAST=1)\n"
+#endif
     "  --mem             the device memory each stage holds\n"
     "\n"
     "The weights are not in the checkout. Export them once:\n"
@@ -226,20 +233,66 @@ static std::string jsonEscape(const std::string& s) {
 // One protein: the prefill, the batched step, the accumulation over realisations, and the two files. Every
 // device buffer comes from the named scratch pool, which grows but is never freed - so folding a second protein in
 // the same process reuses them and pays no allocation.
+#if LF_MFOLD_FAST
+static bool fastBf16Enabled() {
+  return FAST && approxAllowed(1) && ccOf() >= 80 && bf16Kernels();
+}
+#endif
+
 static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std::string& name,
-                   const std::string& out, int ensemble, uint64_t seed, int top, double* secsOut) {
+                   const std::string& out, int ensemble, uint64_t seed, int top, double* secsOut,
+                   int batchMax = LF_MFOLD_BATCH_MAX) {
   int L = (int)aa.size();
   int P = 2 * L + 8;                 // the prefix, ending at <contact>
   int cacheRows = P + L;             // the prefix's slots, then one a row of the step
+#if LF_MFOLD_FAST
+  const bool fastBf16 = fastBf16Enabled() && mfold_fast::st().ready;
+  int effB = fastBf16 ? std::max(1, std::min(std::min(batchMax, ensemble), 65535)) : 1;
+  if (fastBf16) {
+    // Deterministic total-card budget cap (independent of fluctuating free VRAM; cf-mfold has no --memory= flag).
+    size_t f = 0, t = 0; deviceMemInfo(&f, &t);
+    size_t staticRes = mfold_fast::st().arenaBytes + mfold_fast::st().wsBytes +
+                       ((size_t)32 << 20) +  // cuBLAS handle workspace allowance
+                       (size_t)(c.headDim / 2) * sizeof(float) +  // invCached
+                       spareKept(t, 8) + ((size_t)2 * L * L + L) * sizeof(float) +
+                       (size_t)cacheRows * (c.headDim / 2) * sizeof(float2);
+    for (const auto& sg : M.segs) if (sg.device) staticRes += sg.deviceBytes;
+    for (const auto& [sk, sv] : SCRATCH) {
+      if (sk.rfind("mf.", 0) != 0 && sk != "mfold.ids" && sk != "mfold.logits" &&
+          sk != "mfold.lp1" && sk != "mfold.lp2" && sk != "mfold.Pacc")
+        staticRes += sv.second;
+    }
+    size_t budget = t > staticRes ? (t - staticRes) : 0;
+    size_t perB = (size_t)cacheRows * ((size_t)(c.hidden * 5 + (c.heads + 2 * c.kvHeads) * c.headDim +
+                                                2 * c.kvHeads * c.headDim + 3 * c.inter) * sizeof(__nv_bfloat16) +
+                                       sizeof(int)) +
+                  (size_t)(L + 1) * ((size_t)c.hidden * sizeof(__nv_bfloat16) +
+                                     (size_t)(c.vocab + c.hidden) * sizeof(float));
+    while (effB > 1 && (size_t)effB * perB > budget) {
+      int nextB = std::max(1, effB / 2);
+      fprintf(stderr, "mfold_fast: halving batch %d -> %d to fit budget\n", effB, nextB);
+      effB = nextB;
+    }
+    if (effB == 1 && perB > budget) {
+      fprintf(stderr, "mfold_fast: warning: single realisation estimate (%.2f GB) exceeds budget (%.2f GB); proceeding with B=1\n",
+              perB / 1e9, budget / 1e9);
+    }
+  }
+#else
+  (void)batchMax;
+  const bool fastBf16 = false;
+  const int effB = 1;
+#endif
   const bool joint = LF_MFOLD_JOINT && FAST && c.layers > 0;
-  size_t kv = (size_t)cacheRows * c.kvHeads * c.headDim * (joint ? 1 : c.layers);
-  float* K = scratch<float>("mfold.K", kv);
-  float* V = scratch<float>("mfold.V", kv);
-  int* ids = scratch<int>("mfold.ids", cacheRows);
-  int* limit = scratch<int>("mfold.limit", cacheRows);
-  int* own = scratch<int>("mfold.own", cacheRows);
+  size_t kv = fastBf16 ? 1 : (size_t)cacheRows * c.kvHeads * c.headDim * (joint ? 1 : c.layers);
+  float* K = fastBf16 ? nullptr : scratch<float>("mfold.K", kv);
+  float* V = fastBf16 ? nullptr : scratch<float>("mfold.V", kv);
+  int* ids = scratch<int>("mfold.ids", (size_t)effB * cacheRows);
+  int* limit = fastBf16 ? nullptr : scratch<int>("mfold.limit", cacheRows);
+  int* own = fastBf16 ? nullptr : scratch<int>("mfold.own", cacheRows);
   const int* cols = ids + P;      // the candidate ids are also the gather columns
-  float* logits = scratch<float>("mfold.logits", (size_t)(joint ? L + 1 : P) * c.vocab);
+  float* logits = scratch<float>("mfold.logits", fastBf16 ? (size_t)effB * (L + 1) * c.vocab
+                                                          : (size_t)(joint ? L + 1 : P) * c.vocab);
   float* lp1 = scratch<float>("mfold.lp1", L);
   float* lp2 = scratch<float>("mfold.lp2", (size_t)L * L);
   float* Pacc = scratch<float>("mfold.Pacc", (size_t)L * L);
@@ -247,30 +300,61 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
 
   std::mt19937_64 rng(seed);
   auto t0 = std::chrono::steady_clock::now();
-  // Only the ids change between realisations. The prefix is causal. Each candidate sees exactly
-  // the P prefix keys and its private slot, never an earlier candidate.
-  std::vector<int> lim(cacheRows, P), ow(cacheRows, -1);
-  for (int r = 0; r < P; ++r) lim[r] = r + 1;
-  for (int r = P; r < cacheRows; ++r) ow[r] = r;
-  CK(cudaMemcpyAsync(limit, lim.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(own, ow.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  for (int e = 0; e < ensemble; ++e) {
-    Prompt pr = buildPrompt(c, aa, rng);
-    if ((int)pr.ids.size() != P) { fprintf(stderr, "Error: prompt is %zu tokens, not %d\n", pr.ids.size(), P); return 1; }
+#if LF_MFOLD_FAST
+  if (fastBf16) {
+    std::vector<int> hIds;
+    hIds.reserve((size_t)effB * cacheRows);
+    for (int done = 0; done < ensemble; ) {
+      int cur = std::min(effB, ensemble - done);
+      hIds.clear();
+      for (int bi = 0; bi < cur; ++bi) {
+        Prompt pr = buildPrompt(c, aa, rng);
+        if ((int)pr.ids.size() != P) { fprintf(stderr, "Error: prompt is %zu tokens, not %d\n", pr.ids.size(), P); return 1; }
+        hIds.insert(hIds.end(), pr.ids.begin(), pr.ids.end());
+        hIds.insert(hIds.end(), pr.posToken.begin(), pr.posToken.end());
+      }
+      CK(cudaMemcpyAsync(ids, hIds.data(), (size_t)cur * cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      mfold_fast::forwardBatch(c, ids, cur, P, L, logits);
+      for (int bi = 0; bi < cur; ++bi) {
+        const float* lgb = logits + (size_t)bi * (L + 1) * c.vocab;
+        const int* colsB = ids + (size_t)bi * cacheRows + P;
+        gatherLogSoftmaxK<<<1, 256, 0, STREAM>>>(lgb, colsB, 1, c.vocab, L, lp1);
+        gatherLogSoftmaxK<<<L, 256, 0, STREAM>>>(lgb + c.vocab, colsB, L, c.vocab, L, lp2);
+        accumulateK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(lp1, lp2, Pacc, L, logf(1e-30f));
+      }
+      done += cur;
+    }
+  } else
+#endif
+  {
+    // Only the ids change between realisations. The prefix is causal. Each candidate sees exactly
+    // the P prefix keys and its private slot, never an earlier candidate.
+    std::vector<int> lim(cacheRows, P), ow(cacheRows, -1);
+    for (int r = 0; r < P; ++r) lim[r] = r + 1;
+    for (int r = P; r < cacheRows; ++r) ow[r] = r;
+    CK(cudaMemcpyAsync(limit, lim.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(own, ow.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    for (int e = 0; e < ensemble; ++e) {
+      Prompt pr = buildPrompt(c, aa, rng);
+      if ((int)pr.ids.size() != P) { fprintf(stderr, "Error: prompt is %zu tokens, not %d\n", pr.ids.size(), P); return 1; }
 
-    pr.ids.insert(pr.ids.end(), pr.posToken.begin(), pr.posToken.end());
-    CK(cudaMemcpyAsync(ids, pr.ids.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-    mfold::forward(c, ids, joint ? cacheRows : P, K, V, cacheRows, 0, limit, joint ? own : nullptr,
-                   0, 1, logits, joint ? P : 0);
-    const float* contact = joint ? logits : logits + (size_t)(P - 1) * c.vocab;
-    gatherLogSoftmaxK<<<1, 256, 0, STREAM>>>(contact, cols, 1, c.vocab, L, lp1);
-    if (!joint) mfold::forward(c, cols, L, K, V, cacheRows, P, limit + P, own + P, P, 0, logits);
-    gatherLogSoftmaxK<<<L, 256, 0, STREAM>>>(joint ? logits + c.vocab : logits, cols, L, c.vocab, L, lp2);
+      pr.ids.insert(pr.ids.end(), pr.posToken.begin(), pr.posToken.end());
+      CK(cudaMemcpyAsync(ids, pr.ids.data(), cacheRows * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      mfold::forward(c, ids, joint ? cacheRows : P, K, V, cacheRows, 0, limit, joint ? own : nullptr,
+                     0, 1, logits, joint ? P : 0);
+      const float* contact = joint ? logits : logits + (size_t)(P - 1) * c.vocab;
+      gatherLogSoftmaxK<<<1, 256, 0, STREAM>>>(contact, cols, 1, c.vocab, L, lp1);
+      if (!joint) mfold::forward(c, cols, L, K, V, cacheRows, P, limit + P, own + P, P, 0, logits);
+      gatherLogSoftmaxK<<<L, 256, 0, STREAM>>>(joint ? logits + c.vocab : logits, cols, L, c.vocab, L, lp2);
 
-    accumulateK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(lp1, lp2, Pacc, L, logf(1e-30f));
+      accumulateK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(lp1, lp2, Pacc, L, logf(1e-30f));
+    }
   }
   CK(cudaStreamSynchronize(STREAM));
   *secsOut = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+#if LF_MFOLD_FAST
+  memReport("mfold: post-fold");
+#endif
 
   std::vector<float> score = download(Pacc, (size_t)L * L);
   for (auto& v : score) v /= (float)ensemble;
@@ -363,7 +447,7 @@ int main(int argc, char** argv) {
   FAST = true;
   std::string seqArg, fasta, out = "mfold-out", name, weights, batch;
   const char *idsArg = nullptr, *probe = nullptr;
-  int ensemble = 1, top = 0;
+  int ensemble = 1, top = 0, batchMax = LF_MFOLD_BATCH_MAX;
   uint64_t seed = 0;
   for (int i = 1; i < argc; ++i)
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
@@ -381,6 +465,9 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
     else if (!strncmp(argv[i], "--batch=", 8)) batch = argv[i] + 8;
+#if LF_MFOLD_FAST
+    else if (!strncmp(argv[i], "--batch-size=", 13)) { if (!lf::intFlag("--batch-size", argv[i] + 13, batchMax, 1)) return 1; }
+#endif
     else if (!strcmp(argv[i], "--f32")) FAST = false;   // (the float32 reference path, for the oracle arm; processSettings
                                                         //  turns --exact into --f32 and drops --fast)
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
@@ -465,6 +552,22 @@ int main(int argc, char** argv) {
                     "  python3 dev/tools/export_mfold.py\n", weights.c_str());
     return 1;
   }
+#if LF_MFOLD_FAST
+  if (fastBf16Enabled()) {
+    // Check model.idx metadata before M.load so FP32 block linears stay hostOnly on BF16 fast path.
+    std::ifstream idx(weights + "/model.idx");
+    int hd = 0, nh = 0, nkv = 0;
+    for (std::string ln; std::getline(idx, ln); ) {
+      std::istringstream in(ln); char k = 0; std::string nm; double val = 0;
+      if ((in >> k >> nm >> val) && k == 'm') {
+        if (nm == "meta/headDim") hd = (int)val;
+        else if (nm == "meta/heads") nh = (int)val;
+        else if (nm == "meta/kvHeads") nkv = (int)val;
+      }
+    }
+    if (hd == 64 && nkv > 0 && nh == 4 * nkv) mfold_fast::registerHostOnly(weights);
+  }
+#endif
   M.load(weights);
   mfold::Config c = mfold::readConfig();
   if (c.tokPosCount < RING || (long long)c.tokPos0 + RING > c.vocab) {
@@ -476,6 +579,12 @@ int main(int argc, char** argv) {
   CB(cublasSetStream(H, STREAM));
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   M.upload(0);
+#if LF_MFOLD_FAST
+  if (fastBf16Enabled() && !M.hostOnly.empty() && c.layers > 0 && c.headDim == 64 && c.heads == 4 * c.kvHeads) {
+    mfold_fast::prepareWeights(c);
+  }
+  memReport("mfold: post-upload");
+#endif
   if (2 * L + 9 > c.ctx) {
     fprintf(stderr, "Error: %d residues need %d tokens, past the model's %d\n", L, 2 * L + 9, c.ctx);
     return 1;
@@ -492,7 +601,7 @@ int main(int argc, char** argv) {
         continue;
       }
       double s1 = 0;
-      if (int rc = foldOne(c, ba, rec.first, out + "/" + rec.first, ensemble, seed, top, &s1)) return rc;
+      if (int rc = foldOne(c, ba, rec.first, out + "/" + rec.first, ensemble, seed, top, &s1, batchMax)) return rc;
       total += s1; ++n;
       printf("  %-24s %4d residues  %.3f s\n", rec.first.c_str(), bl, s1);
     }
@@ -504,7 +613,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   double secs = 0;
-  if (int rc = foldOne(c, aa, name, out, ensemble, seed, top, &secs)) return rc;
+  if (int rc = foldOne(c, aa, name, out, ensemble, seed, top, &secs, batchMax)) return rc;
 
   printf("mfold: %s, %d residues, %d realisation%s in %.2f s -> %s\n", name.c_str(), L, ensemble,
          ensemble == 1 ? "" : "s", secs, out.c_str());

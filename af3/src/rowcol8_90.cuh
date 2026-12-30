@@ -203,6 +203,10 @@ __device__ __forceinline__ void wgWait1() { asm volatile("wgmma.wait_group.sync.
 __device__ __forceinline__ void fenceR4(uint32_t (&a)[4]) {
   asm volatile("" : "+r"(a[0]), "+r"(a[1]), "+r"(a[2]), "+r"(a[3]) :: "memory");
 }
+__device__ __forceinline__ void fenceR16(uint32_t (&a)[16]) {
+#pragma unroll
+  for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
+}
 __device__ __forceinline__ void fenceR32(uint32_t (&a)[32]) {
 #pragma unroll
   for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
@@ -271,6 +275,30 @@ __device__ __forceinline__ void mma128e8h(uint32_t (&d)[32], const uint32_t (&a)
         "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
   }
+}
+template <int OFF, int SD>
+__device__ __forceinline__ void mma64e8h(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, ds, 0, 1, 1;\n}\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, ds, 1, 1, 1;\n}\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+__device__ __forceinline__ void chainE8_64h(uint32_t (&d)[16], const uint32_t (&a)[4][4], uint32_t lo, uint32_t hi) {
+  mma64e8h<0, 0>(d, a[0], lo, hi);  mma64e8h<32, 1>(d, a[1], lo, hi);
+  mma64e8h<64, 1>(d, a[2], lo, hi); mma64e8h<96, 1>(d, a[3], lo, hi);
 }
 __device__ __forceinline__ void chainE8_128h(uint32_t (&d)[32], const uint32_t (&a)[4][4], uint32_t lo, uint32_t hi) {
   mma128e8h<0, 0>(d, a[0], lo, hi);  mma128e8h<32, 1>(d, a[1], lo, hi);
@@ -1077,17 +1105,15 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8Both(const __grid_constant
       for (int side = 0; side < 2; ++side) {
         if (side == 0) barWait(wFull + 0, phG);
         const uint64_t dw = desc128(side == 0 ? su(smem + L::WR_O) : su(sWg));
+        const uint32_t dwLo = (uint32_t)dw, dwHi = (uint32_t)(dw >> 32);
+        uint32_t gA[16], gB[16];
         wgFence();
-        chainE8_128h(accH, go8, (uint32_t)dw, (uint32_t)(dw >> 32));
+        chainE8_64h(gA, go8, dwLo, dwHi);
         wgCommit();
-        wgWait0(); fenceR32(accH);
-        if (side == 0) {
-          __syncwarp(); if (ln == 0) barArrive(wEmpty + 0);
-          barWait(xFull + cw, it & 1);
-        } else {
-#pragma unroll
-          for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
-        }
+        wgFence();
+        chainE8_64h(gB, go8, dwLo + 512u, dwHi);
+        wgCommit();
+        if (side == 0) barWait(xFull + cw, it & 1);
         const float e8hgV = side == 0 ? p.e8hgRow : p.e8hgCol;
         const float e8ioV = side == 0 ? p.e8ioRow : p.e8ioCol;
         const __half2 e8hgH2 = __float2half2_rn((4.f / AF3_GT3_GSC) * e8hgV);
@@ -1095,11 +1121,11 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8Both(const __grid_constant
         const __half2 qH2 = __float2half2_rn(fminf(0.25f, 32.f * e8ioV));
         const uint32_t qU = *reinterpret_cast<const uint32_t*>(&qH2);
         const uint32_t rbE8 = (side == 0 ? (uXw + 8192u) : uXw) + rowE8 * 128u;
-        auto gatePair = [&](uint32_t ew, int nb0, int rowOff) __attribute__((always_inline)) -> uint32_t {
+        auto gatePair = [&](const uint32_t* accP, uint32_t ew, int nb0, int rowOff) __attribute__((always_inline)) -> uint32_t {
           uint32_t r = 0u;
 #pragma unroll
           for (int b = 0; b < 2; ++b) {
-            const uint32_t a = accH[2 * (nb0 + b) + rowOff];
+            const uint32_t a = accP[2 * (nb0 + b) + rowOff];
             if (rowOff == 0) mxAll0 = __hmax2_nan(mxAll0, absH2g(a));
             else             mxAll1 = __hmax2_nan(mxAll1, absH2g(a));
             uint32_t v, t, xw = cvtE8Pair(ew, b), g;
@@ -1111,17 +1137,41 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8Both(const __grid_constant
           }
           return r;
         };
+        wgWait1(); fenceR16(gA);
+        uint32_t tmpG[2][4];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 2; ++k) {
           uint32_t e0a, e1a, e0b, e1b;
           const uint32_t ch = (uint32_t)(2 * k) + hiE8;
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                        : "=r"(e0a), "=r"(e1a), "=r"(e0b), "=r"(e1b)
                        : "r"(rbE8 + ((ch ^ rswE8) << 4)) : "memory");
-          const uint32_t r0 = gatePair(e0a, 4 * k,     0);
-          const uint32_t r1 = gatePair(e1a, 4 * k,     1);
-          const uint32_t r2 = gatePair(e0b, 4 * k + 2, 0);
-          const uint32_t r3 = gatePair(e1b, 4 * k + 2, 1);
+          const uint32_t r0 = gatePair(gA, e0a, 4 * k,     0);
+          const uint32_t r1 = gatePair(gA, e1a, 4 * k,     1);
+          const uint32_t r2 = gatePair(gA, e0b, 4 * k + 2, 0);
+          const uint32_t r3 = gatePair(gA, e1b, 4 * k + 2, 1);
+          if (side == 0) { go8Row[k][0] = r0; go8Row[k][1] = r1; go8Row[k][2] = r2; go8Row[k][3] = r3; }
+          else           { tmpG[k][0]   = r0; tmpG[k][1]   = r1; tmpG[k][2]   = r2; tmpG[k][3]   = r3; }
+        }
+        wgWait0(); fenceR16(gB);
+        if (side == 0) { __syncwarp(); if (ln == 0) barArrive(wEmpty + 0); }
+        else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+#pragma unroll
+          for (int k = 0; k < 2; ++k) { go8[k][0] = tmpG[k][0]; go8[k][1] = tmpG[k][1]; go8[k][2] = tmpG[k][2]; go8[k][3] = tmpG[k][3]; }
+        }
+#pragma unroll
+        for (int k = 2; k < 4; ++k) {
+          uint32_t e0a, e1a, e0b, e1b;
+          const uint32_t ch = (uint32_t)(2 * k) + hiE8;
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(e0a), "=r"(e1a), "=r"(e0b), "=r"(e1b)
+                       : "r"(rbE8 + ((ch ^ rswE8) << 4)) : "memory");
+          const uint32_t r0 = gatePair(gB, e0a, 4 * (k - 2),     0);
+          const uint32_t r1 = gatePair(gB, e1a, 4 * (k - 2),     1);
+          const uint32_t r2 = gatePair(gB, e0b, 4 * (k - 2) + 2, 0);
+          const uint32_t r3 = gatePair(gB, e1b, 4 * (k - 2) + 2, 1);
           if (side == 0) { go8Row[k][0] = r0; go8Row[k][1] = r1; go8Row[k][2] = r2; go8Row[k][3] = r3; }
           else           { go8[k][0]    = r0; go8[k][1]    = r1; go8[k][2]    = r2; go8[k][3]    = r3; }
         }
@@ -1201,7 +1251,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8Both(const __grid_constant
       const uint32_t inv14U = *reinterpret_cast<const uint32_t*>(&inv14H2);
       if (!(nMax <= 8.f)) mxAll0 = __float2half2_rn(__int_as_float(0x7f800000));
       __half2 mxPv0 = mxAll0, mxPv1 = mxAll1;
-      uint32_t wide[32], hfA[4] = {0u, 0u, 0u, 0u}, hfB[4] = {0u, 0u, 0u, 0u};
+      uint32_t wide0[16], wide1[16], hfA[4] = {0u, 0u, 0u, 0u}, hfB[4] = {0u, 0u, 0u, 0u};
       const uint32_t sW1 = su(smem + L::WR_O), sW2 = su(smem + L::W2_O);
       auto act4 = [&](const uint32_t* ab, uint32_t (&out)[4]) __attribute__((always_inline)) {
 #pragma unroll
@@ -1235,18 +1285,23 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8Both(const __grid_constant
         for (int H = 0; H < 2; ++H) {
           barWait(wFull + H, ph);
           const uint64_t dw = desc128(sW1 + (uint32_t)H * 16384u);
+          const uint32_t dwLo = (uint32_t)dw, dwHi = (uint32_t)(dw >> 32);
           wgFence();
-          chainE8_128h(wide, af8, (uint32_t)dw, (uint32_t)(dw >> 32));
+          chainE8_64h(wide0, af8, dwLo, dwHi);
           wgCommit();
-          wgWait0(); fenceR32(wide); fenceR4(hfA); fenceR4(hfB);
+          wgFence();
+          chainE8_64h(wide1, af8, dwLo + 512u, dwHi);
+          wgCommit();
+          wgWait1(); fenceR16(wide0); fenceR4(hfA);
+          act4(wide0, hfA); fenceR4(hfA);
+          wgWait0(); fenceR16(wide1); fenceR4(hfB);
           __syncwarp(); if (ln == 0) barArrive(wEmpty + H);
-          act4(wide, hfA); fenceR4(hfA);
           if (H == 0 && it == 0 && j == 0) barWait(readyW2, 0);
           const uint32_t loH = lo3 + ((uint32_t)H << 2);
           wgFence();
           downFirstE8h0(accH, hfA, loH, hi3, j | H);
           wgCommit();
-          act4(wide + 16, hfB); fenceR4(hfB);
+          act4(wide1, hfB); fenceR4(hfB);
           wgFence();
           mma128e8h<32, 1>(accH, hfB, loH, hi3);
           wgCommit();
@@ -1554,17 +1609,15 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
       for (int side = 0; side < 2; ++side) {
         if (side == 0) barWait(wFull + 0, phG);
         const uint64_t dw = desc128(side == 0 ? su(smem + L::WR_O) : su(sWg));
+        const uint32_t dwLo = (uint32_t)dw, dwHi = (uint32_t)(dw >> 32);
+        uint32_t gA[16], gB[16];
         wgFence();
-        chainE8_128h(accH, go8, (uint32_t)dw, (uint32_t)(dw >> 32));
+        chainE8_64h(gA, go8, dwLo, dwHi);
         wgCommit();
-        wgWait0(); fenceR32(accH);
-        if (side == 0) {
-          __syncwarp(); if (ln == 0) barArrive(wEmpty + 0);
-          barWait(xFull + cw, it & 1);
-        } else {
-#pragma unroll
-          for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
-        }
+        wgFence();
+        chainE8_64h(gB, go8, dwLo + 512u, dwHi);
+        wgCommit();
+        if (side == 0) barWait(xFull + cw, it & 1);
         const float e8hgV = side == 0 ? p.e8hgRow : p.e8hgCol;
         const float e8ioV = side == 0 ? p.e8ioRow : p.e8ioCol;
         const __half2 e8hgH2 = __float2half2_rn((4.f / AF3_GT3_GSC) * e8hgV);
@@ -1572,11 +1625,11 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
         const __half2 qH2 = __float2half2_rn(fminf(0.25f, 32.f * e8ioV));
         const uint32_t qU = *reinterpret_cast<const uint32_t*>(&qH2);
         const uint32_t rbE8 = (side == 0 ? (uXw + 8192u) : uXw) + rowE8 * 128u;
-        auto gatePair = [&](uint32_t ew, int nb0, int rowOff) __attribute__((always_inline)) -> uint32_t {
+        auto gatePair = [&](const uint32_t* accP, uint32_t ew, int nb0, int rowOff) __attribute__((always_inline)) -> uint32_t {
           uint32_t r = 0u;
 #pragma unroll
           for (int b = 0; b < 2; ++b) {
-            const uint32_t a = accH[2 * (nb0 + b) + rowOff];
+            const uint32_t a = accP[2 * (nb0 + b) + rowOff];
             if (rowOff == 0) mxAll0 = __hmax2_nan(mxAll0, absH2g(a));
             else             mxAll1 = __hmax2_nan(mxAll1, absH2g(a));
             uint32_t v, t, xw = cvtE8Pair(ew, b), g;
@@ -1588,17 +1641,41 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
           }
           return r;
         };
+        wgWait1(); fenceR16(gA);
+        uint32_t tmpG[2][4];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 2; ++k) {
           uint32_t e0a, e1a, e0b, e1b;
           const uint32_t ch = (uint32_t)(2 * k) + hiE8;
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                        : "=r"(e0a), "=r"(e1a), "=r"(e0b), "=r"(e1b)
                        : "r"(rbE8 + ((ch ^ rswE8) << 4)) : "memory");
-          const uint32_t r0 = gatePair(e0a, 4 * k,     0);
-          const uint32_t r1 = gatePair(e1a, 4 * k,     1);
-          const uint32_t r2 = gatePair(e0b, 4 * k + 2, 0);
-          const uint32_t r3 = gatePair(e1b, 4 * k + 2, 1);
+          const uint32_t r0 = gatePair(gA, e0a, 4 * k,     0);
+          const uint32_t r1 = gatePair(gA, e1a, 4 * k,     1);
+          const uint32_t r2 = gatePair(gA, e0b, 4 * k + 2, 0);
+          const uint32_t r3 = gatePair(gA, e1b, 4 * k + 2, 1);
+          if (side == 0) { go8Row[k][0] = r0; go8Row[k][1] = r1; go8Row[k][2] = r2; go8Row[k][3] = r3; }
+          else           { tmpG[k][0]   = r0; tmpG[k][1]   = r1; tmpG[k][2]   = r2; tmpG[k][3]   = r3; }
+        }
+        wgWait0(); fenceR16(gB);
+        if (side == 0) { __syncwarp(); if (ln == 0) barArrive(wEmpty + 0); }
+        else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+#pragma unroll
+          for (int k = 0; k < 2; ++k) { go8[k][0] = tmpG[k][0]; go8[k][1] = tmpG[k][1]; go8[k][2] = tmpG[k][2]; go8[k][3] = tmpG[k][3]; }
+        }
+#pragma unroll
+        for (int k = 2; k < 4; ++k) {
+          uint32_t e0a, e1a, e0b, e1b;
+          const uint32_t ch = (uint32_t)(2 * k) + hiE8;
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(e0a), "=r"(e1a), "=r"(e0b), "=r"(e1b)
+                       : "r"(rbE8 + ((ch ^ rswE8) << 4)) : "memory");
+          const uint32_t r0 = gatePair(gB, e0a, 4 * (k - 2),     0);
+          const uint32_t r1 = gatePair(gB, e1a, 4 * (k - 2),     1);
+          const uint32_t r2 = gatePair(gB, e0b, 4 * (k - 2) + 2, 0);
+          const uint32_t r3 = gatePair(gB, e1b, 4 * (k - 2) + 2, 1);
           if (side == 0) { go8Row[k][0] = r0; go8Row[k][1] = r1; go8Row[k][2] = r2; go8Row[k][3] = r3; }
           else           { go8[k][0]    = r0; go8[k][1]    = r1; go8[k][2]    = r2; go8[k][3]    = r3; }
         }
@@ -1682,7 +1759,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
       const uint32_t hinv1U = *reinterpret_cast<const uint32_t*>(&hinv1H2);
       const uint32_t inv14U = *reinterpret_cast<const uint32_t*>(&inv14H2);
       __half2 mxPv0 = __float2half2_rn(0.f), mxPv1 = __float2half2_rn(0.f);
-      uint32_t wide[32], hfA[4] = {0u, 0u, 0u, 0u}, hfB[4] = {0u, 0u, 0u, 0u};
+      uint32_t wide0[16], wide1[16], hfA[4] = {0u, 0u, 0u, 0u}, hfB[4] = {0u, 0u, 0u, 0u};
       const uint32_t sW1 = su(smem + L::WR_O), sW2 = su(smem + L::W2_O);
       auto act4 = [&](const uint32_t* ab, uint32_t (&out)[4]) __attribute__((always_inline)) {
 #pragma unroll
@@ -1716,18 +1793,23 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
         for (int H = 0; H < 2; ++H) {
           barWait(wFull + H, ph);
           const uint64_t dw = desc128(sW1 + (uint32_t)H * 16384u);
+          const uint32_t dwLo = (uint32_t)dw, dwHi = (uint32_t)(dw >> 32);
           wgFence();
-          chainE8_128h(wide, af8, (uint32_t)dw, (uint32_t)(dw >> 32));
+          chainE8_64h(wide0, af8, dwLo, dwHi);
           wgCommit();
-          wgWait0(); fenceR32(wide); fenceR4(hfA); fenceR4(hfB);
+          wgFence();
+          chainE8_64h(wide1, af8, dwLo + 512u, dwHi);
+          wgCommit();
+          wgWait1(); fenceR16(wide0); fenceR4(hfA);
+          act4(wide0, hfA); fenceR4(hfA);
+          wgWait0(); fenceR16(wide1); fenceR4(hfB);
           __syncwarp(); if (ln == 0) barArrive(wEmpty + H);
-          act4(wide, hfA); fenceR4(hfA);
           if (H == 0 && it == 0 && j == 0) barWait(readyW2, 0);
           const uint32_t loH = lo3 + ((uint32_t)H << 2);
           wgFence();
           downFirstE8h0(accH, hfA, loH, hi3, j | H);
           wgCommit();
-          act4(wide + 16, hfB); fenceR4(hfB);
+          act4(wide1, hfB); fenceR4(hfB);
           wgFence();
           mma128e8h<32, 1>(accH, hfB, loH, hi3);
           wgCommit();
@@ -1954,8 +2036,13 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
 #pragma unroll 1
       for (int H = 0; H < 2; ++H) {
         barWait(wFull + H, phT);
+        const uint32_t loW = H ? lo1 : lo0, hiW = H ? hi1 : hi0;
+        uint32_t h16A[16], h16B[16];
         wgFence();
-        chainE8_128h(accH, fa8, H ? lo1 : lo0, H ? hi1 : hi0);
+        chainE8_64h(h16A, fa8, loW, hiW);
+        wgCommit();
+        wgFence();
+        chainE8_64h(h16B, fa8, loW + 512u, hiW);
         wgCommit();
         if (tp == 0 && H == 0 && p.lnhW && valid && rowI < p.n) {
           const size_t posA = (size_t)rowI * p.n + jA, posB = (size_t)rowI * p.n + jB;
@@ -1987,15 +2074,11 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
           if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
           barSync(1 + cw);
         }
-        wgWait0(); fenceR32(accH);
+        wgWait1(); fenceR16(h16A);
+        emitPlane(4 * tp + 2 * H, h16A, uXw + 8192u);
+        wgWait0(); fenceR16(h16B);
         __syncwarp(); if (lnE == 0) barArrive(wEmpty + H);
-#pragma unroll 1
-        for (int sub = 0; sub < 2; ++sub) {
-          uint32_t h16[16];
-#pragma unroll
-          for (int k = 0; k < 16; ++k) h16[k] = sub ? accH[16 + k] : accH[k];
-          emitPlane(4 * tp + 2 * H + sub, h16, uXw + 8192u);
-        }
+        emitPlane(4 * tp + 2 * H + 1, h16B, uXw + 8192u);
       }
       ++wStep;
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");

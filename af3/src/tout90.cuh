@@ -5038,10 +5038,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       // (#342, 16-bit: only the f16 Q is left in the qkvg rows under Blk32K-only - write it dense, 256 B a pair)
       const bool cq = fl90::compactQEnv() >= 3 && fl90::blk32kOnlyEnv() && !fl90::PV_HACC_HOLD && L >= 256;
       uint8_t* buf = (cq && fl90::compactQEnv() >= 2) ? reinterpret_cast<uint8_t*>(FUSE_GIN.out) + (size_t)256 * L * L
-                   : fl90::v8tScratch(0, (size_t)L * (size_t)T * 32768u);
+                   : fl90::v8tScratch(0, (size_t)(fl90::blk32kPadOn(L) ? fl90::blk32kRows(L) : L) * (size_t)T * 32768u);
       if (buf) {
+        fl90::blk32kPadPoison(buf, L, T);
         p.mk8t = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, buf,
-                            { 32, 64, (uint64_t)8 * T, (uint64_t)L },
+                            { 32, 64, (uint64_t)8 * T, (uint64_t)(fl90::blk32kPadOn(L) ? fl90::blk32kRows(L) : L) },
                             { 64, 4096, (uint64_t)32768 * T },
                             { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
         p.blk32kOn = true;
@@ -5181,6 +5182,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       pb.bias_row = p.bias; pb.bias_col = FUSE_GIN_COL.bias;
       pb.col_q8 = reinterpret_cast<uint8_t*>(FUSE_GIN_COL.out);
       pb.col_blk32k = sh ? nullptr : pb.col_q8 + colQOff;
+      if (!sh) fl90::blk32kPadPoison(pb.col_blk32k, L, Tcol);   // (fable TEST AF3_BLK32K_PAD_FILL: the column's slab too - ChatGPT's review)
       pb.L = L; pb.tiles = p.tiles; pb.stride = p.stride; pb.T = Tcol;
       pb.qhs = p.qhs; pb.vs_row = p.vs; pb.vs_col = FUSE_GIN_COL.vScale;
       pb.qPk = p.qPk;

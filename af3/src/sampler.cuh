@@ -1059,7 +1059,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1067,35 +1067,135 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   auto isLate = [&](int step) -> bool {
     return lateEligible && levels[step] < lateSigma;
   };
-  // ToMA (2:1 high-noise within-step diffusion token merge): steps with levels[step-1] >= tomaSigma (default 256 A -> steps 1..36).
+  // ToMA (high-noise within-step diffusion token merge): Tier 1 at levels[step-1] >= tomaSigma (default 256 A),
+  // optional Tier 2 at tomaSigma2 <= levels[step-1] < tomaSigma (default 0 = off -> byte-exact parity with PR #1411).
   // Latch tomaEnabled() once at sample() entry so all prepare/capture/dispatch paths share one fold-consistent decision.
   const bool tomaWant = dfOpt && tomaEnabled();
-  int tomaCut = 1;
+  enum class TomaTierState { Off, Empty, NonMono, Fail, SkipT1Fail, Ok };
+  auto tierStateStr = [](TomaTierState s) -> const char* {
+    switch (s) {
+      case TomaTierState::Off: return "off";
+      case TomaTierState::Empty: return "empty";
+      case TomaTierState::NonMono: return "nonmono";
+      case TomaTierState::Fail: return "fail";
+      case TomaTierState::SkipT1Fail: return "skip_t1_fail";
+      case TomaTierState::Ok: return "ok";
+    }
+    return "off";
+  };
+  TomaTierState t1State = TomaTierState::Off, t2State = TomaTierState::Off;
+  int tomaCut = 1, tomaCut2 = 1;
+  int rawTomaCut = 1, rawTomaCut2 = 1;
   bool monoToma = true;
   if (tomaWant) {
-    const double tSig = tomaSigma();
-    tomaCut = steps + 1;
+    const double tSig = effectiveTomaSigma();
+    rawTomaCut = steps + 1;
     for (int step = 1; step <= steps; ++step) {
-      if (levels[step - 1] < tSig) { tomaCut = step; break; }
+      if (levels[step - 1] < tSig) { rawTomaCut = step; break; }
     }
-    for (int step = tomaCut; step <= steps; ++step) {
+    for (int step = rawTomaCut; step <= steps; ++step) {
       if (levels[step - 1] >= tSig) { monoToma = false; break; }
     }
-    const int tomaStepsWant = tomaCut - 1;
-    if (!monoToma || tomaStepsWant <= 0 || !prepareToma(*dfOpt, tomaStepsWant, tomaWant)) {
+    const int tomaStepsWant = rawTomaCut - 1;
+    if (!monoToma) {
+      t1State = TomaTierState::NonMono;
+      dfOpt->tomaFallback = "non_mono_sigma";
       tomaCut = 1;
-      dfOpt->toma = TomaPlan{};
+      dfOpt->toma2[0] = TomaPlan{};
+      dfOpt->toma2[1] = TomaPlan{};
+    } else if (tomaStepsWant <= 0) {
+      t1State = TomaTierState::Empty;
+      dfOpt->tomaFallback = "sigma_above_max";
+      tomaCut = 1;
+      dfOpt->toma2[0] = TomaPlan{};
+      dfOpt->toma2[1] = TomaPlan{};
+    } else if (!prepareToma(*dfOpt, tomaStepsWant, tomaWant)) {
+      t1State = TomaTierState::Fail;
+      tomaCut = 1;
+      dfOpt->toma2[0] = TomaPlan{};
+      dfOpt->toma2[1] = TomaPlan{};
+    } else {
+      t1State = TomaTierState::Ok;
+      tomaCut = rawTomaCut;
+    }
+    dfOpt->tomaTier2[0] = TomaPlan{};
+    dfOpt->tomaTier2[1] = TomaPlan{};
+    dfOpt->toma2Fallback = "none";
+    const double tSig2 = effectiveTomaSigma2();
+    if (tSig2 > 0.0 && tSig2 < tSig) {
+      if (t1State == TomaTierState::NonMono || t1State == TomaTierState::Fail) {
+        // Fail-closed: if Tier 1 was requested and failed preparation (or schedule was non-monotonic),
+        // do not silently expand Tier 2 into Tier 1's sigma band (preserves contiguous precomputeNow layout).
+        t2State = TomaTierState::SkipT1Fail;
+        dfOpt->toma2Fallback = "skip_t1_fail";
+        tomaCut2 = 1;
+      } else {
+        bool mono2 = true;
+        rawTomaCut2 = steps + 1;
+        for (int step = 1; step <= steps; ++step) {
+          if (levels[step - 1] < tSig2) { rawTomaCut2 = step; break; }
+        }
+        for (int step = rawTomaCut2; step <= steps; ++step) {
+          if (levels[step - 1] >= tSig2) { mono2 = false; break; }
+        }
+        const int baseCut = (t1State == TomaTierState::Ok && dfOpt->toma2[0].ready && tomaCut > 1) ? tomaCut : 1;
+        const int t2StepsWant = rawTomaCut2 - baseCut;
+        if (!mono2) {
+          t2State = TomaTierState::NonMono;
+          dfOpt->toma2Fallback = "non_mono_sigma";
+          tomaCut2 = 1;
+        } else if (t2StepsWant <= 0) {
+          t2State = TomaTierState::Empty;
+          dfOpt->toma2Fallback = "sigma_above_max";
+          tomaCut2 = 1;
+        } else if (!prepareToma2(*dfOpt, t2StepsWant, tomaWant)) {
+          t2State = TomaTierState::Fail;
+          tomaCut2 = 1;
+          dfOpt->tomaTier2[0] = TomaPlan{};
+          dfOpt->tomaTier2[1] = TomaPlan{};
+        } else {
+          t2State = TomaTierState::Ok;
+          tomaCut2 = rawTomaCut2;
+        }
+      }
     }
   } else if (dfOpt) {
-    dfOpt->toma = TomaPlan{};
+    dfOpt->toma2[0] = TomaPlan{};
+    dfOpt->toma2[1] = TomaPlan{};
+    dfOpt->tomaTier2[0] = TomaPlan{};
+    dfOpt->tomaTier2[1] = TomaPlan{};
+    dfOpt->tomaAnchorMask.clear();
+    dfOpt->tomaAnchors = 0; dfOpt->tomaAnchorPctCfg = 0; dfOpt->tomaChains = 0;
+    dfOpt->tomaFallback = lfmath::allowToma() ? "disabled_or_pv_off" : "no_toma_flag";
+    dfOpt->toma2Fallback = dfOpt->tomaFallback;
   }
-  const bool tomaReady = dfOpt && dfOpt->toma.ready && tomaCut > 1;
-  auto isToma = [&](int step) -> bool { return tomaReady && step < tomaCut; };
+  const bool tomaReady = dfOpt && dfOpt->toma2[0].ready && tomaCut > 1;
+  const bool toma2Ready = dfOpt && dfOpt->tomaTier2[0].ready && tomaCut2 > (tomaReady ? tomaCut : 1);
+  const bool tomaStagger1 = tomaReady && dfOpt->toma2[1].ready;
+  const bool tomaStagger2 = toma2Ready && dfOpt->tomaTier2[1].ready;
+  const bool tomaAnyStagger = tomaStagger1 || tomaStagger2;
+  auto isToma = [&](int step) -> int {
+    if (tomaReady && step < tomaCut) return 1;
+    if (toma2Ready && step < tomaCut2) return 2;
+    return 0;
+  };
+  auto isTierStagger = [&](int tier) -> bool {
+    if (tier == 1) return tomaStagger1;
+    if (tier == 2) return tomaStagger2;
+    return false;
+  };
+  auto tomaNmFor = [&](int tier, int phase) -> int {
+    if (!dfOpt) return 0;
+    if (tier == 1 && tomaReady) return tomaPlanFor(*dfOpt, 1, phase).nm;
+    if (tier == 2 && toma2Ready) return tomaPlanFor(*dfOpt, 2, phase).nm;
+    return dfOpt->n;
+  };
   // Independent Atom-ToMA step cut on levels[step-1] >= atom_toma::sigma() (does NOT assume ToMA is active or shares sigma).
   int atomTomaCut = 1;
+  int rawAtomTomaCut = 1;
   bool monoAtomToma = true;
   if (dfOpt && dfOpt->atoma.ready) {
-    const double aSig = atom_toma::sigma();
+    const double aSig = effectiveAtomTomaSigma();
     atomTomaCut = steps + 1;
     for (int step = 1; step <= steps; ++step) {
       if (levels[step - 1] < aSig) { atomTomaCut = step; break; }
@@ -1104,6 +1204,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       if (levels[step - 1] >= aSig) { monoAtomToma = false; break; }
     }
     if (!monoAtomToma || atomTomaCut <= 1) atomTomaCut = 1;
+    rawAtomTomaCut = atomTomaCut;
   }
   const bool atomTomaReady = dfOpt && dfOpt->atoma.ready && atomTomaCut > 1;
   auto isAtomToma = [&](int step) -> bool { return atomTomaReady && step < atomTomaCut; };
@@ -1115,28 +1216,38 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     CK(cudaMemsetAsync(dTomaTrace, 0, (size_t)steps * sizeof(int), STREAM));
     CK(cudaMemsetAsync(dTomaNm, 0, (size_t)steps * sizeof(int), STREAM));
   }
-  auto traceModeId = [&]() -> int { return (TOMA_ACTIVE ? 2 : 1) | (lfmath::DIFF_LATE_1A ? 4 : 0) | (ATOM_TOMA_ACTIVE ? 8 : 0); };
+  auto traceModeId = [&]() -> int { return (TOMA_ACTIVE == 2 ? 3 : (TOMA_ACTIVE == 1 ? 2 : 1)) | (lfmath::DIFF_LATE_1A ? 4 : 0) | (ATOM_TOMA_ACTIVE ? 8 : 0); };
   auto dumpTomaTrace = [&](int usedLoop, int usedUnroll) {
     if (!dTomaTrace) return;
     std::vector<int> hM(steps, 0), hNm(steps, 0);
     CK(cudaMemcpy(hM.data(), dTomaTrace, (size_t)steps * sizeof(int), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hNm.data(), dTomaNm, (size_t)steps * sizeof(int), cudaMemcpyDeviceToHost));
-    int nMerged = 0, nLate = 0, nAtomC = 0;
+    int nMerged1 = 0, nMerged2 = 0, nLate = 0, nAtomC = 0;
     for (int i = 0; i < steps; ++i) {
-      if ((hM[i] & 3) == 2) ++nMerged;
+      if ((hM[i] & 3) == 2) ++nMerged1;
+      if ((hM[i] & 3) == 3) ++nMerged2;
       if (hM[i] & 4) ++nLate;
       if (hM[i] & 8) ++nAtomC;
     }
+    const int nMerged = nMerged1 + nMerged2;
     auto atM = [&](int st) { return (st >= 1 && st <= steps) ? (hM[st - 1] & 3) : -1; };
     auto atL = [&](int st) { return (st >= 1 && st <= steps) ? ((hM[st - 1] >> 2) & 1) : -1; };
     auto atA = [&](int st) { return (st >= 1 && st <= steps) ? ((hM[st - 1] >> 3) & 1) : -1; };
     auto atN = [&](int st) { return (st >= 1 && st <= steps) ? hNm[st - 1] : -1; };
     fprintf(stderr,
-            "[TOMA_TRACE] loop=%d unroll=%d steps=%d n=%d nm=%d tomaCut=%d atomCut=%d merged=%d/%d atomCoarse=%d/%d late=%d/%d "
+            "[TOMA_TRACE] loop=%d unroll=%d steps=%d n=%d nm=%d nm_odd=%d nm2=%d nm2_odd=%d stagger=%d/%d "
+            "tomaCut=%d(raw=%d,%s) tomaCut2=%d(raw=%d,%s) atomCut=%d(raw=%d) merged=%d/%d (t1=%d t2=%d) atomCoarse=%d/%d late=%d/%d "
             "s1=%d(%d,a%d) s2=%d(%d,a%d) s36=%d(%d,a%d) s37=%d(%d,a%d) s200=%d(%d,a%d) "
             "ml160=%d/%d ml172=%d/%d ml173=%d/%d\n",
-            usedLoop, usedUnroll, steps, dfOpt ? dfOpt->n : 0, tomaReady ? dfOpt->toma.nm : (dfOpt ? dfOpt->n : 0),
-            tomaCut, atomTomaCut, nMerged, steps, nAtomC, steps, nLate, steps,
+            usedLoop, usedUnroll, steps, dfOpt ? dfOpt->n : 0,
+            tomaReady ? dfOpt->toma2[0].nm : (dfOpt ? dfOpt->n : 0),
+            tomaStagger1 ? dfOpt->toma2[1].nm : (tomaReady ? dfOpt->toma2[0].nm : (dfOpt ? dfOpt->n : 0)),
+            toma2Ready ? dfOpt->tomaTier2[0].nm : (dfOpt ? dfOpt->n : 0),
+            tomaStagger2 ? dfOpt->tomaTier2[1].nm : (toma2Ready ? dfOpt->tomaTier2[0].nm : (dfOpt ? dfOpt->n : 0)),
+            (int)tomaStagger1, (int)tomaStagger2,
+            tomaCut, rawTomaCut, tierStateStr(t1State),
+            tomaCut2, rawTomaCut2, tierStateStr(t2State),
+            atomTomaCut, rawAtomTomaCut, nMerged, steps, nMerged1, nMerged2, nAtomC, steps, nLate, steps,
             atM(1), atN(1), atA(1), atM(2), atN(2), atA(2),
             atM(36), atN(36), atA(36), atM(37), atN(37), atA(37), atM(200), atN(200), atA(200),
             atM(160), atL(160), atM(172), atL(172), atM(173), atL(173));
@@ -1163,13 +1274,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
   const int loopSteps = steps - 1;
   const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
-  if (atomTomaReady && atom_toma::align4() && !atom_toma::identity() && unroll > 1 && atomTomaCut > 2 && atomTomaCut <= steps) {
+  // Keep Tier-1 / Tier-2 sigma boundaries strictly invariant to loopPath and AF3_LOOP_UNROLL:
+  // pushSpan splits any non-multiple remainder into prefix bodies before the unrolled main body.
+  if (loopPath && atomTomaReady && atom_toma::align4() && !atom_toma::identity() && unroll > 1 && atomTomaCut > 2 && atomTomaCut <= steps) {
     const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
+    const int c02 = (toma2Ready && tomaCut2 > 1) ? std::min(tomaCut2, steps + 1) : 1;
     const int c2 = (lateEligible && cutStep > 2 && cutStep <= steps) ? cutStep : (steps + 1);
     const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
     const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
     int prevCut = 0, nextCut = steps + 1;
-    for (int c : {c0, c1, c2, steps + 1}) {
+    for (int c : {c0, c02, c1, c2, steps + 1}) {
       if (c > 2 && c < atomTomaCut) prevCut = std::max(prevCut, c);
       if (c >= atomTomaCut && c <= steps + 1) nextCut = std::min(nextCut, c);
     }
@@ -1183,27 +1297,72 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
     }
   }
-  if (dfOpt) dfOpt->preWinWant = loopPath ? unroll : 0;
+  if (dfOpt) dfOpt->preWinWant = loopPath ? std::max(unroll, tomaAnyStagger ? 2 : 1) : 0;
 #else
   if (dfOpt) dfOpt->preWinWant = 0;
 #endif
-  // Default on in 8-bit --approx=2, by noise level and so at any step count or schedule: from the first step that ends below 8.2 A
-  // (AF3_DTRIM16_SIGMA; moved up to whole loop bodies, as c1 below) to the first step that ends below .08 A; steps 93..160 of
-  // the default 200. AF3_QKVG8_WIN=0 = off, a:b = steps a <= step < b. The blocks: AF3_QKVG8_WIN_BLK (6..11).
+  if (dfOpt && tomaStatsOn()) {
+    const int nTok = dfOpt->n;
+    const int nmEven = tomaReady ? dfOpt->toma2[0].nm : nTok;
+    const int nmOdd = tomaStagger1 ? dfOpt->toma2[1].nm : nmEven;
+    const int nm2Even = toma2Ready ? dfOpt->tomaTier2[0].nm : nTok;
+    const int nm2Odd = tomaStagger2 ? dfOpt->tomaTier2[1].nm : nm2Even;
+    const int t1StepsEff = tomaReady ? (tomaCut - 1) : 0;
+    const int t2Start = tomaReady ? tomaCut : 1;
+    const int t2StepsEff = toma2Ready ? (tomaCut2 - t2Start) : 0;
+    const double ancPct = nTok > 0 ? (100.0 * (double)dfOpt->tomaAnchors / (double)nTok) : 0.0;
+    fprintf(stderr,
+            "[TOMA_STATS] n=%d chains=%d nm_even=%d nm_odd=%d grp=%d nm2_even=%d nm2_odd=%d grp2=%d stagger=%d/%d anchors=%d(%.2f%%,cfg=%d%%) "
+            "toma_steps=%s(%d/%d,sig>=%.1f,state=%s) toma2_steps=%s(%d/%d,sig2>=%.1f,state=%s) atom_toma=%s(%d/%d,raw=%d,atoms=%d/%d) "
+            "sparse_trunk=mode%d(%d/%d_passes,sp_calls=%u,dense_calls=%u,status=%s) fallback=%s/%s\n",
+            nTok, dfOpt->tomaChains, nmEven, nmOdd, tomaGroup(), nm2Even, nm2Odd, tomaGroup2(),
+            (int)tomaStagger1, (int)tomaStagger2,
+            dfOpt->tomaAnchors, ancPct, dfOpt->tomaAnchorPctCfg,
+            tomaReady ? ("1.." + std::to_string(tomaCut - 1)).c_str() : "none",
+            t1StepsEff, steps, effectiveTomaSigma(), tierStateStr(t1State),
+            toma2Ready ? (std::to_string(t2Start) + ".." + std::to_string(tomaCut2 - 1)).c_str() : "none",
+            t2StepsEff, steps, effectiveTomaSigma2(), tierStateStr(t2State),
+            atomTomaReady ? ("1.." + std::to_string(atomTomaCut - 1)).c_str() : "none",
+            atomTomaReady ? (atomTomaCut - 1) : 0, steps, rawAtomTomaCut > 1 ? (rawAtomTomaCut - 1) : 0,
+            atomTomaReady ? dfOpt->atoma.coarseReal : 0, atomTomaReady ? dfOpt->atoma.fullReal : 0,
+            fl90::spModeEnv(), fl90::SPARSE_TRUNK_PASSES, fl90::SPARSE_TRUNK_TOTAL,
+            fl90::SPARSE_CALLS, fl90::SPARSE_DENSE_CALLS, fl90::SPARSE_TRUNK_REASON,
+            dfOpt->tomaFallback.c_str(), dfOpt->toma2Fallback.c_str());
+  }
+  if (anyTrace) {
+#if CUDART_VERSION >= 12040
+    const int logLoop = loopPath ? 1 : 0, logUnroll = unroll;
+#else
+    const int logLoop = 0, logUnroll = 1;
+#endif
+    fprintf(stderr,
+            "[TOMA_STEPS] steps=%d loop=%d unroll=%d tomaCut=%d(raw=%d,steps=%d,sig=%.1f,state=%s) "
+            "toma2Cut=%d(raw=%d,steps=%d,sig2=%.1f,state=%s) atomTomaCut=%d(raw=%d,steps=%d,sig=%.1f)\n",
+            steps, logLoop, logUnroll,
+            tomaCut, rawTomaCut, tomaReady ? (tomaCut - 1) : 0, effectiveTomaSigma(), tierStateStr(t1State),
+            tomaCut2, rawTomaCut2, toma2Ready ? (tomaCut2 - (tomaReady ? tomaCut : 1)) : 0, effectiveTomaSigma2(), tierStateStr(t2State),
+            atomTomaCut, rawAtomTomaCut, atomTomaReady ? (atomTomaCut - 1) : 0, effectiveAtomTomaSigma());
+  }
+  // (C366: preserve the original aligned 8.2 A cut for high-noise TOK_SP, independent of trim dials: steps 93..steps at 200 / unroll=4)
+  int fine8ACut = steps + 1, winBAuto = steps + 1;
+  for (int step = steps; step >= 1; --step) {
+    if (levels[step] < dTrimSigma()) fine8ACut = step;
+    if (levels[step] < 0.08) winBAuto = step;
+  }
+#if CUDART_VERSION >= 12040
+  if (fine8ACut <= steps && fine8ACut < winBAuto)
+    fine8ACut = winBAuto - (winBAuto - fine8ACut) / unroll * unroll;
+#endif
+  // Default on in 8-bit --approx=2, by noise level and so at any step count or schedule: from step 2 to the first step that
+  // ends below .08 A (2:161 of the default 200; rollback: AF3_QKVG8_WIN=93:161). AF3_QKVG8_WIN=0 = off, a:b = steps a <= step < b.
+  // The blocks: AF3_QKVG8_WIN_BLK (7:9).
   static const std::pair<int, int> qkvgWinEnv = []() -> std::pair<int, int> {
     int a = -1, b = 0;
     if (const char* s = getenv("AF3_QKVG8_WIN")) { if (sscanf(s, "%d:%d", &a, &b) != 2) a = b = 0; }
     return {a, b};
   }();
   std::pair<int, int> qkvgWinParsed = qkvgWinEnv;
-  if (qkvgWinEnv.first < 0) {
-    int a = steps + 1, b = steps + 1;
-    for (int step = steps; step >= 1; --step) { if (levels[step] < dTrimSigma()) a = step; if (levels[step] < 0.08) b = step; }
-#if CUDART_VERSION >= 12040
-    a = b - (b - a) / unroll * unroll;
-#endif
-    qkvgWinParsed = {a, b};
-  }
+  if (qkvgWinEnv.first < 0) qkvgWinParsed = {2, winBAuto};
   const int qkWinA = std::max(2, qkvgWinParsed.first), qkWinB = std::min(steps + 1, qkvgWinParsed.second);
   const bool qkWinOn = dfOpt && qkWinB > qkWinA && fp8TriHopper() && lfmath::allowApprox2() &&
                        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE;
@@ -1225,14 +1384,17 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;   // (#516: no plan crosses folds)
     lfmath::DIFF_LATE_1A = isLate(1);
     lfmath::DTRIM_LATE = trimCut <= 1;
+    lfmath::DIFF_FINE_8A = fine8ACut <= 1;
     TOMA_ACTIVE = isToma(1);
+    TOMA_PHASE = (TOMA_ACTIVE > 0) ? tomaPhaseForStep(1, isTierStagger(TOMA_ACTIVE)) : 0;
     ATOM_TOMA_ACTIVE = isAtomToma(1);
     lfmath::ATOM_E8_USED = false;
     lfmath::ATOM_FFN_E8_USED = false;
-    if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, 0, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : dfOpt->n, steps);
+    if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, 0, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
-    TOMA_ACTIVE = false;
+    TOMA_ACTIVE = 0;
+    TOMA_PHASE = 0;
     ATOM_TOMA_ACTIVE = false;
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
       std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
@@ -1263,21 +1425,69 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const auto warmKey = std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns);
         if (warmedQkWin != warmKey) {
           const DtLnPlan svPlan = DT_LN_PLAN, svUsed = DT_LN_USED;
-          const bool svByAgg = DT_LN_BY_AGG, svCap = DT_LN_CAPTURE, svPre = DT_PRE_ON, svTrim = lfmath::DTRIM_LATE;
+          const bool svByAgg = DT_LN_BY_AGG, svCap = DT_LN_CAPTURE, svPre = DT_PRE_ON, svTrim = lfmath::DTRIM_LATE, svFine8A = lfmath::DIFF_FINE_8A;
           const DtLastRes svLast = DT_LAST_RES;
           DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;
           DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
-          if (dfOpt->usePre && dfOpt->preG && dfOpt->preWin) preGFill(*dfOpt, nullptr, std::max(1, dfOpt->preTomaSteps), 1);
+          if (dfOpt->usePre && dfOpt->preG && dfOpt->preWin) preGFill(*dfOpt, nullptr, std::max(1, dfOpt->preTomaSteps + dfOpt->preToma2Steps), 1, false, 0);
           dtCondOffZero();
-          TOMA_ACTIVE = false; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_QKVG8_WIN = true;
+          TOMA_ACTIVE = 0; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_FINE_8A = qkWinA >= fine8ACut; lfmath::DIFF_QKVG8_WIN = true;
           static const bool warmBlkOn = !(getenv("AF3_QKVG8_WIN_WARM_BLK") && !atoi(getenv("AF3_QKVG8_WIN_WARM_BLK")));
-          DT_QKWIN_WARM = warmBlkOn && !tomaReady && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
+          DT_QKWIN_WARM = warmBlkOn && !tomaReady && !toma2Ready && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
           denoiseCore(*dfOpt, dNoisy, tHats[1]);
           DT_QKWIN_WARM = false;
-          lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim;
+          lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
           DT_PRE_ON = svPre; DT_LAST_RES = svLast;
           warmedQkWin = warmKey;
+        }
+      }
+      // Eagerly warm every active merged (tier, phase) shape not already run on step 1 once per (scratch gen, n, ns, tier, ph, nm, atoma, win, fine8A)
+      // outside CUDA graph capture so all weight packs, scratch buffers, and kernel attributes exist before capture.
+      if (tomaReady || toma2Ready) {
+        static LF_TLS std::set<std::tuple<uint64_t, int, int, int, int, int, bool, bool, bool>> warmedTomaShapes;
+        static const bool hookWarmedTomaShapes = (FORGET_HOOKS.push_back([] { warmedTomaShapes.clear(); }), true);
+        (void)hookWarmedTomaShapes;
+        const int s1Tier = isToma(1);
+        const int s1Ph = (s1Tier > 0) ? tomaPhaseForStep(1, isTierStagger(s1Tier)) : 0;
+        if (s1Tier > 0) {
+          warmedTomaShapes.insert(std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, s1Tier, s1Ph, tomaNmFor(s1Tier, s1Ph), isAtomToma(1), false, fine8ACut <= 1));
+        }
+        auto warmTomaShape = [&](int tier, int ph, int sampleStep) {
+          if (sampleStep < 2 || sampleStep > steps) return;
+          const int nmW = tomaNmFor(tier, ph);
+          const bool warmAtoma = isAtomToma(sampleStep);
+          const bool warmWin = isQkWin(sampleStep);
+          const bool warmFine8A = sampleStep >= fine8ACut;
+          const auto tKey = std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns, tier, ph, nmW, warmAtoma, warmWin, warmFine8A);
+          if (!warmedTomaShapes.insert(tKey).second) return;
+          const DtLnPlan svPlan = DT_LN_PLAN, svUsed = DT_LN_USED;
+          const bool svByAgg = DT_LN_BY_AGG, svCap = DT_LN_CAPTURE, svPre = DT_PRE_ON, svTrim = lfmath::DTRIM_LATE, svFine8A = lfmath::DIFF_FINE_8A;
+          const DtLastRes svLast = DT_LAST_RES;
+          DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;
+          DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
+          if (dfOpt->usePre && dfOpt->preG && dfOpt->preWin) preGFill(*dfOpt, nullptr, sampleStep - 1, 1, false, tier);
+          dtCondOffZero();
+          TOMA_ACTIVE = tier; TOMA_PHASE = ph; ATOM_TOMA_ACTIVE = warmAtoma;
+          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = warmFine8A; lfmath::DIFF_QKVG8_WIN = warmWin;
+          denoiseCore(*dfOpt, dNoisy, tHats[sampleStep - 1]);
+          TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
+          lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
+          DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
+          DT_PRE_ON = svPre; DT_LAST_RES = svLast;
+        };
+        if (tomaReady && tomaCut > 2) {
+          warmTomaShape(1, tomaPhaseForStep(2, tomaStagger1), 2);
+          if (tomaStagger1 && tomaCut > 3) warmTomaShape(1, tomaPhaseForStep(3, true), 3);
+        }
+        if (toma2Ready) {
+          const int t2First = std::max(2, tomaReady ? tomaCut : 2);
+          if (t2First < tomaCut2) {
+            warmTomaShape(2, tomaPhaseForStep(t2First, tomaStagger2), t2First);
+            if (tomaStagger2 && t2First + 1 < tomaCut2) {
+              warmTomaShape(2, tomaPhaseForStep(t2First + 1, true), t2First + 1);
+            }
+          }
         }
       }
       // Capture steps 2..steps into CUDA conditional while-loop graphs.
@@ -1332,9 +1542,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         if (afw.e8) lfmath::ATOM_E8_USED = true;
         if (afw.ffnE8) lfmath::ATOM_FFN_E8_USED = true;
       }
-      if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
+      destroyDiffusionGraphs(*dfOpt);
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
-      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false) {
+      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0) {
       // (the step's slice of the single conditioning has no reader when the transformer takes its per-level products ready made:
       //  only the noise conditioning's projection is copied then. AF3_DC_SINGLE_COPY=1 copies both; -1 poisons the plane, a test)
       static const int dcCopyEnv = getenv("AF3_DC_SINGLE_COPY") ? atoi(getenv("AF3_DC_SINGLE_COPY")) : 0;
@@ -1347,13 +1557,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const unsigned augPerSample = (unsigned)((atoms + 255) / 256);
       const unsigned augBlocks = augPerSample * (unsigned)ns;
       const unsigned preBlocks = (unsigned)((mx4 + 255) / 256);
-      const bool packedTomaG = dfOpt->preG && dfOpt->preTomaSteps > 0;
-      const bool useTomaRow = packedTomaG && tomaActive;
+      const bool packedTomaG = dfOpt->preG && (dfOpt->preTomaSteps > 0 || dfOpt->preToma2Steps > 0);
+      const bool useT1Row = packedTomaG && (tomaActive == 1) && dfOpt->preTomaSteps > 0;
+      const bool useT2Row = packedTomaG && (tomaActive == 2) && dfOpt->preToma2Steps > 0;
       const unsigned long long stepOffN = dfOpt->preG ? (packedTomaG ? (unsigned long long)dfOpt->preLdn : (unsigned long long)fn * dfOpt->preLdn) : 0ull;
       const unsigned long long stepOffR = dfOpt->preG ? (packedTomaG ? (unsigned long long)dfOpt->preLdr : (unsigned long long)fn * dfOpt->preLdr) : 0ull;
-      const size_t dtBaseRow = (packedTomaG && !useTomaRow) ? dfOpt->preTomaBaseRow : 0u;
-      const int dtBaseStep = (packedTomaG && !useTomaRow) ? dfOpt->preTomaSteps : 0;
-      const int dtRowStride = packedTomaG ? (useTomaRow ? dfOpt->preTomaNm : dfOpt->n) : 0;
+      const size_t dtBaseRow = useT1Row ? 0u : (useT2Row ? dfOpt->preTomaBaseRow : (packedTomaG ? dfOpt->preToma2BaseRow : 0u));
+      const int dtBaseStep = useT1Row ? 0 : (useT2Row ? dfOpt->preTomaSteps : (packedTomaG ? (dfOpt->preTomaSteps + dfOpt->preToma2Steps) : 0));
+      const int dtRowStride = useT1Row ? dfOpt->preTomaNm : (useT2Row ? dfOpt->preToma2Nm : (packedTomaG ? dfOpt->n : 0));
       static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
       static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
       const Gather q2t = gatherOf("batch.queriesToTokenAtoms");
@@ -1368,13 +1579,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       float4* dPartial = (fuseStep && diffBndOn) ? scratch<float4>("sample.partial", (size_t)ns * ctasPerSample) : nullptr;
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
-      TOMA_ACTIVE = tomaActive && tomaReady;
+      TOMA_ACTIVE = (tomaActive == 2 && toma2Ready) ? 2 : ((tomaActive == 1 && tomaReady) ? 1 : 0);
+      const bool stagBody = (TOMA_ACTIVE > 0) && isTierStagger(TOMA_ACTIVE);
       ATOM_TOMA_ACTIVE = atomaActive && atomTomaReady;
       const Gather q2tUse = ATOM_TOMA_ACTIVE ? dfOpt->atoma.ovr.q2tBcast : q2t;
       const size_t q1Use = ATOM_TOMA_ACTIVE ? dfOpt->atoma.q1C : q1;
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
       DT_LN_CAPTURE = true;
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
+      TOMA_PHASE = stagBody ? (tomaPhase0 ^ (bodyStep & 1)) : 0;
       static const bool bridgeOn = !(getenv("AF3_CENTROID_BRIDGE") && !atoi(getenv("AF3_CENTROID_BRIDGE")));
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
       const int preSlot = (dfOpt->preG && dfOpt->preWin) ? bodyStep : -1;
@@ -1396,7 +1609,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       if (dTomaTrace) {
         tomaTraceStepK<<<1, 1, 0, STREAM>>>(dLoopState, 0, dTomaTrace, dTomaNm,
-            traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : dfOpt->n, steps);
+            traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
       }
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep) { DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn; }
@@ -1426,7 +1639,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       }
       DT_LN_CAPTURE = false;
-      TOMA_ACTIVE = false;
+      TOMA_ACTIVE = 0;
+      TOMA_PHASE = 0;
       ATOM_TOMA_ACTIVE = false;
       static const int forceOvfPhase = getenv("AF3_LOOP_FORCE_OVF_PHASE") ? atoi(getenv("AF3_LOOP_FORCE_OVF_PHASE")) : 0;
       if (forceOvfPhase && !fl90::PV_HACC_OFF && forceOvfPhase == (lfmath::DIFF_LATE_1A ? 2 : 1)) {
@@ -1435,7 +1649,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       };
-      auto buildLoop = [&](int stopAt, int bodySteps, bool tomaActive = false, bool atomaActive = false) -> cudaGraphExec_t {
+      auto buildLoop = [&](int stopAt, int bodySteps, int tomaActive = 0, bool atomaActive = false, int tomaPhase0 = 0) -> cudaGraphExec_t {
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
         cudaGraphConditionalHandle condH{};
@@ -1451,7 +1665,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #else
         CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
 #endif
-        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive);
+        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps, tomaActive, atomaActive, tomaPhase0);
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -1501,28 +1715,48 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
       // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for workloads up to AF3_TOMA_HEAD_MAXR (default rows <= 7040),
       // finish steps 2..36 in the one-step prefix head while the host captures the remaining phases (#839).
-      if ((tomaReady && tomaCut > 1) || (atomTomaReady && atomTomaCut > 1) || qkWinOn) {
+      if ((tomaReady && tomaCut > 1) || (toma2Ready && tomaCut2 > 1) || (atomTomaReady && atomTomaCut > 1) || qkWinOn || (fine8ACut <= steps && trimCut > steps)) {
         const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
+        const int c02 = (toma2Ready && tomaCut2 > 1) ? std::min(tomaCut2, steps + 1) : 1;
         const int cAtom = (atomTomaReady && atomTomaCut > 1) ? std::min(atomTomaCut, steps + 1) : 1;
         const int c2 = wantSplit ? cutStep : (steps + 1);
         const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
         const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
-        struct TPh { int stopAt, bodySteps; bool toma, atoma, late, fine, win; };
+        struct TPh { int stopAt, bodySteps, toma; bool atoma, late, fine, win, fine8A; int tomaPhase0; };
         std::vector<TPh> ph;
-        auto pushSpan = [&](int start, int end, bool toma, bool atoma, bool late, bool fine, bool win) {
+        auto pushSpan = [&](int start, int end, int toma, bool atoma, bool late, bool fine, bool win, bool fine8A) {
           if (start > end) return;
           const int len = end - start + 1;
+          if (toma > 0 && isTierStagger(toma)) {
+            const int stepUnit = (unroll >= 2 && (unroll & 1) == 0) ? unroll : 2;
+            int cur = start;
+            int rem = len % stepUnit;
+            if (rem >= 2) {
+              const int evenRem = rem & ~1;
+              ph.push_back({ cur + evenRem - 1, 2, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true) });
+              cur += evenRem;
+              rem -= evenRem;
+            }
+            if (rem == 1) {
+              ph.push_back({ cur, 1, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true) });
+              cur += 1;
+            }
+            if (cur <= end) {
+              ph.push_back({ end, stepUnit, toma, atoma, late, fine, win, fine8A, tomaPhaseForStep(cur, true) });
+            }
+            return;
+          }
           if (unroll > 1 && len >= unroll) {
             const int rem = len % unroll;
-            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win });
-            ph.push_back({ end, unroll, toma, atoma, late, fine, win });
+            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win, fine8A, 0 });
+            ph.push_back({ end, unroll, toma, atoma, late, fine, win, fine8A, 0 });
           } else {
-            ph.push_back({ end, 1, toma, atoma, late, fine, win });
+            ph.push_back({ end, 1, toma, atoma, late, fine, win, fine8A, 0 });
           }
         };
         std::vector<int> cuts;
         auto addCut = [&](int c) { if (c > 2 && c <= steps) cuts.push_back(c); };
-        addCut(c0); addCut(cAtom); addCut(c1); addCut(c2);
+        addCut(c0); addCut(c02); addCut(cAtom); addCut(c1); addCut(c2); addCut(fine8ACut);
         if (qkWinOn) { addCut(qkWinA); addCut(qkWinB); }
         std::sort(cuts.begin(), cuts.end());
         cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
@@ -1533,11 +1767,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         for (size_t ci = 0; ci < cuts.size(); ++ci) {
           const int en = cuts[ci] - 1;
           if (st > en) { st = cuts[ci]; continue; }
-          const bool phToma = (c0 > 1) && (st < c0);
+          const int phToma = (c0 > 1 && st < c0) ? 1 : ((c02 > 1 && st < c02) ? 2 : 0);
           const bool phAtoma = (cAtom > 1) && (st < cAtom);
           const bool phLate = wantSplit ? (st >= cutStep) : (lateEligible && cutStep <= 2);
           const bool phFine = (c1 <= steps) ? (st >= c1) : (trimCut <= steps);
           const bool phWin = isQkWin(st);
+          const bool phFine8A = st >= fine8ACut;
           if (ci == 0 && unroll > 1 && (en - st + 1) >= 3 * unroll) {
             const int spanLen = en - st + 1;
             // (#839, Danial Gharaie) Finish a short ToMA prefix in the 1-step head while the host captures
@@ -1546,21 +1781,36 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             static const int maxREnv = getenv("AF3_TOMA_HEAD_MAXR") ? atoi(getenv("AF3_TOMA_HEAD_MAXR")) : -1;
             const size_t maxR = (maxREnv >= 0) ? (size_t)maxREnv : 7040u;
             const size_t tomaRows = (size_t)std::max(5, ns) * (size_t)dfOpt->n;
-            const bool finishToma = ((phToma && cuts[ci] == c0) || (!phToma && phAtoma && cuts[ci] == cAtom)) &&
-                                    cuts[ci] <= steps && spanLen <= 36 && tomaRows <= maxR;
+            static const int maxSEnv = getenv("AF3_TOMA_HEAD_MAXS") ? atoi(getenv("AF3_TOMA_HEAD_MAXS")) : -1;
+            const int maxSpan = (maxSEnv >= 0) ? maxSEnv : (toma2Ready ? 96 : 36);
+            const bool finishToma = (((phToma == 1) && cuts[ci] == c0) || ((phToma == 2) && cuts[ci] == c02) || (!phToma && phAtoma && cuts[ci] == cAtom)) &&
+                                    cuts[ci] <= steps && spanLen <= maxSpan && tomaRows <= maxR;
             // (#1114: with the Q / K window a short job runs its whole first phase in the one-step head: 12 steps are over before the
             //  host has captured the phases behind it. H100 SXM, diffusion: -2.9 ms at 200 tokens, +.6 to 1.6 at 400-1,400 where the
             //  extra loop turn a step costs more, so up to 1,500 rows (300 tokens x 5 samples). AF3_QKVG8_WIN_HEAD=0 / 1 forces it)
             static const int winHeadEnv = getenv("AF3_QKVG8_WIN_HEAD") ? atoi(getenv("AF3_QKVG8_WIN_HEAD")) : -1;
             const bool winHeadOn = winHeadEnv >= 0 ? winHeadEnv != 0 : tomaRows <= 1500;
             const bool finishFirst = finishToma || (winHeadOn && qkWinOn && cuts[ci] <= steps);
-            const int headN = finishFirst ? spanLen : (spanLen % unroll + 2 * unroll);
-            lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin;
-            headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma);
-            CK(cudaGraphLaunch(headExec, STREAM));
-            if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin });
+            if (phToma > 0 && isTierStagger(phToma)) {
+              int headN = finishFirst ? (spanLen & ~1) : (((spanLen % unroll) & ~1) + 2 * unroll);
+              if (headN > spanLen) headN = spanLen & ~1;
+              if (headN >= 2) {
+                lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin; lfmath::DIFF_FINE_8A = phFine8A;
+                headExec = buildLoop(st - 1 + headN, 2, phToma, phAtoma, tomaPhaseForStep(st, true));
+                CK(cudaGraphLaunch(headExec, STREAM));
+                if (st + headN <= en) pushSpan(st + headN, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
+              } else {
+                pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
+              }
+            } else {
+              const int headN = finishFirst ? spanLen : (spanLen % unroll + 2 * unroll);
+              lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin; lfmath::DIFF_FINE_8A = phFine8A;
+              headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma, 0);
+              CK(cudaGraphLaunch(headExec, STREAM));
+              if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin, phFine8A, 0 });
+            }
           } else {
-            pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin);
+            pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
           }
           st = cuts[ci];
         }
@@ -1570,7 +1820,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                   atom_toma::align4() ? 1 : 0, dfOpt->preG ? 1 : 0, M.flag("diffusion.transformer.noResidual") ? 1 : 0);
           for (const auto& p : ph) {
             fprintf(stderr, " [stop=%d b=%d t=%d a=%d l=%d f=%d]",
-                    p.stopAt, p.bodySteps, p.toma ? 1 : 0, p.atoma ? 1 : 0, p.late ? 1 : 0, p.fine ? 1 : 0);
+                    p.stopAt, p.bodySteps, p.toma, p.atoma ? 1 : 0, p.late ? 1 : 0, p.fine ? 1 : 0);
           }
           fprintf(stderr, "\n");
         }
@@ -1594,28 +1844,30 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
           bodies[i] = np.conditional.phGraph_out[0]; prev = node;
         }
-        bool prevWasToma = (c0 > 1), prevWin = isQkWin(2);
+        int prevTomaTier = headExec ? isToma(2) : isToma(1);
+        bool prevWin = isQkWin(2);
         for (size_t i = 0; i < ph.size(); ++i) {
           lfmath::DIFF_LATE_1A = ph[i].late;
           lfmath::DTRIM_LATE = ph[i].fine;
           lfmath::DIFF_QKVG8_WIN = ph[i].win;
+          lfmath::DIFF_FINE_8A = ph[i].fine8A;
           if (ph[i].win != prevWin) DT_LN_PLAN = DtLnPlan{};       // (the plan's block-0 row is of the other mode)
           prevWin = ph[i].win;
-          if (prevWasToma && !ph[i].toma) {
-            // Transitioning from merged Phase 1 to full-resolution Phase 2: prime full-n act16 eligibility and reset block-0 LN plan.
+          if (ph[i].toma != prevTomaTier) {
             DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false;
+            const int nmNext = tomaNmFor(ph[i].toma, ph[i].tomaPhase0);
             const int Cdt = (int)M.meta("diffusion.transformer.channels");
             const int ldnDt = TCACHE.nblocks * 4 * Cdt, ldrDt = TCACHE.nblocks * 2 * Cdt;
             const bool noResDt = M.flag("diffusion.transformer.noResidual");
             DT_DEFER_LAST = DIFF_HALF && !splitTokens() && Cdt == 768 && dec16On();
-            DT_ACT16_WANT = actBf16Eligible(dfOpt->n, ns * dfOpt->n, Cdt, ldrDt, ldnDt, false, noResDt);
-            DT_ACT16_F16_WANT = DT_ACT16_WANT && TCACHE.nblocks <= 24 && actF16Eligible(dfOpt->n, ns * dfOpt->n, Cdt, ldrDt, ldnDt, false, noResDt);
+            DT_ACT16_WANT = actBf16Eligible(nmNext, ns * nmNext, Cdt, ldrDt, ldnDt, false, noResDt);
+            DT_ACT16_F16_WANT = DT_ACT16_WANT && TCACHE.nblocks <= 24 && actF16Eligible(nmNext, ns * nmNext, Cdt, ldrDt, ldnDt, false, noResDt);
             DT_DEFER_LAST = false;
           }
-          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma);
-          prevWasToma = ph[i].toma;
+          captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma, ph[i].tomaPhase0);
+          prevTomaTier = ph[i].toma;
         }
-        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false;
+        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -1633,7 +1885,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const int c1 = c2 - (c2 - trimCut) / unroll * unroll;                      // (at or just after trimCut, whole bodies to c2)
         const int headN = (c1 - 2) % unroll + 4 * unroll;
         if (trimCut < c2 && c1 < c2 && (steps + 1 - c2) % unroll == 0 && c1 - 2 >= headN + unroll) {
-          lfmath::DIFF_LATE_1A = lateEligible && cutStep <= 2; lfmath::DTRIM_LATE = false;
+          lfmath::DIFF_LATE_1A = lateEligible && cutStep <= 2; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
           cudaGraphExec_t headExec = buildLoop(1 + headN, 1);
           CK(cudaGraphLaunch(headExec, STREAM));
           struct Ph { int stopAt; bool late, fine; };
@@ -1660,10 +1912,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             bodies[i] = np.conditional.phGraph_out[0]; prev = node;
           }
           for (size_t i = 0; i < ph.size(); ++i) {
-            lfmath::DIFF_LATE_1A = ph[i].late || (lateEligible && cutStep <= 2); lfmath::DTRIM_LATE = ph[i].fine;
+            lfmath::DIFF_LATE_1A = ph[i].late || (lateEligible && cutStep <= 2); lfmath::DTRIM_LATE = ph[i].fine; lfmath::DIFF_FINE_8A = ph[i].fine;
             captureBody(bodies[i], hs[i], ph[i].stopAt, unroll);
           }
-          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false;
+          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
           cudaGraphExec_t exec = nullptr;
           CK(cudaGraphInstantiate(&exec, outer, 0));
           CK(cudaGraphDestroy(outer));
@@ -1674,6 +1926,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           return positions;
         }
         lfmath::DTRIM_LATE = trimCut <= steps;                                     // (no room for the phases: the finer rounding throughout)
+        lfmath::DIFF_FINE_8A = fine8ACut <= steps;
       }
       if (!wantSplit) {
         lfmath::DIFF_LATE_1A = (lateEligible && cutStep <= 2);
@@ -1751,12 +2004,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       lfmath::DIFF_LATE_1A = isLate(step);
       lfmath::DTRIM_LATE = step >= trimCut;
       lfmath::DIFF_QKVG8_WIN = isQkWin(step);
+      lfmath::DIFF_FINE_8A = step >= fine8ACut;
       TOMA_ACTIVE = isToma(step);
+      TOMA_PHASE = (TOMA_ACTIVE > 0) ? tomaPhaseForStep(step, isTierStagger(TOMA_ACTIVE)) : 0;
       ATOM_TOMA_ACTIVE = isAtomToma(step);
-      if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : dfOpt->n, steps);
+      if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
-      TOMA_ACTIVE = false;
+      TOMA_ACTIVE = 0;
+      TOMA_PHASE = 0;
       ATOM_TOMA_ACTIVE = false;
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
     }
@@ -1769,16 +2025,19 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     lfmath::DIFF_LATE_1A = isLate(step);
     lfmath::DTRIM_LATE = step >= trimCut;
     lfmath::DIFF_QKVG8_WIN = isQkWin(step);
+    lfmath::DIFF_FINE_8A = step >= fine8ACut;
     TOMA_ACTIVE = isToma(step);
+    TOMA_PHASE = (TOMA_ACTIVE > 0) ? tomaPhaseForStep(step, isTierStagger(TOMA_ACTIVE)) : 0;
     ATOM_TOMA_ACTIVE = isAtomToma(step);
-    if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : (dfOpt ? dfOpt->n : 0), steps);
+    if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
-    TOMA_ACTIVE = false;
+    TOMA_ACTIVE = 0;
+    TOMA_PHASE = 0;
     ATOM_TOMA_ACTIVE = false;
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);

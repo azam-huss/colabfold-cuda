@@ -989,8 +989,10 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
     fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
+    fl90::SPARSE_TRUNK_PASSES = 0; fl90::SPARSE_TRUNK_TOTAL = lastPass + 1; fl90::SPARSE_TRUNK_REASON = "none";
     static const bool spModeExplicit = getenv("AF3_FL_SP_MODE") != nullptr;
-    const bool spAllowedByMode = !lfmath::allowToma() || spModeExplicit;
+    static const bool tomaWithSparse = getenv("AF3_TOMA_WITH_SPARSE") && atoi(getenv("AF3_TOMA_WITH_SPARSE")) != 0;
+    const bool spAllowedByMode = !lfmath::allowToma() || spModeExplicit || tomaWithSparse;
     if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       fl90::spFoldReset();
@@ -1296,6 +1298,10 @@ static int foldMain(int argc, char** argv) {
       }
     }
     int spPassIdx = 0;
+    // (claude, density gate, AF3_FL_SP_GATE=<pct>, default 75 for 8-bit jobs of 577..768 tokens under AF3_FL_SP_8_600, else 0 = off: a job whose first selection keeps at least that share of the key tiles pays
+    // more for the sparse kernel than it saves, so its passes from 2 on run dense. Eight trunk slots, copied behind pass 0 and read at pass 2.)
+    const int spGate = fl90::spGatePct(t.n, fp8TriHopper());
+    bool spGateArmed = false, spGateDense = false;
     for (int pass = 0; pass <= lastPass; ++pass) {
       bool wantSpReuse = false;
       bool wantSpSel = true;
@@ -1324,7 +1330,13 @@ static int foldMain(int argc, char** argv) {
             ? (lastPass > 0 ? (lastPass + 1) : 0)
             : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
         spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
-        const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
+        if (pass == 2 && spGateArmed) {
+          spGateArmed = false;
+          const float kept = fl90::spGateKept(t.n);
+          spGateDense = kept >= (float)spGate;
+          if (getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) fprintf(stderr, "[FL_SP_GATE] n=%d first selection keeps %.1f pct -> %s\n", t.n, kept, spGateDense ? "dense" : "sparse");
+        }
+        const bool wantSp = spEligible && !wantTK && !(pass >= 2 && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
         const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper());
@@ -1411,6 +1423,7 @@ static int foldMain(int argc, char** argv) {
         // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)
         if (trunkRedo == 1 && !pvRedo) { fl90::PV_HACC_OFF = false; recycledEagerly = false; }
         if (earlyLook && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
+        if (spGate > 0 && fl90::SPARSE_PASS && lastPass >= 3) spGateArmed = fl90::spGateCopy(t.n);
         if (fl90::SPARSE_PASS) ++spPassIdx;
         afterPass(pass); if (converged(pass)) break; continue;
       }
@@ -1503,6 +1516,15 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::TRI_KEY_PASS = false;
     fl90::SPARSE_PASS = false;
+    fl90::SPARSE_TRUNK_PASSES = spPassIdx;
+    fl90::SPARSE_TRUNK_TOTAL = lastPass + 1;
+    if (spPassIdx > 0) fl90::SPARSE_TRUNK_REASON = "active";
+    else if (!spAllowedByMode) fl90::SPARSE_TRUNK_REASON = "toma_sparse_off";
+    else if (!(fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9)) fl90::SPARSE_TRUNK_REASON = "sp_mode_off";
+    else if (!fl90::spLenOk(t.n, fp8TriHopper())) fl90::SPARSE_TRUNK_REASON = "len_out_of_range";
+    else if (trunkRedo || pvRedo || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) fl90::SPARSE_TRUNK_REASON = "pv_hacc_off";
+    else if (lastPass == 0) fl90::SPARSE_TRUNK_REASON = "recycles_0";
+    else fl90::SPARSE_TRUNK_REASON = "ineligible";
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }
@@ -1931,7 +1953,7 @@ static int foldMain(int argc, char** argv) {
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
     if (c0 > 0) {
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
-      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+      destroyDiffusionGraphs(df);
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -2023,7 +2045,7 @@ static int foldMain(int argc, char** argv) {
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
     if (df.preSingle && (sharded(t) || repl || SHARE_PARKED || shortPair((size_t)t.n * t.n, t.C))) {
-      releaseScratch({ "pre.", "toma.", "atoma." });
+      releaseScratch({ "pre.", "toma.", "toma2.", "atoma." });
       df.preSingle = df.preSnProj = nullptr;
     } else if (df.preSingle) {
       df.preSingle = df.preSnProj = nullptr;   // (freed immediately below by releaseScratch() before confidence)
@@ -2740,7 +2762,7 @@ static int foldMain(int argc, char** argv) {
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     if (profiling) prof::stop(40);
     }
-    if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+    destroyDiffusionGraphs(df);
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
